@@ -72,7 +72,7 @@
       }
     },
     "updater": {
-      "endpoints": ["https://github.com/roviix/nexus/releases/latest/download/latest.json"],
+      "endpoints": ["https://github.com/csmar432/nexus/releases/latest/download/latest.json"],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU0RTg3MDlFRTE3QzdDQjcKUldTM2ZIemhubkRvVk9JbkF0WWgwREs3VU5od1h0d3FoT3dPcndXdW1OdnRCS0JjM0Q0NStsVEwK"
     }
   }

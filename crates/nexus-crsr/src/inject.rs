@@ -32,7 +32,7 @@ static UNPATCHED_ASYNC_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// 匹配已打补丁的 applyAuthorization（现代 async 风格）。
 static PATCHED_ASYNC_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"async applyAuthorization\(([a-zA-Z0-9_$]+),([a-zA-Z0-9_$]+)\)\{/\*(?:CRSR|NEXUS)_AUTH_V1\*/[\s\S]*?return\}(if\([a-zA-Z0-9_$]+\.overrideAuthToken\)\{)").unwrap()
+    Regex::new(r"async applyAuthorization\(([a-zA-Z0-9_$]+),([a-zA-Z0-9_$]+)\)\{/\*(?:CRSR|NEXUS)_AUTH_V1\*/[\s\S]*?\}(if\([a-zA-Z0-9_$]+\.overrideAuthToken\)\{)").unwrap()
 });
 
 /// 匹配未打补丁的 applyAuthorization 函数头与变量声明（传统 generator 风格，如 Cursor 3.19.x - 3.21.x）。
@@ -46,7 +46,7 @@ static UNPATCHED_GEN_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// 匹配已打补丁的 applyAuthorization（传统 generator 风格）。
 static PATCHED_GEN_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"applyAuthorization\(([a-zA-Z0-9_$]+),([a-zA-Z0-9_$]+)\)\{return a\(this,void 0,void 0,function\*\(\)\{((?:var [^;]+;)?)/\*(?:CRSR|NEXUS)_AUTH_V1\*/[\s\S]*?return\}(if\([a-zA-Z0-9_$]+\.overrideAuthToken\)\{)").unwrap()
+    Regex::new(r"applyAuthorization\(([a-zA-Z0-9_$]+),([a-zA-Z0-9_$]+)\)\{return a\(this,void 0,void 0,function\*\(\)\{((?:var [^;]+;)?)/\*(?:CRSR|NEXUS)_AUTH_V1\*/[\s\S]*?\}(if\([a-zA-Z0-9_$]+\.overrideAuthToken\)\{)").unwrap()
 });
 
 /// 匹配未打补丁的 _getTransportForService 方法入口。
@@ -142,11 +142,11 @@ pub fn auth_block_with_mode(req_var: &str, is_async: bool) -> String {
             r#"if(__crsrCred?.gatewayUrl){{"#,
             r#"if(__crsrCred.accessToken&&(!__crsrCred.expiresAtMs||Date.now()<=__crsrCred.expiresAtMs))__crsrReq.header.set("Authorization",`Bearer ${{__crsrCred.accessToken}}`);"#,
             r#"return}}"#,
-            r#"if(!__crsrIsAgent)return;"#,
+            r#"if(__crsrCred?.accessToken&&(!__crsrCred.expiresAtMs||Date.now()<=__crsrCred.expiresAtMs)){{__crsrReq.header.set("Authorization",`Bearer ${{__crsrCred.accessToken}}`);return}}"#,
+            r#"if(__crsrIsAgent){{"#,
             r#"if(!__crsrCred?.apiKey)throw new Error("#,
             r#""[CRSR_AUTH_NOT_SELECTED] pick a crsr_ account in Nexus");"#,
-            r#"if(!__crsrCred.accessToken)throw new Error("[CRSR_AUTH_TOKEN_MISSING] exchange failed");"#,
-            r#"__crsrReq.header.set("Authorization",`Bearer ${{__crsrCred.accessToken}}`);return}}"#,
+            r#"throw new Error("[CRSR_AUTH_TOKEN_MISSING] exchange failed");}}}}"#,
         ),
         req = req,
         kw = kw,
@@ -370,7 +370,7 @@ mod tests {
         assert!(!b.contains("InferenceService"));
         assert!(!b.contains("header.delete"));
         assert!(!b.contains(",,"));
-        assert!(b.ends_with("return}"));
+        assert!(b.ends_with("}}"));
     }
 
     #[test]

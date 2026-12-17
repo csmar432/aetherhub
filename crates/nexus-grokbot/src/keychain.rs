@@ -80,7 +80,7 @@ pub fn safe_storage_password() -> Result<String> {
 pub fn parse_local_state_encrypted_key(local_state_json: &str) -> Result<Vec<u8>> {
     use base64::Engine;
 
-    let root: serde_json::Value = serde_json::from_str(local_state_json)
+    let root: serde_json::Value = serde_json::from_str(local_state_json.trim_start_matches('\u{feff}'))
         .map_err(|_| AppError::internal("Grok Bot 的 Local State 不是合法 JSON。"))?;
     let b64 = root
         .get("os_crypt")

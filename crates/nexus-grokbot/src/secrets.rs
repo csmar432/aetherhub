@@ -185,20 +185,30 @@ pub fn write_active_login(
     key: &keychain::SafeStorageKey,
     login: &ClientLogin,
 ) -> Result<String> {
-    let raw = std::fs::read_to_string(path).map_err(|_| {
-        AppError::new(
-            ErrorCode::CursorNotFound,
-            "没找到 Grok Bot 的 sand-secrets.json。",
-        )
-        .with_hint("先打开一次 Grok Bot，让它生成设备号。")
-    })?;
-    let mut root: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw)
-        .map_err(|_| AppError::internal("sand-secrets.json 不是 JSON。"))?;
-    let machine = root.get(MACHINE_FIELD).and_then(|v| v.as_str());
-    if machine.is_none() || machine.is_some_and(|s| s.is_empty()) {
-        return Err(
-            AppError::new(ErrorCode::CursorNotFound, "Grok Bot 还没有设备号。")
-                .with_hint("先打开一次 Grok Bot 并登录任意账号。"),
+    let mut root: serde_json::Map<String, serde_json::Value> = if path.exists() {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            AppError::internal(format!("读取 Grok Bot sand-secrets.json 失败：{e}"))
+        })?;
+        serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|_| AppError::internal("sand-secrets.json 不是 JSON。"))?
+    } else {
+        // 全新安装的 Windows/macOS Grok Bot 若尚未生成 sand-secrets.json，自动初始化设备号
+        let mut map = serde_json::Map::new();
+        map.insert(
+            MACHINE_FIELD.into(),
+            serde_json::Value::String(uuid::Uuid::new_v4().to_string()),
+        );
+        map
+    };
+    let machine_missing = root
+        .get(MACHINE_FIELD)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+    if machine_missing {
+        root.insert(
+            MACHINE_FIELD.into(),
+            serde_json::Value::String(uuid::Uuid::new_v4().to_string()),
         );
     }
 
@@ -245,11 +255,38 @@ pub fn write_active_login(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+    let body = format!("{}\n", serde_json::to_string_pretty(&root)?);
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sand-secrets.json"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&tmp, &body)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
     Ok(slot)
 }

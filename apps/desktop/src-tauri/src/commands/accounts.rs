@@ -52,10 +52,77 @@ pub fn accounts_set_archived(
     Ok(out)
 }
 
-/// 手工添加一个号。托管门槛在 `NewAccount::qualify` 里，进不来的会说明原因。
+/// 尝试从裸凭证（session / refresh JWT 或 `crsr_` API Key）自动识别邮箱。
+async fn resolve_email_from_creds(
+    state: &AppState,
+    refresh_token: Option<&str>,
+    access_token: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<String> {
+    let http = reqwest::Client::new();
+    for cand in [access_token, refresh_token].into_iter().flatten() {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() {
+            if let Ok(email) = nexus_accounts::token::resolve_email_from_token(&http, trimmed).await {
+                return Ok(email);
+            }
+        }
+    }
+    if let Some(key) = api_key.map(str::trim).filter(|s| nexus_accounts::token::looks_like_user_api_key(s)) {
+        let jwt = nexus_accounts::token::exchange_api_key(&http, key).await?;
+        if let Some(uid) = nexus_accounts::token::extract_user_id(&jwt) {
+            if let Ok(existing) = state.accounts.repo.list() {
+                if let Some(found) = existing
+                    .into_iter()
+                    .find(|a| a.workos_user_id.as_deref() == Some(uid.as_str()))
+                {
+                    return Ok(found.email);
+                }
+            }
+            return Ok(format!("{uid}@cursor.api"));
+        }
+    }
+    Err(nexus_core::AppError::invalid(
+        "未能从凭证中自动识别邮箱，请检查 Token 是否有效或手动填写邮箱。",
+    ))
+}
+
+/// 预处理批量粘贴文本：把不含邮箱的裸 Token / `WorkosCursorSessionToken=` / `crsr_` 行
+/// 自动在线识别邮箱并补成 `email----token`，其余行原样保留。
+async fn enrich_bare_token_lines(state: &AppState, text: &str) -> String {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.contains('@') {
+            out.push(raw_line.to_string());
+            continue;
+        }
+        let cleaned = line
+            .strip_prefix("WorkosCursorSessionToken=")
+            .unwrap_or(line)
+            .trim();
+        let is_token = nexus_accounts::token::normalize_access(cleaned).is_ok();
+        let is_key = nexus_accounts::token::looks_like_user_api_key(cleaned);
+        if is_token || is_key {
+            let resolved = if is_key {
+                resolve_email_from_creds(state, None, None, Some(cleaned)).await
+            } else {
+                resolve_email_from_creds(state, None, Some(cleaned), None).await
+            };
+            if let Ok(email) = resolved {
+                out.push(format!("{email}----{cleaned}"));
+                continue;
+            }
+        }
+        out.push(raw_line.to_string());
+    }
+    out.join("\n")
+}
+
+/// 手工添加一个号。支持只粘 Token / `crsr_` API Key 留空邮箱，后端自动识别真实邮箱。
 #[allow(clippy::too_many_arguments)]
-#[tauri::command(async)]
-pub fn accounts_add(
+#[tauri::command]
+pub async fn accounts_add(
     state: State<'_, AppState>,
     email: String,
     refresh_token: Option<String>,
@@ -68,15 +135,32 @@ pub fn accounts_add(
     note: Option<String>,
     tag: Option<String>,
 ) -> Result<Account> {
+    let cleaned_access = access_token.map(|s| {
+        s.trim()
+            .strip_prefix("WorkosCursorSessionToken=")
+            .unwrap_or(s.trim())
+            .to_string()
+    });
+    let resolved_email = if email.trim().is_empty() {
+        resolve_email_from_creds(
+            &state,
+            refresh_token.as_deref(),
+            cleaned_access.as_deref(),
+            api_key.as_deref(),
+        )
+        .await?
+    } else {
+        email
+    };
     let tags = tag
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .map(|t| vec![t])
         .unwrap_or_default();
     let account = state.accounts.repo.upsert(NewAccount {
-        email,
+        email: resolved_email,
         refresh_token,
-        access_token,
+        access_token: cleaned_access,
         cursor_password,
         email_password,
         recovery_email,
@@ -89,13 +173,14 @@ pub fn accounts_add(
     Ok(account)
 }
 
-/// 解析一份粘进来的清单，**只预览不写库**。
-///
-/// 分两步是有意的：清单来自各种地方、格式极乱，用户得先看清「会收哪 12 个、
-/// 剩下 3 个为什么不收」再按下确认。一步到位的导入出了偏差只能事后收拾。
-#[tauri::command(async)]
-pub fn accounts_parse_dump(text: String) -> Result<nexus_accounts::ImportPreview> {
-    Ok(nexus_accounts::preview_import(&text).1)
+/// 解析一份粘进来的清单，**只预览不写库**。支持裸粘 Token / `WorkosCursorSessionToken=` / `crsr_` 自动反查邮箱。
+#[tauri::command]
+pub async fn accounts_parse_dump(
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<nexus_accounts::ImportPreview> {
+    let enriched = enrich_bare_token_lines(&state, &text).await;
+    Ok(nexus_accounts::preview_import(&enriched).1)
 }
 
 #[derive(Debug, Serialize)]
@@ -114,13 +199,14 @@ pub struct ImportOutcome {
 }
 
 /// 执行导入。同一份文本再解析一次 —— 前端只拿到预览，明文凭证从没出过 Rust。
-#[tauri::command(async)]
-pub fn accounts_import_dump(
+#[tauri::command]
+pub async fn accounts_import_dump(
     state: State<'_, AppState>,
     text: String,
     tag: Option<String>,
 ) -> Result<ImportOutcome> {
-    let (accepted, report) = nexus_accounts::preview_import(&text);
+    let enriched = enrich_bare_token_lines(&state, &text).await;
+    let (accepted, report) = nexus_accounts::preview_import(&enriched);
     let mut outcome = ImportOutcome {
         imported: 0,
         skipped: report.rejected_count,

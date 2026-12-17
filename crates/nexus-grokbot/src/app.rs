@@ -39,10 +39,25 @@ pub fn user_data_dir() -> PathBuf {
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA")
+        let appdata = std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join("AppData/Roaming"))
-            .join(GROK_BOT_APP)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
+        let candidates = [
+            appdata.join(GROK_BOT_APP),
+            appdata.join("grok-bot"),
+            appdata.join("GrokBot"),
+        ];
+        if let Some(found) = candidates
+            .iter()
+            .find(|d| d.join("sand-secrets.json").is_file() || d.join("Local State").is_file())
+        {
+            return found.clone();
+        }
+        if let Some(found) = candidates.iter().find(|d| d.is_dir()) {
+            return found.clone();
+        }
+        appdata.join(GROK_BOT_APP)
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -69,8 +84,22 @@ pub fn app_bundle_path() -> Option<PathBuf> {
                 .join("Programs")
                 .join(GROK_BOT_APP)
                 .join("Grok Bot.exe"),
+            local_app
+                .join("Programs")
+                .join("grok-bot")
+                .join("Grok Bot.exe"),
+            local_app
+                .join("Programs")
+                .join("grok-bot")
+                .join("grok-bot.exe"),
+            local_app
+                .join("Programs")
+                .join("GrokBot")
+                .join("GrokBot.exe"),
             local_app.join(GROK_BOT_APP).join("Grok Bot.exe"),
             local_app.join("grok-bot").join("Grok Bot.exe"),
+            local_app.join("grok-bot").join("grok-bot.exe"),
+            local_app.join("GrokBot").join("GrokBot.exe"),
         ];
         if let Some(pf) = std::env::var_os("ProgramFiles") {
             candidates.push(PathBuf::from(pf).join(GROK_BOT_APP).join("Grok Bot.exe"));
@@ -125,6 +154,27 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn grok_bot_image_running_win() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    for image in ["Grok Bot.exe", "GrokBot.exe", "grok-bot.exe"] {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("IMAGENAME eq {image}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                let text = String::from_utf8_lossy(&o.stdout);
+                if text.to_ascii_lowercase().contains(&format!("\"{}\"", image.to_ascii_lowercase())) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn status() -> AppStatus {
     let installed = app_bundle_path().is_some();
     let raw = std::fs::read_to_string(user_data_dir().join("desktop-status.json")).ok();
@@ -134,6 +184,8 @@ pub fn status() -> AppStatus {
         .and_then(|p| p.pid)
         .map(pid_alive)
         .unwrap_or(false);
+    #[cfg(target_os = "windows")]
+    let running = running || grok_bot_image_running_win();
     AppStatus {
         installed,
         signed_in: parsed.as_ref().and_then(|p| p.signed_in),
@@ -179,23 +231,29 @@ pub fn quit_if_running() -> Result<()> {
         if !status().running {
             return Ok(());
         }
-        let _ = std::process::Command::new("taskkill")
-            .args(["/IM", "Grok Bot.exe", "/T"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        for image in ["Grok Bot.exe", "GrokBot.exe", "grok-bot.exe"] {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/IM", image, "/T"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
         for _ in 0..25 {
             if !status().running {
+                std::thread::sleep(std::time::Duration::from_millis(250));
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         // Electron 托盘常驻时普通 WM_CLOSE 可能只隐藏窗口，兜底强制结束进程树。
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/IM", "Grok Bot.exe", "/T"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        for image in ["Grok Bot.exe", "GrokBot.exe", "grok-bot.exe"] {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/IM", image, "/T"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
         for _ in 0..15 {
             if !status().running {
+                std::thread::sleep(std::time::Duration::from_millis(250));
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -230,6 +288,9 @@ pub fn launch() -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         let Some(exe) = app_bundle_path() else {
             return Err(AppError::new(
                 nexus_core::ErrorCode::CursorNotFound,
@@ -237,12 +298,15 @@ pub fn launch() -> Result<()> {
             )
             .with_hint("到 x.ai/bot 下载安装 Windows 版 Grok Bot 并登录一个有额度的账号。"));
         };
-        std::process::Command::new(&exe).spawn().map_err(|e| {
-            AppError::new(
-                nexus_core::ErrorCode::CursorNotFound,
-                format!("拉起 Grok Bot 失败：{e}"),
-            )
-        })?;
+        std::process::Command::new(&exe)
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map_err(|e| {
+                AppError::new(
+                    nexus_core::ErrorCode::CursorNotFound,
+                    format!("拉起 Grok Bot 失败：{e}"),
+                )
+            })?;
         return Ok(());
     }
     #[allow(unreachable_code)]

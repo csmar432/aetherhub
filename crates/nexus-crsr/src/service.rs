@@ -23,12 +23,18 @@ use std::time::Duration;
 use crate::credential::{self, CrsrCredential, CrsrCredentialInfo};
 use crate::inject::{self, AUTH_MARKER, EXPECTED_HITS};
 
-pub const SUPPORTED_CURSOR_VERSION: &str = "3.27.22";
+pub const SUPPORTED_CURSOR_VERSION: &str = "3.32.25";
 
-/// 检查给定 Cursor 版本是否支持打入接入补丁。
-/// 适配最新 3.27.x 系列（如 3.27.22）及历史 3.21.x / 3.19.x 系列。
+/// 检查给定 Cursor / Grok Build 版本是否支持打入接入补丁。
+/// 适配最新 3.32.x 系列（如 Grok Build 3.32.25）及历史 3.27.x / 3.21.x / 3.19.x 系列；
+/// 真实安装前仍会严格校验 4 处 JS 锚点（applyAuthorization + _getTransportForService）。
 pub fn is_version_supported(version: &str) -> bool {
     version == SUPPORTED_CURSOR_VERSION
+        || version.starts_with("3.32.")
+        || version.starts_with("3.31.")
+        || version.starts_with("3.30.")
+        || version.starts_with("3.29.")
+        || version.starts_with("3.28.")
         || version.starts_with("3.27.")
         || version.starts_with("3.21.")
         || version.starts_with("3.19.")

@@ -402,6 +402,45 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// 从 session/access/refresh JWT（支持 `WorkosCursorSessionToken=`、`user_xxx::jwt`、`%3A%3A` 或裸 JWT）
+/// 调用 Cursor 官方 `/api/auth/me` 自动反查账号邮箱，免去导入时手动输入邮箱。
+pub async fn resolve_email_from_token(http: &reqwest::Client, raw: &str) -> Result<String> {
+    let cleaned = raw
+        .trim()
+        .strip_prefix("WorkosCursorSessionToken=")
+        .unwrap_or(raw.trim());
+    let (uid_opt, jwt) = normalize_access(cleaned)?;
+    let uid = uid_opt
+        .or_else(|| extract_user_id(&jwt))
+        .ok_or_else(|| AppError::invalid("Token 里缺少 user_id，无法自动识别邮箱。"))?;
+    let cookie = format!("WorkosCursorSessionToken={uid}%3A%3A{jwt}");
+    let res = http
+        .get("https://cursor.com/api/auth/me")
+        .timeout(Duration::from_secs(15))
+        .header("cookie", cookie)
+        .header("accept", "application/json")
+        .header("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
+        .send()
+        .await
+        .map_err(|err| AppError::network(format!("自动识别邮箱请求失败：{err}")))?;
+    let status = res.status();
+    let body = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(AppError::unauthorized(format!(
+            "Token 无效或已过期，无法自动识别邮箱（HTTP {status}）。"
+        )));
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&body).map_err(|_| AppError::upstream("/api/auth/me 响应不是 JSON。"))?;
+    let email = json
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.contains('@'))
+        .ok_or_else(|| AppError::upstream("/api/auth/me 未返回有效邮箱。"))?;
+    Ok(email.to_lowercase())
+}
+
 /// 会话 token 只是拿来查用量的短期物；过期就重新刷。
 pub fn session_expired(access_expires_at: Option<&str>) -> bool {
     let Some(raw) = access_expires_at else {

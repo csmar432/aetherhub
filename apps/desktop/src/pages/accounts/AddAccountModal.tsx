@@ -147,14 +147,18 @@ function useSinglePane(onDone: (account: Account) => Promise<void>, existingTags
   const apiKeyBad = apiKeyRaw !== "" && !apiKeyRaw.toLowerCase().startsWith("crsr_");
   const apiKeyOnly = !longLived && !sessionOnly && apiKeyRaw !== "" && !apiKeyBad;
   const qualified = longLived || sessionOnly || apiKeyOnly;
+  const canAutoIdentifyEmail = Boolean(
+    form.refreshToken.trim() || form.sessionToken.trim() || (apiKeyRaw !== "" && !apiKeyBad),
+  );
+  const emailSatisfied = emailOk || (emailRaw === "" && canAutoIdentifyEmail);
   const cred: { text: string; tone?: "ok" | "warn" } = longLived
     ? { text: "已满足", tone: "ok" }
     : sessionOnly
-      ? { text: "仅会话 · 不能切号，到期要重新粘", tone: "warn" }
+      ? { text: "仅会话 · 可自动识别邮箱，到期要重新粘", tone: "warn" }
       : apiKeyOnly
-        ? { text: "仅 API Key · 能查基础用量，不能切号", tone: "warn" }
+        ? { text: "仅 API Key · 可自动关联邮箱与走 CRSR 通道", tone: "warn" }
         : { text: "至少填一项" };
-  const ready = emailOk && qualified && !apiKeyBad && !saving;
+  const ready = emailSatisfied && qualified && !apiKeyBad && !saving;
 
   async function save() {
     if (!ready) return;
@@ -200,7 +204,7 @@ function useSinglePane(onDone: (account: Account) => Promise<void>, existingTags
             value={form.email}
             onChange={(e) => set("email")(e.target.value)}
             onBlur={() => setEmailTouched(true)}
-            placeholder="someone@example.com"
+            placeholder="留空则自动根据 Token / API Key 识别邮箱（或手动输入）"
             aria-invalid={emailError ? true : undefined}
             aria-describedby={emailError ? `${ids}-email-err` : undefined}
           />

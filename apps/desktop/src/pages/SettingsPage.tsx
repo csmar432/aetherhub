@@ -739,7 +739,7 @@ type UpdateState =
   | { kind: "failed"; during: "check" | "install"; message: string };
 
 /** 项目主页：源码、Issue、Release 都在这。 */
-const REPO_URL = "https://github.com/roviix/nexus";
+const REPO_URL = "https://github.com/csmar432/nexus";
 const WECHAT_ID = "ouyzam";
 
 function messageOf(err: unknown): string {
