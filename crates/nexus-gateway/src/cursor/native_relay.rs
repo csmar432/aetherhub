@@ -2041,12 +2041,28 @@ pub async fn handle_native_relay_for(
     }
 
     let client = relay_client();
-    let in_headers = header_map_to_vec(&headers);
+    let mut in_headers = header_map_to_vec(&headers);
+    if is_server_cfg || is_statsig {
+        // 控制面需要原地改写响应体：请求未压缩负载，防止向 gzip/br 压缩流尾部拼接明文字节导致客户端解压失败（120s 超时）
+        in_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("accept-encoding"));
+    }
+    let inbound_has_real_cursor_jwt = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(|tok| {
+            let t = tok.trim();
+            t.starts_with("eyJ")
+                && t.split('.').count() == 3
+                && !super::control_plane::is_nexus_issued_jwt(t)
+        })
+        .unwrap_or(false);
     let conv_id = extract_sticky_conversation_id(&headers, &req_body);
     let sticky_label = conv_id.as_deref().and_then(get_sticky_account_label);
+    let need_pool_cred = is_relay_target || (is_server_cfg && !inbound_has_real_cursor_jwt);
     let cred_pair = acquire_local_cursor_cred(
         &gw,
-        is_relay_target || is_server_cfg,
+        need_pool_cred,
         sticky_label.as_deref(),
         &[],
     )
@@ -2072,6 +2088,28 @@ pub async fn handle_native_relay_for(
     let Ok(raw_bytes) = axum::body::to_bytes(body, crate::server::MAX_BODY_BYTES).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
+    let ce = parts
+        .headers
+        .get(axum::http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let decoded_bytes: Bytes = if ce.is_empty() || ce == "identity" {
+        raw_bytes
+    } else if ce == "gzip" {
+        use std::io::Read as _;
+        let mut dec = flate2::read::GzDecoder::new(&raw_bytes[..]);
+        let mut out = Vec::new();
+        if dec.read_to_end(&mut out).is_ok() {
+            parts.headers.remove(axum::http::header::CONTENT_ENCODING);
+            Bytes::from(out)
+        } else {
+            return Response::from_parts(parts, Body::from(raw_bytes));
+        }
+    } else {
+        // 未知压缩编码原样透传，绝不破坏压缩流
+        return Response::from_parts(parts, Body::from(raw_bytes));
+    };
     let ct = parts
         .headers
         .get(axum::http::header::CONTENT_TYPE)
@@ -2080,9 +2118,9 @@ pub async fn handle_native_relay_for(
     let rewritten = if is_server_cfg {
         let gateway_url = resolve_cursor_gateway_url(&gw, &headers)
             .unwrap_or_else(|| "http://localhost:8787".to_string());
-        super::control_plane::rewrite_server_config_body(&raw_bytes, ct.as_deref(), &gateway_url)
+        super::control_plane::rewrite_server_config_body(&decoded_bytes, ct.as_deref(), &gateway_url)
     } else {
-        super::control_plane::rewrite_statsig_bootstrap_body(&raw_bytes, ct.as_deref())
+        super::control_plane::rewrite_statsig_bootstrap_body(&decoded_bytes, ct.as_deref())
     };
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(rewritten))

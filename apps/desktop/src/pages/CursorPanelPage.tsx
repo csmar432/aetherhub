@@ -91,7 +91,7 @@ export function CursorPanelPage({ route, onGo }: { route: Route; onGo: (r: Route
   }, [route.mode, reload]);
 
   const installed = installedMode(crsrStatus, sandStatus);
-  const mode: PanelMode | null = route.mode ?? installed;
+  const mode: PanelMode | null = route.mode ?? (installed === "sand" ? "sand" : "crsr");
 
   return (
     <div className="cx">
@@ -99,8 +99,8 @@ export function CursorPanelPage({ route, onGo }: { route: Route; onGo: (r: Route
 
       <div className="page-head">
         <div className="page-title-line">
-          <h1>计费补丁</h1>
-          <span className="page-title-meta">Cursor 的 Agent 面板由谁付账</span>
+          <h1>API 注入（CRSR / 计费补丁）</h1>
+          <span className="page-title-meta">独立管理 API Key 注入、账号切换与一键无损回退</span>
         </div>
         <button type="button" className="btn btn-sm btn-icon btn-soft" onClick={() => void reload()} aria-label="刷新">
           <Icon name="refresh" size={13} />

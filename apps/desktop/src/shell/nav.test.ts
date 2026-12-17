@@ -168,6 +168,7 @@ describe("sidebar groups", () => {
       "accounts",
       "channels",
       "connect",
+      "panel",
       "models",
       "playground",
     ]);
@@ -196,7 +197,7 @@ describe("sidebar groups", () => {
   it("organizes use group", () => {
     const use = NAV_GROUPS.find((g) => g.id === "use")!;
     expect(use.label).toBe("接入与使用");
-    expect(use.items).toEqual(["connect", "models", "playground"]);
+    expect(use.items).toEqual(["connect", "panel", "models", "playground"]);
   });
 });
 

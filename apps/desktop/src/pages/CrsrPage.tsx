@@ -5,8 +5,8 @@
  * 装 / 卸 / 还原都会退出 Cursor，所以动手前先确认；进度框和结束提示与 Sand 那一档共用一套。
  */
 import { useCallback, useEffect, useState } from "react";
-import { crsr, onCrsrProgress } from "../ipc/api";
-import type { CrsrBackup, CrsrOutcome, CrsrProgress, CrsrStatus } from "../ipc/types";
+import { accounts as accountsApi, crsr, onCrsrProgress } from "../ipc/api";
+import type { Account, CrsrBackup, CrsrOutcome, CrsrProgress, CrsrStatus } from "../ipc/types";
 import { go, type Route } from "../shell/nav";
 import { Banner, Empty, ErrorNote, Icon, Modal, Spinner, Switch } from "../ui/primitives";
 import { confirm } from "../ui/confirm";
@@ -53,6 +53,9 @@ export function crsrOutcomeText(o: CrsrOutcome, needsAccount: boolean): string {
 export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void; embedded?: boolean }) {
   const [status, setStatus] = useState<CrsrStatus | null>(null);
   const [backups, setBackups] = useState<CrsrBackup[]>([]);
+  const [accountList, setAccountList] = useState<Account[]>([]);
+  const [selectedAcctId, setSelectedAcctId] = useState<string>("");
+  const [switchingAcct, setSwitchingAcct] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<CrsrProgress[]>([]);
@@ -63,8 +66,18 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
   const reload = useCallback(async () => {
     setError(null);
     const results = await Promise.allSettled([
-      crsr.status().then(setStatus),
+      crsr.status().then((st) => {
+        setStatus(st);
+        if (st.credential?.accountId) {
+          setSelectedAcctId(st.credential.accountId);
+        }
+      }),
       crsr.backups().then(setBackups),
+      accountsApi.list().then((list) => {
+        const usable = list.filter((a) => !a.archivedAt && (a.hasApiKey || a.hasAccess || a.hasRefresh));
+        setAccountList(usable);
+        setSelectedAcctId((prev) => prev || usable.find((a) => a.hasApiKey)?.id || usable[0]?.id || "");
+      }),
     ]);
     for (const result of results) {
       if (result.status === "rejected") {
@@ -73,6 +86,37 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
       }
     }
   }, []);
+
+  async function applyAccountSwitch() {
+    if (!selectedAcctId) return;
+    setSwitchingAcct(true);
+    setError(null);
+    try {
+      await crsr.mintForAccount(selectedAcctId);
+      toast.ok("CRSR 通道账号已切换（下一条请求直接生效，无需重打补丁）");
+      await reload();
+    } catch (e) {
+      toast.error("切换 CRSR 账号失败", { detail: e });
+      setError(e);
+    } finally {
+      setSwitchingAcct(false);
+    }
+  }
+
+  async function clearCrsrCred() {
+    setSwitchingAcct(true);
+    setError(null);
+    try {
+      await crsr.clearCredential();
+      toast.ok("已清除本地 CRSR 凭证");
+      await reload();
+    } catch (e) {
+      toast.error("清除凭证失败", { detail: e });
+      setError(e);
+    } finally {
+      setSwitchingAcct(false);
+    }
+  }
 
   useEffect(() => {
     void reload();
@@ -217,7 +261,55 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
             </div>
           ) : null}
 
+          <div style={{ marginTop: 12 }}>
+            <Banner
+              tone="info"
+              title="满速隔离模式：仅接管推理与 Agent 请求，不干扰配置/会员/Shell 审批"
+              hint="ServerConfigService、DashboardService 与 Shell 前置审批保持原生直连（39–51 ms），不触发 120 秒超时；随时可一键卸载并还原原版文件。"
+            />
+          </div>
+
           <CurrentAccount status={status} onGoAccounts={() => onGo(go("accounts"))} />
+
+          {accountList.length > 0 ? (
+            <div className="panel" style={{ marginTop: 12, padding: "12px 14px" }}>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <span className="muted" style={{ fontSize: 12 }}>快速切换 API Key / 账号：</span>
+                <select
+                  className="input"
+                  style={{ flex: 1, minWidth: 220 }}
+                  value={selectedAcctId}
+                  onChange={(e) => setSelectedAcctId(e.target.value)}
+                  disabled={switchingAcct || busy}
+                >
+                  {accountList.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.email} ({a.membership ?? "free"}){a.hasApiKey ? " · crsr_ Key" : " · session"}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={!selectedAcctId || switchingAcct || busy}
+                  onClick={() => void applyAccountSwitch()}
+                >
+                  {switchingAcct ? <Spinner /> : null}
+                  立即切换
+                </button>
+                {status.credential ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={switchingAcct || busy}
+                    onClick={() => void clearCrsrCred()}
+                  >
+                    清除凭证
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
 
           <div className="cx-acts">
             <label className="cx-inline-set">
@@ -229,9 +321,19 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
                 type="button"
                 className="btn btn-danger"
                 disabled={busy}
-                onClick={() => void guarded("uninstall", () => crsr.uninstall(relaunch))}
+                onClick={() =>
+                  void guarded("uninstall", async () => {
+                    const out = await crsr.uninstall(relaunch);
+                    try {
+                      await crsr.clearCredential();
+                    } catch {
+                      // 清除凭证失败不影响原版文件已成功还原
+                    }
+                    return out;
+                  })
+                }
               >
-                卸载
+                一键卸载并回退原版
               </button>
             ) : null}
             <button

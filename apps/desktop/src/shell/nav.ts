@@ -104,6 +104,7 @@ export const SECTIONS: SectionMeta[] = [
   { id: "accounts", label: "账号", icon: "accounts" },
   { id: "channels", label: "通道", icon: "channels" },
   { id: "connect", label: "接入", icon: "plug" },
+  { id: "panel", label: "API 注入", icon: "crsr" },
   { id: "models", label: "模型", icon: "layers" },
   { id: "playground", label: "体验", icon: "flask" },
   { id: "switcher", label: "Cursor 专属", icon: "switcher" },
@@ -126,7 +127,7 @@ export interface NavGroup {
 export const NAV_GROUPS: NavGroup[] = [
   { id: "home", label: null, items: ["overview"] },
   { id: "sources", label: "号源与通道", items: ["accounts", "channels"] },
-  { id: "use", label: "接入与使用", items: ["connect", "models", "playground"] },
+  { id: "use", label: "接入与使用", items: ["connect", "panel", "models", "playground"] },
 ];
 
 export interface PlaygroundViewMeta {

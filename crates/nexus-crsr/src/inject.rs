@@ -116,8 +116,8 @@ pub fn auth_block_with_mode(req_var: &str, is_async: bool) -> String {
             "const __crsrReq={req};",
             r#"const __crsrSvc=__crsrReq?.service?.typeName||"";"#,
             r#"const __crsrIsAgent=__crsrSvc.indexOf("agent.v1.")===0||__crsrSvc==="aiserver.v1.BackgroundComposerService";"#,
-            r#"const __crsrIsAi=__crsrSvc.indexOf("aiserver.v1.")===0;"#,
-            r#"if(__crsrIsAgent||__crsrIsAi){{"#,
+            r#"const __crsrIsInference=__crsrSvc==="aiserver.v1.AiService"||__crsrSvc==="aiserver.v1.ChatService"||__crsrSvc==="aiserver.v1.BidiService"||__crsrSvc==="aiserver.v1.InferenceService";"#,
+            r#"if(__crsrIsAgent||__crsrIsInference){{"#,
             r#"const __crsrFs=require("node:fs"),__crsrPath=require("node:path"),__crsrOs=require("node:os"),"#,
             r#"__crsrFile=process.env.NEXUS_CRSR_CREDENTIAL_FILE||("#,
             r#"process.platform==="win32"?"#,
@@ -130,7 +130,7 @@ pub fn auth_block_with_mode(req_var: &str, is_async: bool) -> String {
             r#"if(__crsrCred?.apiKey&&(!__crsrCred.accessToken||!__crsrCred.expiresAtMs||Date.now()>__crsrCred.expiresAtMs-12e4)){{"#,
             r#"try{{const __crsrResp={kw} fetch("https://api2.cursor.sh/auth/exchange_user_api_key","#,
             r#"{{method:"POST",headers:{{"content-type":"application/json","authorization":"Bearer "+__crsrCred.apiKey}},"#,
-            r#"body:"{{}}"}}),__crsrBody={kw} __crsrResp.json(),"#,
+            r#"body:"{{}}",signal:typeof AbortSignal!=="undefined"&&AbortSignal.timeout?AbortSignal.timeout(8e3):void 0}}),__crsrBody={kw} __crsrResp.json(),"#,
             r#"__crsrTok=__crsrBody&&(__crsrBody.accessToken||__crsrBody.access_token);"#,
             r#"if(__crsrTok){{__crsrCred.accessToken=__crsrTok;try{{const __crsrP=__crsrTok.split(".")[1],"#,
             r#"__crsrJ=JSON.parse(Buffer.from(__crsrP.replace(/-/g,"+").replace(/_/g,"/"),"base64").toString("utf8"));"#,
@@ -180,7 +180,7 @@ pub fn transport_block(svc_var: &str) -> String {
             "if(!this._nexusTransport||this._nexusGatewayUrl!==__cCred.gatewayUrl){{",
             "this._nexusGatewayUrl=__cCred.gatewayUrl;",
             "this._nexusTransport=this.transportFactory.createTransport({{baseUrl:__cCred.gatewayUrl.replace(/\\/+$/,\"\"),useHttp2:!1,maybeUseCppSpoofToken:!1}})}}",
-            "return this._nexusTransport;}}}}}}catch(__cErr){{}}"
+            "if(this._nexusTransport)return this._nexusTransport;}}}}}}catch(__cErr){{}}"
         ),
         svc = svc
     )
@@ -367,7 +367,8 @@ mod tests {
         assert!(b.contains("crsr-agent-credential.json"));
         assert!(b.contains("CRSR_AUTH_NOT_SELECTED"));
         assert!(!b.contains("x-cursor-client-type"));
-        assert!(!b.contains("InferenceService"));
+        assert!(!b.contains("ServerConfigService"));
+        assert!(!b.contains("DashboardService"));
         assert!(!b.contains("header.delete"));
         assert!(!b.contains(",,"));
         assert!(b.ends_with("}}"));

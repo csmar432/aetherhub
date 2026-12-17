@@ -25,6 +25,23 @@ const FIELD_AGENT_URL_CONFIG: u32 = 27;
 
 const STATSIG_LOCAL_LOOP_GATE: &str = "agent_host_local_loop";
 
+/// 判断给定 JWT 是否由本机 Nexus 签发（免登占位 / 子密钥 JWT），而非 Cursor 官方签发的真实会话令牌。
+pub fn is_nexus_issued_jwt(jwt: &str) -> bool {
+    let Some(payload_b64) = jwt.split('.').nth(1) else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+    else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    val.get("iss").and_then(|v| v.as_str()) == Some("nexus")
+        || val.get("email").and_then(|v| v.as_str()) == Some("relay@nexus.local")
+}
+
 /// 判断路径是否为 `GetServerConfig`。
 pub fn is_server_config_path(path: &str) -> bool {
     path.to_ascii_lowercase()
