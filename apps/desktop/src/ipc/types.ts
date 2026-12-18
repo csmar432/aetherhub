@@ -67,6 +67,12 @@ export interface SchemaCheck {
   blockedReason?: string | null;
 }
 
+export interface LatestReleaseInfo {
+  version: string;
+  url: string;
+  notes?: string | null;
+}
+
 export interface AppStatus {
   version: string;
   /** 运行形态：桌面客户端（默认）或无头服务端（`nexusd`）。 */

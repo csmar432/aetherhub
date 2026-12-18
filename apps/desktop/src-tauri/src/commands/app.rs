@@ -120,6 +120,60 @@ pub async fn app_pick_dir(app: AppHandle) -> Result<Option<String>> {
         .map_err(|_| AppError::new(ErrorCode::Internal, "文件夹选择器没有返回。"))
 }
 
+/// GitHub Release 兜底更新检查结果（当 Tauri 签名 updater 不可用或密钥未对齐时仍能提示更新）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestReleaseInfo {
+    pub version: String,
+    pub url: String,
+    pub notes: Option<String>,
+}
+
+/// 从 `csmar432/nexus` 的 GitHub Releases 查询最新版本号（通过 HTTP 重定向或 API，不依赖密钥）。
+/// 仅当远端版本严格高于当前 `CARGO_PKG_VERSION` 时返回 `Some`。
+#[tauri::command]
+pub async fn app_check_latest_release() -> Result<Option<LatestReleaseInfo>> {
+    let current = env!("CARGO_PKG_VERSION");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent(format!("Nexus/{current}"))
+        .build()
+        .map_err(|e| AppError::internal(format!("初始化 HTTP 客户端失败：{e}")))?;
+
+    // 优先查 GitHub Releases latest 重定向（不消耗 API 匿名配额，也不受 60次/小时 限流影响）。
+    let latest_url = "https://github.com/csmar432/nexus/releases/latest";
+    let resp = client.get(latest_url).send().await;
+    if let Ok(r) = resp {
+        let final_url = r.url().as_str().to_string();
+        if let Some(tag) = final_url.rsplit("/tag/").next().filter(|s| *s != final_url) {
+            let remote = tag.trim_start_matches('v').trim();
+            if is_newer_semver(remote, current) {
+                return Ok(Some(LatestReleaseInfo {
+                    version: remote.to_string(),
+                    url: final_url,
+                    notes: None,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn is_newer_semver(remote: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Option<(u64, u64, u64)> {
+        let core = s.split('-').next()?;
+        let mut it = core.split('.');
+        let a = it.next()?.parse().ok()?;
+        let b = it.next()?.parse().ok()?;
+        let c = it.next()?.parse().ok()?;
+        Some((a, b, c))
+    };
+    match (parse(remote), parse(current)) {
+        (Some(r), Some(c)) => r > c,
+        _ => false,
+    }
+}
+
 fn persist_user_dir(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {

@@ -19,6 +19,7 @@ import type {
   AntigravitySwitchOutcome,
   AppError,
   AppStatus,
+  LatestReleaseInfo,
   AuthBackup,
   AccountProxyBinding,
   AutoAssignMode,
@@ -148,6 +149,7 @@ export const app = {
   status: () => call<AppStatus>("app_status"),
   activity: (limit?: number) => call<ActivityEntry[]>("app_activity", { limit }),
   pickDir: () => call<string | null>("app_pick_dir"),
+  checkLatestRelease: () => call<LatestReleaseInfo | null>("app_check_latest_release"),
   updateSettings: (patch: {
     switchMachineIds?: boolean;
     backupKeep?: number;
