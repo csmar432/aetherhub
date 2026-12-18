@@ -347,6 +347,9 @@ pub fn run() {
             commands::accounts::accounts_set_archived,
             commands::accounts::accounts_copy_selected,
             commands::accounts::accounts_add_to_switch_book,
+            commands::accounts::accounts_open_url_incognito,
+            commands::accounts::accounts_launch_isolated,
+            commands::accounts::accounts_probe_health,
             commands::accounts::accounts_export_dump,
             // 本地备份（~/.roviix）
             commands::backup::backup_list,

@@ -10,7 +10,9 @@ import { startOfLocalDay } from "../ui/usage";
 import type {
   Account,
   AccountBilling,
+  AccountHealthProbe,
   AccountUsage,
+  IsolatedProfileLaunch,
   ActiveSession,
   ActivityEntry,
   AntigravityActiveInfo,
@@ -284,6 +286,12 @@ export const accounts = {
    * 只由切号池的显式「添加账号」动作调用。
    */
   addToSwitchBook: (id: string) => call<SwitchProfile>("accounts_add_to_switch_book", { id }),
+  /** 用系统无痕 / 隐私浏览器窗口打开指定链接（防旧 Cookie 串号）。 */
+  openUrlIncognito: (url: string) => call<boolean>("accounts_open_url_incognito", { url }),
+  /** 独立配置多开：不关闭当前主窗口，以专属 --user-data-dir + 固定机器码拉起新窗口。 */
+  launchIsolated: (id: string) => call<IsolatedProfileLaunch>("accounts_launch_isolated", { id }),
+  /** 切换前快速探活：刷新实时用量与订阅状态，提前发现 401/失效、欠费或额度打满。 */
+  probeHealth: (id: string) => call<AccountHealthProbe>("accounts_probe_health", { id }),
 };
 
 // ── 本地备份（~/.roviix/backups）────────────────────────────────────────────

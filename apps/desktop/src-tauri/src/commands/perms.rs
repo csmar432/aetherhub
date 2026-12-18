@@ -97,6 +97,8 @@ const URL_APP_BUNDLES: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
 const URL_AUTOMATION: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation";
+const URL_FULL_DISK_ACCESS: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 
 /// 以写模式打开一个已有文件再关掉。不改一个字节；被拒就是被拒。
 fn open_for_write(path: &Path) -> std::io::Result<()> {
@@ -419,6 +421,7 @@ pub fn perms_open_settings(app: AppHandle, id: String) -> Result<()> {
     let url = match id.as_str() {
         "cursor_app" => URL_APP_BUNDLES,
         "cursor_automation" => URL_AUTOMATION,
+        "full_disk_access" => URL_FULL_DISK_ACCESS,
         _ => {
             return Err(nexus_core::AppError::invalid(
                 "这一项没有对应的系统设置页。",

@@ -16,7 +16,8 @@ pub mod state_db;
 pub use app::{CursorControl, QuitOutcome, SystemCursor};
 pub use direct::{
     detach_direct_takeover, inspect_backend_url_takeover, inspect_direct_takeover,
-    launch_with_backend_url, launch_with_direct_takeover, DirectTakeoverStatus,
+    launch_isolated_profile, launch_with_backend_url, launch_with_direct_takeover,
+    DirectTakeoverStatus, IsolatedProfileLaunch,
 };
 pub use locate::{is_cursor_install, normalize_app_dir, normalize_user_dir, CursorPaths};
 pub use machine::MachineIds;

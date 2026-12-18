@@ -43,6 +43,144 @@ pub struct DirectTakeoverStatus {
     pub shim_path: Option<String>,
 }
 
+/// 独立配置多开窗口的启动结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolatedProfileLaunch {
+    /// 该账号专属的 `--user-data-dir` 目录。
+    pub profile_dir: String,
+    /// 该独立配置绑定的固定机器码前 8 位。
+    pub machine_short: String,
+    /// 是否复用了主扩展目录（`~/.cursor/extensions`，避免重复占盘）。
+    pub extensions_shared: bool,
+}
+
+/// 用独立配置目录（`--user-data-dir`）新开一个 Cursor / Grok Build 窗口，**不关闭也不改动**
+/// 当前正在运行的主窗口。
+///
+/// - 首次启动时初始化该目录的 `state.vscdb`、写入登录态，并为其绑定一套固定的专属机器码；
+/// - 若存在 `main_settings`（主目录的 `User/settings.json`）且独立目录还没有，只读复制一份以保留主题和键位；
+/// - 若存在 `extensions_dir`（如 `~/.cursor/extensions`），通过 `--extensions-dir` 共享扩展，磁盘增量约 15–30MB。
+pub fn launch_isolated_profile(
+    app_dir: Option<&Path>,
+    profile_dir: &Path,
+    extensions_dir: Option<&Path>,
+    main_settings: Option<&Path>,
+    bundle: &crate::state_db::AuthBundle,
+) -> Result<IsolatedProfileLaunch> {
+    std::fs::create_dir_all(profile_dir)?;
+    let isolated = crate::Cursor::at(profile_dir);
+    isolated.state.ensure_initialized()?;
+    isolated.state.write_auth(bundle, true)?;
+
+    // 首次创建独立配置时固定一套专属机器码；后续复用，不再漂移。
+    let existing_machine = isolated.machine.read();
+    let machine_short = if existing_machine.is_empty() {
+        let fresh = nexus_core::MachineProfile::generate();
+        isolated.machine.write(&fresh)?;
+        fresh.short()
+    } else {
+        existing_machine.short()
+    };
+
+    // 首次把主配置的 settings.json 只读拷贝过来，保留字体、主题和快捷键。
+    if let Some(src) = main_settings.filter(|p| p.is_file()) {
+        let dst = profile_dir.join("User/settings.json");
+        if !dst.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(src, dst);
+        }
+    }
+
+    let ext = extensions_dir.filter(|p| p.is_dir());
+    spawn_cursor_isolated(app_dir, profile_dir, ext)?;
+
+    Ok(IsolatedProfileLaunch {
+        profile_dir: profile_dir.display().to_string(),
+        machine_short,
+        extensions_shared: ext.is_some(),
+    })
+}
+
+fn spawn_cursor_isolated(
+    app_dir: Option<&Path>,
+    profile_dir: &Path,
+    extensions_dir: Option<&Path>,
+) -> Result<()> {
+    let mut args = vec![format!("--user-data-dir={}", profile_dir.display())];
+    if let Some(ext) = extensions_dir {
+        args.push(format!("--extensions-dir={}", ext.display()));
+    }
+
+    if cfg!(target_os = "macos") {
+        let app_bundle = app_dir
+            .map(Path::to_path_buf)
+            .or_else(crate::locate::find_app)
+            .unwrap_or_else(|| PathBuf::from("/Applications/Cursor.app"));
+        // `-n`（new instance）确保不影响已运行的原 Grok Build / Cursor 主窗口。
+        let status = Command::new("open")
+            .arg("-na")
+            .arg(&app_bundle)
+            .arg("--args")
+            .args(&args)
+            .status()
+            .map_err(|e| {
+                AppError::new(
+                    ErrorCode::CursorControl,
+                    format!("启动独立窗口失败：{e}"),
+                )
+            })?;
+        if !status.success() {
+            return Err(AppError::new(
+                ErrorCode::CursorControl,
+                format!("启动独立窗口返回非零状态：{status}"),
+            ));
+        }
+        Ok(())
+    } else if cfg!(target_os = "windows") {
+        let resolved_dir = app_dir
+            .map(Path::to_path_buf)
+            .or_else(crate::locate::find_app);
+        let exe = resolved_dir
+            .as_deref()
+            .and_then(crate::locate::windows_exe_in)
+            .or_else(|| app_dir.map(|d| d.join("Cursor.exe")))
+            .unwrap_or_else(|| PathBuf::from("Cursor.exe"));
+        let mut cmd = Command::new(&exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.args(&args).spawn().map_err(|e| {
+            AppError::new(
+                ErrorCode::CursorControl,
+                format!("启动 {} 独立窗口失败：{e}", exe.display()),
+            )
+        })?;
+        Ok(())
+    } else {
+        let resolved_dir = app_dir
+            .map(Path::to_path_buf)
+            .or_else(crate::locate::find_app);
+        let bin = resolved_dir
+            .as_deref()
+            .and_then(crate::locate::linux_bin_in)
+            .or_else(|| app_dir.map(|d| d.join("cursor")))
+            .unwrap_or_else(|| PathBuf::from("cursor"));
+        Command::new(&bin).args(&args).spawn().map_err(|e| {
+            AppError::new(
+                ErrorCode::CursorControl,
+                format!("启动 {} 独立窗口失败：{e}", bin.display()),
+            )
+        })?;
+        Ok(())
+    }
+}
+
 /// 从一行进程命令行提取 `--test-backend-url`（纯函数，兼顾 Cursor 与 Grok Build）。
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn extract_backend_url_from_ps_line(line: &str) -> Option<String> {

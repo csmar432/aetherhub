@@ -13,7 +13,7 @@
  * 几行状态都是 `StatusRow`（是什么 · 现在怎样 · 一枚键），不套框；动作的结果一律 toast。
  */
 import { useCallback, useEffect, useState } from "react";
-import { errorText, grokbot, switcher } from "../../ipc/api";
+import { errorText, grokbot, perms, switcher } from "../../ipc/api";
 import type { Account, GrokBotCuaProbe, GrokBotIdentity, GrokBotStatus } from "../../ipc/types";
 import { confirmSwitch, readSwitchPlan, switchAccountIntoCursor, type SwitchPlan } from "../../accounts/switchInto";
 import { canUseDashboard, hasLiveAccess } from "../../ui/accounts";
@@ -55,6 +55,7 @@ export function GrokBotTab({ account }: { account: Account }) {
   const [cursorEmail, setCursorEmail] = useState<string | null>(null);
   const [switchToo, setSwitchToo] = useState(readSwitchToo);
   const [busy, setBusy] = useState<Busy>(null);
+  const [tccBlocked, setTccBlocked] = useState(false);
   const [showClient, setShowClient] = useState(false);
   const [probe, setProbe] = useState<GrokBotCuaProbe | null>(null);
   /** 这一次顺带切 Cursor 会怎么走（热切 / 重置机器码 / 启动）。打开时读一次，切完再读。 */
@@ -146,7 +147,12 @@ export function GrokBotTab({ account }: { account: Account }) {
     let value: T;
     try {
       value = await work();
+      setTccBlocked(false);
     } catch (err) {
+      const text = errorText(err);
+      if (text.includes("Operation not permitted") || text.includes("os error 1")) {
+        setTccBlocked(true);
+      }
       toast.error(msg.error, { detail: err });
       setBusy(null);
       return;
@@ -317,6 +323,23 @@ export function GrokBotTab({ account }: { account: Account }) {
 
   return (
     <div className="cdr-pane">
+      {tccBlocked ? (
+        <Banner
+          tone="warn"
+          title="需要 macOS「完全磁盘访问权限」才能读取 Grok Bot 登录态"
+          hint="检测到 Operation not permitted (os error 1)。点右侧打开系统设置，勾选 Nexus（若已勾选，先取消再重新勾选），然后重试。"
+          action={
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => void perms.openSettings("full_disk_access")}
+            >
+              <Icon name="external" size={13} />
+              打开完全磁盘访问权限
+            </button>
+          }
+        />
+      ) : null}
       <DrawerSection title="Grok 额度" aside="换凭证下一发生效，不用重启 Cursor">
         <div className="cdr-rows">
           <StatusRow

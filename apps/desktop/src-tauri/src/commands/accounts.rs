@@ -940,6 +940,169 @@ pub async fn accounts_add_to_switch_book(
     state.switcher.adopt(&bundle, account.note.as_deref())
 }
 
+/// 用系统无痕 / 隐私浏览器窗口打开指定链接（防浏览器旧 Cookie 串号）。
+#[tauri::command(async)]
+pub fn accounts_open_url_incognito(app: AppHandle, url: String) -> Result<bool> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("http://127.0.0.1"))
+    {
+        return Err(AppError::invalid("只允许在无痕窗口打开 https 或本机链接。"));
+    }
+    open_in_browser(&app, trimmed)
+}
+
+/// 独立配置多开：为该账号生成专属 `--user-data-dir` 与固定机器码，并共享主扩展目录，
+/// 在不关闭当前主窗口的前提下直接拉起第二个 Grok Build / Cursor 窗口。
+#[tauri::command]
+pub async fn accounts_launch_isolated(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<nexus_cursor::IsolatedProfileLaunch> {
+    let id = AccountId::from_raw(id);
+    let account = state.accounts.repo.get(&id)?;
+    if !account.can_write_cursor_login() {
+        let err = AppError::new(
+            ErrorCode::ProfileIncomplete,
+            format!("{} 不能直接用于独立窗口多开。", account.email),
+        );
+        return Err(if account.web_session_only() {
+            err.with_hint("这是网站会话（type=web）。请先点击「转成桌面会话」或重新授权获取桌面凭证。")
+        } else {
+            err.with_hint("需要 refresh token 或未过期的桌面 session（type=session）。")
+        });
+    }
+
+    let session = state.accounts.session(&id).await?;
+    let refresh = match state.accounts.repo.secret(&id, AccountSecret::Refresh)? {
+        Some(r) => r,
+        None => session.access_token.clone(),
+    };
+
+    let mut bundle = AuthBundle::new();
+    bundle.insert("cursorAuth/cachedEmail", &account.email);
+    bundle.insert("cursorAuth/accessToken", session.access_token.expose());
+    bundle.insert("cursorAuth/refreshToken", refresh.expose());
+    bundle.insert("cursorAuth/cachedUserId", &session.user_id);
+    if let Some(plan) = account.membership.as_deref() {
+        bundle.insert("cursorAuth/stripeMembershipType", plan);
+    }
+    if let Some(t) = account.signup_type.as_deref() {
+        bundle.insert("cursorAuth/cachedSignUpType", t);
+    }
+
+    let safe_id: String = id
+        .as_str()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let folder = if safe_id.is_empty() {
+        "default".to_string()
+    } else {
+        safe_id
+    };
+    let profile_dir = state.home_dir.join(".roviix").join("profiles").join(folder);
+    let ext_dir = state.home_dir.join(".cursor").join("extensions");
+    let app_dir = state.switcher.cursor().paths.app.clone();
+    let main_settings = state
+        .switcher
+        .cursor()
+        .paths
+        .user_dir
+        .join("User/settings.json");
+
+    let launch = crate::commands::switcher::run_blocking(move || {
+        nexus_cursor::launch_isolated_profile(
+            app_dir.as_deref(),
+            &profile_dir,
+            Some(&ext_dir),
+            Some(&main_settings),
+            &bundle,
+        )
+    })
+    .await?;
+
+    activity::info(
+        &state.db,
+        "accounts",
+        Some(&account.email),
+        format!(
+            "已用独立配置窗口打开（机器码 {}，扩展{}）",
+            launch.machine_short,
+            if launch.extensions_shared {
+                "已共享"
+            } else {
+                "独立"
+            }
+        ),
+    );
+    Ok(launch)
+}
+
+/// 切换前快速在线探活结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountHealthProbe {
+    pub ok: bool,
+    pub email: String,
+    pub membership: Option<String>,
+    pub subscription_status: Option<String>,
+    pub auto_percent_used: Option<f64>,
+    pub api_percent_used: Option<f64>,
+    pub warning: Option<String>,
+}
+
+/// 切换前快速探活：刷新一次实时用量与订阅状态，提前暴露 401/失效、欠费（past_due）或额度打满。
+#[tauri::command]
+pub async fn accounts_probe_health(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AccountHealthProbe> {
+    let aid = AccountId::from_raw(id);
+    let account = state.accounts.repo.get(&aid)?;
+    match state.accounts.refresh_usage(&aid, None).await {
+        Ok(usage) => {
+            let sub = usage.subscription_status.clone();
+            let warning = match sub.as_deref() {
+                Some("past_due") | Some("unpaid") => {
+                    Some("该账号存在未支付账单（past_due），切入后请求可能被 Cursor 拦截。".into())
+                }
+                Some("canceled") => Some("该账号订阅已取消，仅剩基础或免费额度。".into()),
+                _ => {
+                    let auto_full = usage.auto_percent_used.is_some_and(|v| v >= 99.5);
+                    let api_full = usage.api_percent_used.is_some_and(|v| v >= 99.5);
+                    if auto_full && api_full {
+                        Some("Auto 与 API 额度均已打满（100%）。".into())
+                    } else if api_full {
+                        Some("API 额度已打满（100%），高级模型可能无法使用。".into())
+                    } else {
+                        None
+                    }
+                }
+            };
+            Ok(AccountHealthProbe {
+                ok: warning.is_none(),
+                email: usage.email.unwrap_or(account.email),
+                membership: usage.plan.or(account.membership),
+                subscription_status: sub,
+                auto_percent_used: usage.auto_percent_used,
+                api_percent_used: usage.api_percent_used,
+                warning,
+            })
+        }
+        Err(err) => Ok(AccountHealthProbe {
+            ok: false,
+            email: account.email,
+            membership: account.membership,
+            subscription_status: None,
+            auto_percent_used: None,
+            api_percent_used: None,
+            warning: Some(err.message),
+        }),
+    }
+}
+
 /// 用系统浏览器打开。优先隐私 / 无痕窗口，避免默认配置文件里已登录的 Cursor / X（SpaceXSI）账号自动串号。
 ///
 /// **不在应用内 WebView 打开任何远程页面**（§4.4）。找不到支持无痕参数的浏览器时回落到默认浏览器，并返回 `Ok(false)`。

@@ -538,6 +538,26 @@ impl StateDb {
 
     /// 把一套 auth 键写进去。**调用方必须先确保 Cursor 已退出。**
     ///
+    /// 若库文件还不存在，建出空库和标准的 `ItemTable`。
+    ///
+    /// 只给独立配置多开目录（`--user-data-dir`）用；主 Cursor 目录必须走 `open()` 的
+    /// fail-closed 校验，不能随便建空库。
+    pub fn ensure_initialized(&self) -> Result<()> {
+        if self.path.is_file() {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = rusqlite::Connection::open(&self.path)
+            .map_err(|err| schema_error(err, &self.path))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);",
+        )
+        .map_err(|err| schema_error(err, &self.path))?;
+        Ok(())
+    }
+
     /// `clear_first`：先删掉白名单里的全部键再写。切号必须开 —— 目标号没有的字段
     /// 不该残留上一个号的值。清和写在**同一事务**里：中途进程被杀，库要么是切换前、
     /// 要么是切换后，不存在未登录的中间态（§5.1）。

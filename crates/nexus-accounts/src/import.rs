@@ -217,23 +217,43 @@ fn is_api_key(s: &str) -> bool {
 }
 
 fn is_tokenish(s: &str) -> bool {
-    s.contains("::") || s.starts_with("eyJ") || is_api_key(s)
+    let t = s
+        .trim()
+        .strip_prefix("WorkosCursorSessionToken=")
+        .unwrap_or(s.trim());
+    t.contains("::")
+        || t.contains("%3A%3A")
+        || t.contains("%3a%3a")
+        || t.starts_with("eyJ")
+        || is_api_key(t)
 }
 
 fn decode_jwt_payload(jwt: &str) -> Option<serde_json::Value> {
     let payload = jwt.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
+        .decode(payload.trim_end_matches('='))
         .ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn jwt_exp_secs(jwt: &str) -> u64 {
+    decode_jwt_payload(jwt)
+        .and_then(|p| p.get("exp").and_then(|v| v.as_u64()))
+        .unwrap_or(0)
 }
 
 /// 把一段 token 归类写进目标记录。
 ///
 /// `type=web/session` 是 WorkOS 会话（access 侧，配 cookie 用）；否则当 refresh。
-/// 卖家给的裸 JWT 绝大多数是会话 token。
+/// 若同一行给出两把 `type=session` JWT（如 `email----<session1>----user_xxx::<session2>`），
+/// 按 `exp` 较新的写 `access_token`，另一把保留进 `refresh_token`，避免被覆盖成「仅会话」。
 fn apply_token(target: &mut ParsedAccount, raw: &str) {
-    let tok = raw.replace("%3A%3A", "::").replace("%3a%3a", "::");
+    let tok = raw
+        .trim()
+        .strip_prefix("WorkosCursorSessionToken=")
+        .unwrap_or(raw.trim())
+        .replace("%3A%3A", "::")
+        .replace("%3a%3a", "::");
     let tok = tok.trim();
 
     if is_api_key(tok) {
@@ -257,6 +277,23 @@ fn apply_token(target: &mut ParsedAccount, raw: &str) {
         .unwrap_or_default();
 
     if kind == "web" || kind == "session" || tok.contains("::") {
+        if kind == "session" {
+            if let Some(prev) = target.access_token.clone() {
+                if prev != jwt {
+                    let prev_exp = jwt_exp_secs(&prev);
+                    let new_exp = jwt_exp_secs(jwt);
+                    if new_exp >= prev_exp {
+                        if target.refresh_token.is_none() {
+                            target.refresh_token = Some(prev);
+                        }
+                        target.access_token = Some(jwt.to_string());
+                    } else if target.refresh_token.is_none() {
+                        target.refresh_token = Some(jwt.to_string());
+                    }
+                    return;
+                }
+            }
+        }
         target.access_token = Some(jwt.to_string());
     } else {
         target.refresh_token = Some(jwt.to_string());
@@ -295,9 +332,51 @@ fn stitch_wrapped_tokens(lines: &[&str]) -> Vec<String> {
     out
 }
 
-/// 一行 `----` 分隔的自包含记录。
+/// 清理从微信/网页复制带出的 Markdown `[text](mailto:...)` 包裹，并把 4 个以上连续 `-` 归一化为 `----`。
+fn normalize_delimited_line(line: &str) -> String {
+    let mut s = line.trim().to_string();
+    // 剥离 `[xxx](mailto:xxx)` 外壳，只保留显示文本
+    while let Some(open_m) = s.find("](mailto:") {
+        if let Some(close_p) = s[open_m..].find(')') {
+            let end = open_m + close_p + 1;
+            let before = s[..open_m].strip_prefix('[').unwrap_or(&s[..open_m]);
+            s = format!("{before}{}", &s[end..]);
+        } else {
+            break;
+        }
+    }
+    // 把 4 个及以上的连续连字符（如 ----- / ------）统一归一为 ----，不影响密码里的 1~3 个连字符
+    let mut out = String::with_capacity(s.len());
+    let mut dashes = 0usize;
+    for ch in s.chars() {
+        if ch == '-' {
+            dashes += 1;
+        } else {
+            if dashes >= 4 {
+                out.push_str("----");
+            } else {
+                for _ in 0..dashes {
+                    out.push('-');
+                }
+            }
+            dashes = 0;
+            out.push(ch);
+        }
+    }
+    if dashes >= 4 {
+        out.push_str("----");
+    } else {
+        for _ in 0..dashes {
+            out.push('-');
+        }
+    }
+    out
+}
+
+/// 一行 `----`（或 4+ 连续 `-`）分隔的自包含记录。
 fn parse_delimited(line: &str) -> Option<ParsedAccount> {
-    let segs: Vec<&str> = line
+    let normalized = normalize_delimited_line(line);
+    let segs: Vec<&str> = normalized
         .split("----")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -671,5 +750,29 @@ mod tests {
         assert_eq!(n.cursor_password.as_deref(), Some("pw"));
         assert_eq!(n.email_password.as_deref(), Some("epw"));
         assert!(n.qualify().is_ok());
+    }
+
+    #[test]
+    fn dual_session_six_hyphens_and_markdown_mailto_are_normalized() {
+        let older = jwt(serde_json::json!({
+            "sub": "auth0|user_1",
+            "type": "session",
+            "exp": 1_800_000_000_i64
+        }));
+        let newer = jwt(serde_json::json!({
+            "sub": "auth0|user_1",
+            "type": "session",
+            "exp": 1_805_000_000_i64
+        }));
+        let line = format!(
+            "[user@outlook.com------{older}](mailto:user@outlook.com------{older})-----WorkosCursorSessionToken=user_1%3A%3A{newer}"
+        );
+        let (accounts, skipped) = parse_dump(&line);
+        assert!(skipped.is_empty(), "skipped={skipped:?}");
+        assert_eq!(accounts.len(), 1);
+        let a = &accounts[0];
+        assert_eq!(a.email, "user@outlook.com");
+        assert_eq!(a.access_token.as_deref(), Some(newer.as_str()));
+        assert_eq!(a.refresh_token.as_deref(), Some(older.as_str()));
     }
 }

@@ -172,6 +172,22 @@ export interface SwitchOutcome {
   hot: boolean;
 }
 
+export interface IsolatedProfileLaunch {
+  profileDir: string;
+  machineShort: string;
+  extensionsShared: boolean;
+}
+
+export interface AccountHealthProbe {
+  ok: boolean;
+  email: string;
+  membership?: string | null;
+  subscriptionStatus?: string | null;
+  autoPercentUsed?: number | null;
+  apiPercentUsed?: number | null;
+  warning?: string | null;
+}
+
 // ── 我的账号 ─────────────────────────────────────────────────────────────────
 
 export type AccountSource = "local" | "purchased";

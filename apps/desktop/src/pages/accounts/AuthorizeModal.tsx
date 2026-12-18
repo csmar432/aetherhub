@@ -171,8 +171,20 @@ export function AuthorizeModal({ account, onClose }: { account: Account; onClose
                 ? `已在默认浏览器打开登录页，已等 ${state.elapsedSecs} 秒`
                 : "未找到无痕模式浏览器，已在默认浏览器打开"
             }
-            hint="登录会经过 SpaceXSI / X 统一认证，谨防默认浏览器中已登录的个人 X / Grok 账号自动串号；建议点右侧复制链接，手动用隐私窗口打开。"
-            action={<CopyButton value={started.loginUrl} label="复制链接" />}
+            hint="登录会经过 SpaceXSI / X 统一认证，谨防默认浏览器中已登录的个人 X / Grok 账号自动串号；建议点右侧「无痕重开」或复制链接用隐私窗口打开。"
+            action={
+              <span className="row" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void accounts.openUrlIncognito(started.loginUrl).catch(setError)}
+                >
+                  <Icon name="external" size={13} />
+                  无痕重开
+                </button>
+                <CopyButton value={started.loginUrl} label="复制链接" />
+              </span>
+            }
           />
         ) : (
           <Banner
@@ -181,8 +193,20 @@ export function AuthorizeModal({ account, onClose }: { account: Account; onClose
                 ? `等隐私窗口里完成登录，已等 ${state.elapsedSecs} 秒`
                 : "已打开隐私窗口，等你登录"
             }
-            hint="登录会跳转 accounts.spacexsi.com；没弹出来的话，复制链接自己用无痕窗口打开。"
-            action={<CopyButton value={started.loginUrl} label="复制链接" />}
+            hint="登录会跳转 accounts.spacexsi.com；若遇 Sign-in failed internal error，请切换代理节点后点右侧「无痕重开」。"
+            action={
+              <span className="row" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void accounts.openUrlIncognito(started.loginUrl).catch(setError)}
+                >
+                  <Icon name="external" size={13} />
+                  无痕重开
+                </button>
+                <CopyButton value={started.loginUrl} label="复制链接" />
+              </span>
+            }
           />
         )}
 

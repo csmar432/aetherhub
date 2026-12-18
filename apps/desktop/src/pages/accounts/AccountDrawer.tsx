@@ -193,6 +193,7 @@ export function AccountDrawer({
           <Icon name="external" size={13} />
           {account.hasRefresh ? "重新授权" : "授权"}
         </button>
+        <IsolatedLaunchKey account={account} shown={shown} />
         <SwitchKey
           account={account}
           shown={shown}
@@ -347,6 +348,21 @@ function SwitchKey({
     }
     setBusy(true);
     try {
+      // 切换前在线探活：提前发现已失效(401)、欠费(past_due)或额度打满，避免盲切中断工作流。
+      try {
+        const probe = await accounts.probeHealth(account.id);
+        if (!probe.ok && probe.warning) {
+          const proceed = await confirm(
+            `切号前在线探活发现异常：${probe.warning}\n\n仍要继续切入 ${shown} 吗？`,
+            { title: "账号状态异常提醒", okLabel: "仍要切号", danger: true },
+          );
+          if (!proceed) {
+            return;
+          }
+        }
+      } catch {
+        // 探活本身网络异常时不阻断切号，交由后续流程处理
+      }
       const outcome = await switchAccountIntoCursor(account, { confirmed: true });
       toast.ok(`已切到 ${shownEmail(outcome?.email || account.email, masked)}`);
     } catch (err) {
@@ -379,6 +395,48 @@ function SwitchKey({
     >
       {busy ? <Spinner /> : <Icon name="switcher" size={13} />}
       {busy ? "切换中" : armed ? "确认热切？" : inSwitchPool === false ? "加入切号池并切号" : "切号"}
+    </button>
+  );
+}
+
+/** 独立配置多开键：不关闭当前主窗口，以专属 --user-data-dir + 固定机器码拉起新窗口。 */
+function IsolatedLaunchKey({ account, shown }: { account: Account; shown: string }) {
+  const [busy, setBusy] = useState(false);
+  const canLaunch =
+    account.status !== "dead" &&
+    (account.hasRefresh || (hasLiveAccess(account) && account.accessTokenType === "session"));
+
+  async function launch() {
+    if (busy || !canLaunch) return;
+    setBusy(true);
+    try {
+      const res = await accounts.launchIsolated(account.id);
+      toast.ok(
+        `已为 ${shown} 开启独立窗口（机器码 ${res.machineShort}，${res.extensionsShared ? "已共享扩展" : "独立扩展"}）`,
+      );
+    } catch (err) {
+      toast.error("独立窗口多开失败", { detail: err });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      className="btn btn-sm btn-soft"
+      disabled={!canLaunch || busy}
+      onClick={() => void launch()}
+      title={
+        canLaunch
+          ? "用独立配置目录新开一个 Grok Build / Cursor 窗口（绑定固定机器码、共享扩展，磁盘增量约 20MB），不中断当前正在跑的主窗口"
+          : account.accessTokenType === "web"
+            ? "网站 web 会话不能直接多开，请先转成桌面 session 或重新授权"
+            : "需要 refresh token 或未过期的桌面 session"
+      }
+    >
+      {busy ? <Spinner /> : <Icon name="external" size={13} />}
+      {busy ? "启动中" : "独立多开"}
     </button>
   );
 }
