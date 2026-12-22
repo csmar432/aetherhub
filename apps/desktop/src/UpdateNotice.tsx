@@ -47,7 +47,7 @@ export function UpdateNotice() {
   if (detected.kind === "release") {
     const { release } = detected;
     return (
-      <section className="update-notice" aria-live="polite" aria-label="Nexus 更新">
+      <section className="update-notice" aria-live="polite" aria-label="AetherHub 更新">
         <div className="update-mark" aria-hidden>
           ↓
         </div>

@@ -22,6 +22,7 @@
 use crate::error::{UpstreamError, UpstreamKind};
 use crate::lane::{BoxFuture, Credential, Lane, Outcome};
 use crate::normalized::{ChatRequest, Completion};
+use crate::priority::RoutingPolicy;
 use crate::upstream::{DeltaSink, Upstream};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,12 @@ pub const CURSOR_STREAM_UNAVAILABLE_REASON: &str =
     "Cursor 标准对话中转当前不可用：普通 Cursor 会话与 User API Key 票据无法调用低层 InferenceService/Stream；Grok Bot 只在官方有状态 harness 内验证可用，不能无损承载外部标准请求。账号管理、切号和 CRSR 不受影响，请把客户端路由改到其他通道。";
 pub const CHATGPT: ChannelId = "chatgpt";
 pub const GROK: ChannelId = "grok";
+/// 本机 Grok Bot 原生反代通道（`grokbot/`，复用 Cursor 账号池，Opus 5.5 保真引擎）。
+pub const GROKBOT: ChannelId = "grokbot";
+/// 腾讯 WorkBuddy / CodeBuddy 独立号池通道（`workbuddy/`）。
+pub const WORKBUDDY: ChannelId = "workbuddy";
+/// 字节跳动豆包网页端独立号池通道（`doubao/`）。
+pub const DOUBAO: ChannelId = "doubao";
 pub const KIRO: ChannelId = "kiro";
 pub const ZCODE: ChannelId = "zcode";
 pub const QODER: ChannelId = "qoder";
@@ -60,6 +67,9 @@ pub fn parse_id(id: &str) -> Option<ChannelId> {
         "cursor" => Some(CURSOR),
         "chatgpt" => Some(CHATGPT),
         "grok" => Some(GROK),
+        "grokbot" | "gb" | "sand" => Some(GROKBOT),
+        "workbuddy" | "wb" | "codebuddy" => Some(WORKBUDDY),
+        "doubao" | "db" => Some(DOUBAO),
         "kiro" => Some(KIRO),
         "zcode" | "glm" => Some(ZCODE),
         "qoder" | "qoder-cn" => Some(QODER),
@@ -73,7 +83,7 @@ pub fn parse_id(id: &str) -> Option<ChannelId> {
 }
 
 /// 设置里能填的通道 id，给报错用。
-pub const KNOWN_IDS: &str = "cursor / chatgpt / grok / kiro / zcode / qoder / claude / antigravity / gemini-web / provider / mesh";
+pub const KNOWN_IDS: &str = "cursor / chatgpt / grok / grokbot / workbuddy / doubao / kiro / zcode / qoder / claude / antigravity / gemini-web / provider / mesh";
 
 /// 目录 / 接入用的主键：`{通道}/{模型}`。已经带了本通道前缀的原样返回，避免叠两层。
 pub fn qualify(channel: &str, model: &str) -> String {
@@ -424,6 +434,8 @@ pub struct ChannelRegistry {
     missing_default: Channel,
     /// 用户指定的默认通道。和注册表分开一把锁，改设置不用重建通道、也不用重启网关。
     default_id: Arc<RwLock<String>>,
+    /// 多厂商模型路由与优先级策略。和服务层共用同一把锁，改了下一发立刻生效。
+    routing_policy: Arc<RwLock<RoutingPolicy>>,
 }
 
 impl ChannelRegistry {
@@ -440,6 +452,7 @@ impl ChannelRegistry {
                 MISSING_DEFAULT_REASON,
             ),
             default_id: Arc::new(RwLock::new(CURSOR.to_string())),
+            routing_policy: Arc::new(RwLock::new(RoutingPolicy::default())),
         }
     }
 
@@ -447,6 +460,19 @@ impl ChannelRegistry {
     pub fn share_default(mut self, slot: Arc<RwLock<String>>) -> Self {
         self.default_id = slot;
         self
+    }
+
+    /// 跟服务层共用同一把多厂商路由优先级策略锁。
+    pub fn share_routing_policy(mut self, slot: Arc<RwLock<RoutingPolicy>>) -> Self {
+        self.routing_policy = slot;
+        self
+    }
+
+    pub fn routing_policy(&self) -> RoutingPolicy {
+        self.routing_policy
+            .read()
+            .expect("routing policy")
+            .clone()
     }
 
     pub fn with(mut self, channel: Channel) -> Self {
@@ -595,6 +621,69 @@ impl ChannelRegistry {
             base_model: base,
             forced: false,
         }
+    }
+
+    /// 多厂商优先级选路：返回按优先级从高到低排列的候选通道链（供统一单 Key 路由与跨通道故障转移）。
+    ///
+    /// - 显式带前缀（例如 `claude/claude-sonnet-4-6`）：严格返回唯一指定通道，绝不跨通道转移；
+    /// - 裸模型名且 `unified_bare_routing = true`：收集所有就绪且认领/支持该模型的通道，按
+    ///   `model_priorities > channel_order > default_channel > 注册顺序` 排列；
+    /// - 若无多源命中或关闭了统一路由，回退至单通道 [`Self::resolve`]。
+    pub fn resolve_candidates(&self, model: &str, cap: Capability) -> Vec<Resolved<'_>> {
+        let model = model.trim();
+        for ch in self.channels.iter().chain(self.fallbacks.iter()) {
+            if let Some(rest) = ch.strip_prefix(model) {
+                let base = if rest.trim().is_empty() {
+                    fallback_model(ch, cap)
+                } else {
+                    rest.to_string()
+                };
+                return vec![Resolved {
+                    channel: ch,
+                    base_model: base,
+                    forced: true,
+                }];
+            }
+        }
+        let policy = self.routing_policy();
+        if !policy.unified_bare_routing || model.is_empty() || cap != Capability::Chat {
+            return vec![self.resolve(model, cap)];
+        }
+        // Mesh 对端节点指纹匹配优先直达，不参与普通多厂商排序。
+        if let Some(mesh_ch) = self
+            .channels
+            .iter()
+            .find(|ch| ch.id == MESH && ch.gate.claims_bare(model))
+        {
+            return vec![Resolved {
+                channel: mesh_ch,
+                base_model: model.to_string(),
+                forced: false,
+            }];
+        }
+        let default_id = self.default_id();
+        let mut matched: Vec<&Channel> = self
+            .channels
+            .iter()
+            .filter(|ch| {
+                ch.id != MESH
+                    && ch.gate.unavailable_reason().is_none()
+                    && ch.gate.ready()
+                    && (ch.gate.claims_bare(model) || ch.gate.owns(cap, model))
+            })
+            .collect();
+        if matched.is_empty() {
+            return vec![self.resolve(model, cap)];
+        }
+        policy.sort_channels(model, &default_id, &mut matched);
+        matched
+            .into_iter()
+            .map(|ch| Resolved {
+                channel: ch,
+                base_model: model.to_string(),
+                forced: false,
+            })
+            .collect()
     }
 }
 

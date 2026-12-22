@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Nexus",
-  "version": "0.10.3",
-  "identifier": "com.roviix.nexus",
+  "productName": "AetherHub",
+  "version": "0.11.0",
+  "identifier": "com.aetherhub.app",
   "build": {
     "beforeDevCommand": "npm run dev:vite",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Nexus",
+        "title": "AetherHub · 灵枢网关",
         "width": 1240,
         "height": 840,
         "minWidth": 940,
@@ -47,10 +47,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "copyright": "© 2026 Roviix",
+    "copyright": "© 2026 AetherHub",
     "category": "DeveloperTool",
-    "shortDescription": "本地 AI 网关与多平台账号池",
-    "longDescription": "把 Cursor / ChatGPT / Grok / Kiro 订阅号接成一个本机的 OpenAI / Anthropic 兼容网关，并管理、切换这些账号。",
+    "shortDescription": "灵枢网关 · 多厂商统一 AI 路由与号池中枢",
+    "longDescription": "将 Cursor / ChatGPT / Grok / Grok Bot 反代 / WorkBuddy / 豆包 / Kiro 等多厂商号池聚合成统一单 Key 本地 AI 网关，支持同名模型优先级路由与跨通道自动容灾。",
     "macOS": {
       "minimumSystemVersion": "10.15"
     },

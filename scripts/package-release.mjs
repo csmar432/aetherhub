@@ -141,11 +141,11 @@ await fs.mkdir(outputDirectory, { recursive: true });
 const installerFiles = [
   {
     source: macInstaller,
-    filename: `Nexus_${version}_macOS_universal.dmg`,
+    filename: `AetherHub_${version}_macOS_universal.dmg`,
   },
   {
     source: windowsInstaller,
-    filename: `Nexus_${version}_Windows_x64-setup.exe`,
+    filename: `AetherHub_${version}_Windows_x64-setup.exe`,
   },
 ];
 const updaterFiles =
@@ -153,15 +153,15 @@ const updaterFiles =
     ? [
         {
           source: macUpdater,
-          filename: `Nexus_${version}_macOS_universal.app.tar.gz`,
+          filename: `AetherHub_${version}_macOS_universal.app.tar.gz`,
         },
         {
           source: macUpdaterSignature,
-          filename: `Nexus_${version}_macOS_universal.app.tar.gz.sig`,
+          filename: `AetherHub_${version}_macOS_universal.app.tar.gz.sig`,
         },
         {
           source: windowsUpdaterSignature,
-          filename: `Nexus_${version}_Windows_x64-setup.exe.sig`,
+          filename: `AetherHub_${version}_Windows_x64-setup.exe.sig`,
         },
       ]
     : [];

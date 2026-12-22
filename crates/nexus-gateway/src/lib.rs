@@ -66,6 +66,7 @@ pub mod cursor;
 pub mod error;
 pub mod gemini_web;
 pub mod grok;
+pub mod grokbot;
 pub mod headers;
 pub mod identity;
 pub mod images;
@@ -82,6 +83,7 @@ pub mod outbound;
 pub mod platform;
 pub mod playground;
 pub mod pricing;
+pub mod priority;
 pub mod proto;
 #[cfg(test)]
 mod proto_tests;
@@ -129,6 +131,7 @@ pub use normalized::{
     Sampling, ToolCall, ToolChoice, ToolDef, ToolResult, Usage,
 };
 pub use outbound::ProxyTestOutcome;
+pub use priority::{build_routing_matrix, ModelChannelOption, ModelRoutingRow, RoutingPolicy};
 pub use server::Gateway;
 pub use service::{
     normalize_bind_host, normalize_public_url, ChannelInput, ChannelPatch, ChannelSnapshot,

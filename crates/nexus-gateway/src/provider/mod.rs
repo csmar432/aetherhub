@@ -17,7 +17,7 @@ pub mod doubao;
 pub mod wire;
 pub mod workbuddy;
 
-use crate::channel::{Capability, Channel, ChannelGate, PROVIDER};
+use crate::channel::{Capability, Channel, ChannelGate, DOUBAO, PROVIDER, WORKBUDDY};
 use crate::error::{UpstreamError, UpstreamKind};
 use crate::identity::DeviceIdentity;
 use crate::lane::{
@@ -26,7 +26,7 @@ use crate::lane::{
 };
 use crate::normalized::{ChatRequest, Completion};
 use crate::upstream::{DeltaSink, Upstream};
-use nexus_store::key_providers::{self, bare_model, KeyProvider};
+use nexus_store::key_providers::{self, bare_model, ApiFormat, AuthField, KeyProvider, KeyProviderInput};
 use nexus_store::{Db, SecretStore};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -57,11 +57,19 @@ fn base_model<'m>(model: &'m str, prefixes: &[&str]) -> &'m str {
 }
 
 /// 这条通道此刻能派的供应商：开着的，且（用户建的通道）在成员里。顺序是供应商列表的顺序。
-fn enabled(db: &Db, members: Option<&ChannelMembers>) -> Vec<KeyProvider> {
+fn enabled(
+    db: &Db,
+    members: Option<&ChannelMembers>,
+    format_filter: Option<ApiFormat>,
+) -> Vec<KeyProvider> {
     match key_providers::list(db) {
         Ok(list) => list
             .into_iter()
-            .filter(|p| p.enabled && members.is_none_or(|m| m.contains_id(&p.id)))
+            .filter(|p| {
+                p.enabled
+                    && members.is_none_or(|m| m.contains_id(&p.id))
+                    && format_filter.is_none_or(|f| p.api_format == f)
+            })
             .collect(),
         Err(err) => {
             tracing::warn!(%err, "读供应商列表失败");
@@ -73,16 +81,17 @@ fn enabled(db: &Db, members: Option<&ChannelMembers>) -> Vec<KeyProvider> {
 pub struct ProviderGate {
     db: Arc<Db>,
     members: Option<Arc<ChannelMembers>>,
+    format_filter: Option<ApiFormat>,
 }
 
 impl ChannelGate for ProviderGate {
     fn ready(&self) -> bool {
-        !enabled(&self.db, self.members.as_deref()).is_empty()
+        !enabled(&self.db, self.members.as_deref(), self.format_filter).is_empty()
     }
 
     fn owns(&self, cap: Capability, base_model: &str) -> bool {
         cap == Capability::Chat
-            && enabled(&self.db, self.members.as_deref())
+            && enabled(&self.db, self.members.as_deref(), self.format_filter)
                 .iter()
                 .any(|p| p.serves(base_model))
     }
@@ -92,7 +101,7 @@ impl ChannelGate for ProviderGate {
             return Vec::new();
         }
         let mut out: Vec<String> = Vec::new();
-        for p in enabled(&self.db, self.members.as_deref()) {
+        for p in enabled(&self.db, self.members.as_deref(), self.format_filter) {
             for m in p.models {
                 if !out.iter().any(|e| e.eq_ignore_ascii_case(&m)) {
                     out.push(m);
@@ -141,6 +150,8 @@ pub struct ProviderLane {
     state: Mutex<LaneState>,
     /// 用户建的通道：只派挑进来的那几家。`None` = 全部开着的供应商（测试、探针）。
     members: Option<Arc<ChannelMembers>>,
+    /// 若设置，则只接管对应协议的独立号池（如 `ApiFormat::Workbuddy` / `ApiFormat::Doubao`）。
+    format_filter: Option<ApiFormat>,
     /// 这条通道自己的前缀：请求带着 `team-a/…` 进来，比清单之前要先剥掉。换通道表时会更新。
     prefixes: RwLock<&'static [&'static str]>,
 }
@@ -152,7 +163,22 @@ impl ProviderLane {
             secrets,
             state: Mutex::new(LaneState::default()),
             members: None,
+            format_filter: None,
             prefixes: RwLock::new(PREFIXES),
+        }
+    }
+
+    /// 独立协议号池（WorkBuddy / 豆包）：只按指定 `ApiFormat` 轮换接力。
+    pub fn with_format(
+        db: Arc<Db>,
+        secrets: Arc<dyn SecretStore>,
+        format: ApiFormat,
+        prefixes: &'static [&'static str],
+    ) -> Self {
+        Self {
+            format_filter: Some(format),
+            prefixes: RwLock::new(prefixes),
+            ..Self::new(db, secrets)
         }
     }
 
@@ -179,7 +205,7 @@ impl ProviderLane {
 
     /// 此刻能派的供应商。
     fn serving_pool(&self) -> Vec<KeyProvider> {
-        enabled(&self.db, self.members.as_deref())
+        enabled(&self.db, self.members.as_deref(), self.format_filter)
     }
 
     /// 队里有没有一家能接。
@@ -556,6 +582,7 @@ impl Upstream for ProviderUpstream {
 /// 供应商通道。lane 单独交回去：服务层要拿它出状态快照、清冷却。门禁和号队看的是同一份成员。
 pub fn provider_channel(lane: Arc<ProviderLane>, db: Arc<Db>) -> Channel {
     let members = lane.members();
+    let format_filter = lane.format_filter;
     Channel {
         id: PROVIDER,
         platform: PROVIDER,
@@ -564,8 +591,216 @@ pub fn provider_channel(lane: Arc<ProviderLane>, db: Arc<Db>) -> Channel {
         prefixes: PREFIXES,
         lane,
         upstream: Arc::new(ProviderUpstream { db: db.clone() }),
-        gate: Arc::new(ProviderGate { db, members }),
+        gate: Arc::new(ProviderGate {
+            db,
+            members,
+            format_filter,
+        }),
         passthrough: false,
+    }
+}
+
+pub const WORKBUDDY_PREFIXES: &[&str] = &["workbuddy/", "wb/", "codebuddy/"];
+pub const DOUBAO_PREFIXES: &[&str] = &["doubao/", "db/"];
+
+pub const WORKBUDDY_DEFAULT_BASE_URL_CN: &str = "https://copilot.tencent.com/v1";
+pub const WORKBUDDY_DEFAULT_BASE_URL_INTL: &str = "https://www.workbuddy.ai/v1";
+pub const WORKBUDDY_DEFAULT_MODELS: &[&str] = &[
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "deepseek-r1",
+    "deepseek-v3",
+    "gpt-5",
+    "gemini-2.5-pro",
+];
+
+/// WorkBuddy 独立号池通道（`workbuddy/`），自动轮换所有启用的 `ApiFormat::Workbuddy` 账号。
+pub fn workbuddy_pool_channel(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Channel {
+    let lane = Arc::new(ProviderLane::with_format(
+        db.clone(),
+        secrets,
+        ApiFormat::Workbuddy,
+        WORKBUDDY_PREFIXES,
+    ));
+    Channel {
+        id: WORKBUDDY,
+        platform: WORKBUDDY,
+        label: "WorkBuddy 号池",
+        vendor: "workbuddy",
+        prefixes: WORKBUDDY_PREFIXES,
+        lane,
+        upstream: Arc::new(ProviderUpstream { db: db.clone() }),
+        gate: Arc::new(ProviderGate {
+            db,
+            members: None,
+            format_filter: Some(ApiFormat::Workbuddy),
+        }),
+        passthrough: false,
+    }
+}
+
+/// 豆包网页端独立号池通道（`doubao/`），自动轮换所有启用的 `ApiFormat::Doubao` 账号。
+pub fn doubao_pool_channel(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Channel {
+    let lane = Arc::new(ProviderLane::with_format(
+        db.clone(),
+        secrets,
+        ApiFormat::Doubao,
+        DOUBAO_PREFIXES,
+    ));
+    Channel {
+        id: DOUBAO,
+        platform: DOUBAO,
+        label: "豆包号池",
+        vendor: "doubao",
+        prefixes: DOUBAO_PREFIXES,
+        lane,
+        upstream: Arc::new(ProviderUpstream { db: db.clone() }),
+        gate: Arc::new(ProviderGate {
+            db,
+            members: None,
+            format_filter: Some(ApiFormat::Doubao),
+        }),
+        passthrough: false,
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolBatchImportResult {
+    pub imported: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// 批量导入 WorkBuddy 号池（每行支持 `token`、`token::uid`、`名称----token::uid`）。
+pub fn batch_import_workbuddy(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    lines: &str,
+    base_url: Option<&str>,
+    models: Option<Vec<String>>,
+) -> PoolBatchImportResult {
+    let url = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(WORKBUDDY_DEFAULT_BASE_URL_CN)
+        .to_string();
+    let model_list: Vec<String> = models
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| WORKBUDDY_DEFAULT_MODELS.iter().map(|s| (*s).to_string()).collect());
+    let existing = key_providers::list(db).unwrap_or_default();
+    let mut seq = existing
+        .iter()
+        .filter(|p| p.api_format == ApiFormat::Workbuddy)
+        .count();
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+
+    for (idx, raw_line) in lines.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (custom_name, cred) = if let Some((left, right)) = line.split_once("----") {
+            (Some(left.trim()), right.trim())
+        } else {
+            (None, line)
+        };
+        if cred.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        seq += 1;
+        let name = custom_name
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("WorkBuddy-{seq}"));
+        let input = KeyProviderInput {
+            id: None,
+            name: name.clone(),
+            website: Some(if workbuddy::is_cn_realm(&url) {
+                "https://www.workbuddy.cn".into()
+            } else {
+                "https://www.workbuddy.ai".into()
+            }),
+            base_url: url.clone(),
+            api_format: ApiFormat::Workbuddy,
+            auth_field: AuthField::AuthToken,
+            api_key: Some(cred.to_string()),
+            models: model_list.clone(),
+            enabled: Some(true),
+        };
+        match key_providers::save(db, secrets, input) {
+            Ok(_) => imported += 1,
+            Err(e) => errors.push(format!("第 {} 行（{}）：{}", idx + 1, name, e)),
+        }
+    }
+    PoolBatchImportResult {
+        imported,
+        skipped,
+        errors,
+    }
+}
+
+/// 批量导入豆包号池（每行支持完整 `Cookie` 或 `名称----Cookie`）。
+pub fn batch_import_doubao(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    lines: &str,
+    models: Option<Vec<String>>,
+) -> PoolBatchImportResult {
+    let model_list: Vec<String> = models
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| doubao::SEED_MODELS.iter().map(|s| (*s).to_string()).collect());
+    let existing = key_providers::list(db).unwrap_or_default();
+    let mut seq = existing
+        .iter()
+        .filter(|p| p.api_format == ApiFormat::Doubao)
+        .count();
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+
+    for (idx, raw_line) in lines.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (custom_name, cookie) = if let Some((left, right)) = line.split_once("----") {
+            (Some(left.trim()), right.trim())
+        } else {
+            (None, line)
+        };
+        if cookie.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        seq += 1;
+        let name = custom_name
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("豆包-{seq}"));
+        let input = KeyProviderInput {
+            id: None,
+            name: name.clone(),
+            website: Some(doubao::DEFAULT_ORIGIN.into()),
+            base_url: format!("{}/chat/completion", doubao::DEFAULT_ORIGIN),
+            api_format: ApiFormat::Doubao,
+            auth_field: AuthField::AuthToken,
+            api_key: Some(cookie.to_string()),
+            models: model_list.clone(),
+            enabled: Some(true),
+        };
+        match key_providers::save(db, secrets, input) {
+            Ok(_) => imported += 1,
+            Err(e) => errors.push(format!("第 {} 行（{}）：{}", idx + 1, name, e)),
+        }
+    }
+    PoolBatchImportResult {
+        imported,
+        skipped,
+        errors,
     }
 }
 
@@ -671,6 +906,7 @@ mod tests {
         let gate = ProviderGate {
             db: db.clone(),
             members: None,
+            format_filter: None,
         };
         assert!(gate.claims_bare("M"));
         assert!(!gate.claims_bare("other"));

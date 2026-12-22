@@ -109,7 +109,7 @@ function Shell() {
         <header className="mobile-header">
           <button type="button" className="mobile-header-brand" aria-label="返回概览" onClick={() => navigate(go("overview"))}>
             <Mark size={19} />
-            <span className="mobile-header-title">Nexus</span>
+            <span className="mobile-header-title">AetherHub</span>
           </button>
           <nav className="mobile-header-nav" aria-label="主导航">
             {[...NAV_GROUPS.flatMap((group) => group.items), settings.id].map((id) => {

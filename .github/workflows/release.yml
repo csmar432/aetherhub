@@ -235,7 +235,7 @@ jobs:
           # macos-latest 的 /bin/bash 是 3.2，没有 globstar。产物路径由
           # `--target universal-apple-darwin` 决定，直接写死。
           bundle_root=target/universal-apple-darwin/release/bundle
-          app="$bundle_root/macos/Nexus.app"
+          app="$bundle_root/macos/AetherHub.app"
           shopt -s nullglob
           dmgs=("$bundle_root"/dmg/*.dmg)
           updater_bundles=("$bundle_root"/macos/*.app.tar.gz)
@@ -272,8 +272,8 @@ jobs:
           dmg_mount="$(mktemp -d)"
           hdiutil attach "${dmgs[0]}" -mountpoint "$dmg_mount" -nobrowse -readonly >/dev/null
           trap 'hdiutil detach "$dmg_mount" -force >/dev/null 2>&1 || true' EXIT
-          test -d "$dmg_mount/Nexus.app"
-          codesign --verify --deep --strict --verbose=2 "$dmg_mount/Nexus.app"
+          test -d "$dmg_mount/AetherHub.app"
+          codesign --verify --deep --strict --verbose=2 "$dmg_mount/AetherHub.app"
           hdiutil detach "$dmg_mount" -force >/dev/null 2>&1 || true
           trap - EXIT
           req="$(codesign -d -r- "$app" 2>&1 | sed -n 's/.*designated => //p')"
@@ -291,7 +291,7 @@ jobs:
           elif [[ -n "${APPLE_CERTIFICATE:-}" ]]; then
             echo "::warning::有 Apple 代码签名证书但公证凭据不全：保留为 Preview，不声明 notarized。"
           else
-            echo "::warning::没有 Apple 证书：ad-hoc 签名（已关闭 hardenedRuntime）。首次下载安装需执行 xattr -cr /Applications/Nexus.app。"
+            echo "::warning::没有 Apple 证书：ad-hoc 签名（已关闭 hardenedRuntime）。首次下载安装需执行 xattr -cr /Applications/AetherHub.app。"
             [[ "$req" == *cdhash* || "$req" == *identifier* ]]
           fi
 
@@ -343,12 +343,12 @@ jobs:
           if [[ -n "$INPUT_RELEASE_NOTES" ]]; then
             printf '%s\n' "$INPUT_RELEASE_NOTES" > release-notes.md
           else
-            printf 'Nexus %s\n' "$RELEASE_VERSION" > release-notes.md
+            printf 'AetherHub（灵枢网关） %s\n' "$RELEASE_VERSION" > release-notes.md
           fi
           if [[ "$SIGNED" != "true" ]]; then
             printf '\n### macOS 安装提示（社区版 ad-hoc 签名）\n' >> release-notes.md
-            printf '本版本未经过 Apple Developer ID 公证。若从浏览器下载后 macOS 提示「已损坏，无法打开」或 Gatekeeper 拦截，将 `Nexus.app` 拖入「应用程序」后在终端执行：\n' >> release-notes.md
-            printf '```bash\nxattr -cr /Applications/Nexus.app\n```\n' >> release-notes.md
+            printf '本版本未经过 Apple Developer ID 公证。若从浏览器下载后 macOS 提示「已损坏，无法打开」或 Gatekeeper 拦截，将 `AetherHub.app` 拖入「应用程序」后在终端执行：\n' >> release-notes.md
+            printf '```bash\nxattr -cr /Applications/AetherHub.app\n```\n' >> release-notes.md
           fi
 
       - name: 标准化产物并生成清单与校验和
@@ -387,14 +387,14 @@ jobs:
             gh release create "$RELEASE_TAG" \
               release-output/* \
               --target "$GITHUB_SHA" \
-              --title "Nexus v${RELEASE_VERSION}" \
+              --title "AetherHub v${RELEASE_VERSION}" \
               --notes-file release-notes.md \
               --prerelease
           else
             gh release create "$RELEASE_TAG" \
               release-output/* \
               --target "$GITHUB_SHA" \
-              --title "Nexus v${RELEASE_VERSION}" \
+              --title "AetherHub v${RELEASE_VERSION}" \
               --notes-file release-notes.md \
               --latest
           fi

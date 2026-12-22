@@ -336,7 +336,7 @@ export function GatewayInspectorModal({
             ) : null}
           </span>
         </Opt>
-        <Opt icon="power" title="随应用启动" desc="打开 Nexus 时自动开启网关" tone={autostart ? "on" : undefined}>
+        <Opt icon="power" title="随应用启动" desc="打开 AetherHub 时自动开启网关" tone={autostart ? "on" : undefined}>
           <Switch checked={autostart} disabled={Boolean(rotated)} label="随应用启动" onChange={setAutostart} />
         </Opt>
         <Opt

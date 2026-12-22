@@ -12,10 +12,12 @@ use nexus_gateway::reqlog::LogEntry;
 use nexus_gateway::sub_keys::{
     SubKeyCreated, SubKeyInput, SubKeyPatch, SubKeyStatement, SubKeyView,
 };
+use nexus_gateway::provider::PoolBatchImportResult;
 use nexus_gateway::{
     local_lan_ipv4s, BundleExportOptions, BundleExportResult, BundleImportOptions,
     BundleImportResult, ChannelInput, ChannelPatch, GatewaySettings, GatewayStatus, MediaJob,
-    PlatformAccountView, ProxyTestOutcome, RecentRequest, SettingsPatch, UsageSummary,
+    ModelRoutingRow, PlatformAccountView, ProxyTestOutcome, RecentRequest, RoutingPolicy,
+    SettingsPatch, UsageSummary,
 };
 use nexus_playground::Endpoint;
 use nexus_store::activity;
@@ -535,4 +537,73 @@ pub async fn gateway_try(
         );
     })
     .await
+}
+
+#[tauri::command(async)]
+pub fn gateway_get_routing_policy(state: State<'_, AppState>) -> Result<RoutingPolicy> {
+    Ok(state.gateway.routing_policy())
+}
+
+#[tauri::command(async)]
+pub fn gateway_set_routing_policy(
+    state: State<'_, AppState>,
+    policy: RoutingPolicy,
+) -> Result<RoutingPolicy> {
+    let saved = state.gateway.set_routing_policy(policy)?;
+    activity::info(
+        &state.db,
+        "gateway",
+        None,
+        format!(
+            "已更新多厂商路由优先级（统一聚合：{}，跨通道容灾：{}，专属覆盖 {} 个模型）",
+            if saved.unified_bare_routing { "开" } else { "关" },
+            if saved.cross_channel_failover { "开" } else { "关" },
+            saved.model_priorities.len()
+        ),
+    );
+    Ok(saved)
+}
+
+#[tauri::command(async)]
+pub fn gateway_model_routing_matrix(state: State<'_, AppState>) -> Result<Vec<ModelRoutingRow>> {
+    Ok(state.gateway.model_routing_matrix())
+}
+
+#[tauri::command(async)]
+pub fn pool_workbuddy_batch_import(
+    state: State<'_, AppState>,
+    lines: String,
+    base_url: Option<String>,
+    models: Option<Vec<String>>,
+) -> Result<PoolBatchImportResult> {
+    let res = state
+        .gateway
+        .batch_import_workbuddy_pool(&lines, base_url.as_deref(), models);
+    if res.imported > 0 {
+        activity::info(
+            &state.db,
+            "accounts",
+            None,
+            format!("WorkBuddy 号池批量导入 {} 个账号", res.imported),
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command(async)]
+pub fn pool_doubao_batch_import(
+    state: State<'_, AppState>,
+    lines: String,
+    models: Option<Vec<String>>,
+) -> Result<PoolBatchImportResult> {
+    let res = state.gateway.batch_import_doubao_pool(&lines, models);
+    if res.imported > 0 {
+        activity::info(
+            &state.db,
+            "accounts",
+            None,
+            format!("豆包号池批量导入 {} 个账号", res.imported),
+        );
+    }
+    Ok(res)
 }

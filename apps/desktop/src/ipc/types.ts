@@ -2102,4 +2102,32 @@ export interface AutoAssignOutcome {
   bindings: AccountProxyBinding[];
 }
 
+export interface RoutingPolicy {
+  unifiedBareRouting: boolean;
+  crossChannelFailover: boolean;
+  channelOrder: string[];
+  modelPriorities: Record<string, string[]>;
+}
+
+export interface ModelChannelOption {
+  channelId: string;
+  label: string;
+  platform: string;
+  vendor: string;
+  ready: boolean;
+}
+
+export interface ModelRoutingRow {
+  model: string;
+  channels: ModelChannelOption[];
+  hasOverride: boolean;
+  multiSource: boolean;
+}
+
+export interface PoolBatchImportResult {
+  imported: number;
+  skipped: number;
+  errors: string[];
+}
+
 

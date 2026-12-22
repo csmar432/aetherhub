@@ -62,7 +62,7 @@ try {
   // 给了 --base-url：所有地址都挂在这一版 Release 的资产前缀下。
   assert.equal(
     release.artifacts.find((artifact) => artifact.platform === "macos").url,
-    "https://github.com/example/nexus/releases/download/v0.1.0/Nexus_0.1.0_macOS_universal.dmg",
+    "https://github.com/example/nexus/releases/download/v0.1.0/AetherHub_0.1.0_macOS_universal.dmg",
   );
   assert.equal(
     release.checksumFiles.sha256,
@@ -74,7 +74,7 @@ try {
   );
   assert.equal(
     latest.platforms["windows-x86_64"].url,
-    "https://github.com/example/nexus/releases/download/v0.1.0/Nexus_0.1.0_Windows_x64-setup.exe",
+    "https://github.com/example/nexus/releases/download/v0.1.0/AetherHub_0.1.0_Windows_x64-setup.exe",
   );
   assert.deepEqual(Object.keys(latest.platforms).sort(), [
     "darwin-aarch64",
@@ -160,7 +160,7 @@ try {
   const bareRelease = JSON.parse(await fs.readFile(path.join(bareOutput, "release.json"), "utf8"));
   assert.equal(
     bareRelease.artifacts.find((artifact) => artifact.platform === "macos").url,
-    "Nexus_0.1.0-preview.2_macOS_universal.dmg",
+    "AetherHub_0.1.0-preview.2_macOS_universal.dmg",
   );
   assert.equal(bareRelease.checksumFiles.sha256, "SHA256SUMS");
   await assert.rejects(fs.access(path.join(bareOutput, "latest.json")));

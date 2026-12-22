@@ -1016,6 +1016,54 @@ fn authenticate_billable(gw: &Gateway, headers: &HeaderMap) -> Result<AuthPrinci
     Ok(principal)
 }
 
+/// 统一多厂商候选链解析：
+/// - 显式前缀 → 单一指定通道；
+/// - 裸模型名 → 按 `RoutingPolicy` 返回优先级排序的候选通道列表（并过滤掉当前子密钥无权访问的通道）。
+/// 返回 `(candidates, did_fallback)`。
+fn resolve_candidates_for_capability<'a>(
+    reg: &'a ChannelRegistry,
+    principal: &AuthPrincipal,
+    target: &str,
+    requested: &str,
+    cap: Capability,
+) -> (Vec<(&'a Channel, String)>, bool) {
+    let resolved_list = reg.resolve_candidates(target, cap);
+    let explicit_cursor = requested
+        .trim()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("cursor/"))
+        || target
+            .trim()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("cursor/"));
+    if resolved_list.len() == 1
+        && resolved_list[0].channel.id == crate::channel::CURSOR
+        && resolved_list[0].channel.gate.unavailable_reason().is_some()
+        && !explicit_cursor
+        && !resolved_list[0].base_model.trim().is_empty()
+    {
+        let (ch, base, did_fb) = resolve_for_capability(reg, target, requested, cap);
+        return (vec![(ch, base)], did_fb);
+    }
+    let forced = resolved_list.first().is_some_and(|r| r.forced);
+    let filtered: Vec<(&'a Channel, String)> = resolved_list
+        .into_iter()
+        .filter(|r| {
+            forced
+                || principal
+                    .sub_key()
+                    .is_none_or(|sk| sk.allows_channel(r.channel.id))
+        })
+        .map(|r| (r.channel, r.base_model))
+        .collect();
+    if !filtered.is_empty() {
+        let did_fb = !forced && filtered[0].0.id != reg.default_id();
+        return (filtered, did_fb);
+    }
+    let (ch, base, did_fb) = resolve_for_capability(reg, target, requested, cap);
+    (vec![(ch, base)], did_fb)
+}
+
 /// 智能裸模型回退：若默认通道仍是已停用对话的 `"cursor"`，且调用方传的是**裸模型名**（未显式写 `cursor/`），
 /// 先看 `reg.extras()` 里有没有就绪通道认领（`claims_bare` / `owns`）这个裸名，有就走它而不是撞 503 墓碑。
 fn resolve_for_capability<'a>(
@@ -1349,8 +1397,9 @@ async fn handle(
     let requested = parsed.request.model.clone();
     let target = gw.scoped_model_for(&principal, client, &requested);
     let reg = gw.registry();
-    let (resolved_channel, resolved_base_model, did_fallback) =
-        resolve_for_capability(&reg, &target, &requested, Capability::Chat);
+    let (candidates, did_fallback) =
+        resolve_candidates_for_capability(&reg, &principal, &target, &requested, Capability::Chat);
+    let (resolved_channel, resolved_base_model) = candidates[0].clone();
     if let Some(sk) = principal.sub_key() {
         if !sk.allows_channel(resolved_channel.id) {
             let msg = format!(
@@ -1668,90 +1717,151 @@ async fn relay(
     progress: Option<&Arc<StreamProgress>>,
     on_delta: &mut (dyn FnMut(Delta) + Send),
 ) -> Result<Completion, UpstreamError> {
-    let model = ctx.model_label.as_str();
-    let mut last: Option<UpstreamError> = None;
-    let mut tried: Vec<String> = Vec::new();
     let reg = gw.registry();
-    let (route, _, _) = resolve_for_capability(&reg, model, &ctx.requested, Capability::Chat);
-    if let Some(reason) = route.gate.unavailable_reason() {
-        let error = UpstreamError::new(UpstreamKind::Upstream, 503, reason);
-        log_unserved(gw, ctx, route.id, &error);
-        return Err(error);
+    let policy = reg.routing_policy();
+    // 若客户端传的是裸名且开启跨通道容灾，按优先级拿到完整候选通道链；显式前缀则只有单一通道。
+    let target = gw.scoped_model_for(principal, ctx.client, &ctx.requested);
+    let (mut candidates, _) =
+        resolve_candidates_for_capability(&reg, principal, &target, &ctx.requested, Capability::Chat);
+    if !policy.cross_channel_failover && candidates.len() > 1 {
+        candidates.truncate(1);
     }
-    let switch_on_upstream = route.lane.switch_helps_on_upstream_error();
-    for attempt in 1..=MAX_ACCOUNT_ATTEMPTS {
-        let credential = match route.lane.acquire(model).await {
-            Ok(c) => c,
-            Err(e) => {
-                if last.is_none() {
-                    log_unserved(gw, ctx, route.id, &e);
-                }
-                return Err(last.unwrap_or(e));
-            }
-        };
-        if let (Some(e), true) = (&last, tried.contains(&credential.label)) {
-            return Err(e.clone());
-        }
-        tried.push(credential.label.clone());
-        let started = std::time::Instant::now();
-        if let Some(p) = progress {
-            p.begin_attempt(route.id, &credential.label, started, attempt as u8);
-        }
-        let mut emitted = false;
-        let mut sink = |d: Delta| {
-            if reaches_the_client(&d) {
-                emitted = true;
-            }
-            if let Some(p) = progress {
-                p.observe_delta(&d);
-            }
-            on_delta(d);
-        };
-        let failover_cleaned;
-        let effective_req = if attempt > 1 {
-            failover_cleaned = sanitize_request_for_account_failover(request);
-            &failover_cleaned
-        } else {
-            request
-        };
-        let result = route
-            .upstream
-            .stream(&credential, effective_req, &mut sink)
-            .await;
-        if let Some(p) = progress {
-            p.mark_settled();
-        }
-        settle(
-            gw,
-            route,
-            &credential,
-            ctx,
-            principal,
-            &result,
-            started,
-            attempt as u8,
-        );
-        match result {
-            Err(e)
-                if !emitted
-                    && attempt < MAX_ACCOUNT_ATTEMPTS
-                    && (e.kind.blames_account()
-                        || (switch_on_upstream
-                            && matches!(
-                                e.kind,
-                                UpstreamKind::Upstream | UpstreamKind::Timeout
-                            ))) =>
-            {
+
+    let mut global_last: Option<UpstreamError> = None;
+    let mut emitted_any = false;
+
+    for (ch_idx, (route, base_model)) in candidates.iter().enumerate() {
+        let model_label = qualify(route.id, base_model);
+        if let Some(reason) = route.gate.unavailable_reason() {
+            let error = UpstreamError::new(UpstreamKind::Upstream, 503, reason);
+            if ch_idx + 1 < candidates.len() {
                 tracing::info!(
-                    account = %credential.label, model, kind = e.kind.as_str(), status = e.status, attempt,
-                    "这个号出不了，换号重来"
+                    from_channel = route.id,
+                    to_channel = candidates[ch_idx + 1].0.id,
+                    model = %base_model,
+                    "当前通道不可用，按优先级自动故障转移至下一通道"
                 );
-                last = Some(e);
+                global_last = Some(error);
+                continue;
             }
-            other => return other,
+            log_unserved(gw, ctx, route.id, &error);
+            return Err(global_last.unwrap_or(error));
+        }
+
+        let mut last: Option<UpstreamError> = None;
+        let mut tried: Vec<String> = Vec::new();
+        let switch_on_upstream = route.lane.switch_helps_on_upstream_error();
+        let mut channel_ctx = ctx.clone();
+        channel_ctx.model_label = model_label.clone();
+
+        for attempt in 1..=MAX_ACCOUNT_ATTEMPTS {
+            let credential = match route.lane.acquire(&model_label).await {
+                Ok(c) => c,
+                Err(e) => {
+                    if last.is_none() && ch_idx + 1 >= candidates.len() {
+                        log_unserved(gw, &channel_ctx, route.id, &e);
+                    }
+                    last = Some(last.unwrap_or(e));
+                    break;
+                }
+            };
+            if let (Some(_), true) = (&last, tried.contains(&credential.label)) {
+                break;
+            }
+            tried.push(credential.label.clone());
+            let started = std::time::Instant::now();
+            if let Some(p) = progress {
+                p.begin_attempt(route.id, &credential.label, started, attempt as u8);
+            }
+            let mut emitted = false;
+            let mut sink = |d: Delta| {
+                if reaches_the_client(&d) {
+                    emitted = true;
+                    emitted_any = true;
+                }
+                if let Some(p) = progress {
+                    p.observe_delta(&d);
+                }
+                on_delta(d);
+            };
+            let mut failover_req = if attempt > 1 || ch_idx > 0 {
+                sanitize_request_for_account_failover(request)
+            } else {
+                request.clone()
+            };
+            failover_req.model = base_model.clone();
+            if !route.passthrough {
+                failover_req.raw_responses = None;
+            }
+            let result = route
+                .upstream
+                .stream(&credential, &failover_req, &mut sink)
+                .await;
+            if let Some(p) = progress {
+                p.mark_settled();
+            }
+            settle(
+                gw,
+                route,
+                &credential,
+                &channel_ctx,
+                principal,
+                &result,
+                started,
+                attempt as u8,
+            );
+            match result {
+                Ok(c) => return Ok(c),
+                Err(e)
+                    if !emitted
+                        && attempt < MAX_ACCOUNT_ATTEMPTS
+                        && (e.kind.blames_account()
+                            || (switch_on_upstream
+                                && matches!(
+                                    e.kind,
+                                    UpstreamKind::Upstream | UpstreamKind::Timeout
+                                ))) =>
+                {
+                    tracing::info!(
+                        channel = route.id,
+                        account = %credential.label,
+                        model = %model_label,
+                        kind = e.kind.as_str(),
+                        status = e.status,
+                        attempt,
+                        "这个号出不了，换号重来"
+                    );
+                    last = Some(e);
+                }
+                Err(e) => {
+                    last = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = last {
+            let can_cross_failover = !emitted_any
+                && ch_idx + 1 < candidates.len()
+                && !matches!(err.kind, UpstreamKind::BadRequest);
+            if can_cross_failover {
+                tracing::info!(
+                    from_channel = route.id,
+                    to_channel = candidates[ch_idx + 1].0.id,
+                    model = %base_model,
+                    kind = err.kind.as_str(),
+                    status = err.status,
+                    "通道尝试均失败且未出字，按优先级自动故障转移至下一通道"
+                );
+                global_last = Some(err);
+                continue;
+            }
+            return Err(err);
         }
     }
-    Err(last.expect("循环至少跑过一轮，退出时一定带着最后一条错误"))
+    Err(global_last.unwrap_or_else(|| {
+        UpstreamError::new(UpstreamKind::Upstream, 503, "没有可用的上游通道")
+    }))
 }
 
 /// 跨账号接力（`attempt > 1`）前，主动剥离与上一个账号强绑定的加密推理密文（如 OpenAI Codex
@@ -2273,6 +2383,38 @@ fn collect_models_data(gw: &Gateway, scope: Scope, principal: &AuthPrincipal) ->
             for id in ch.gate.models(Capability::Video) {
                 push_id(qualify(ch.id, &id), ch.vendor);
             }
+        }
+    }
+    // 开启统一裸名多厂商聚合路由时：额外暴露去重后的裸模型名（按优先级排好来源通道），
+    // 让客户端只需配 1 条 Key 即可直接选裸名调用任意已联通厂商的模型并享受自动容灾。
+    let policy = reg.routing_policy();
+    if policy.unified_bare_routing {
+        for row in crate::priority::build_routing_matrix(&reg, &policy) {
+            let ready_channels: Vec<&crate::priority::ModelChannelOption> = row
+                .channels
+                .iter()
+                .filter(|c| c.ready && allows(&c.channel_id))
+                .collect();
+            if ready_channels.is_empty() {
+                continue;
+            }
+            if !seen.insert(row.model.to_ascii_lowercase()) {
+                continue;
+            }
+            let primary = ready_channels[0];
+            let channel_ids: Vec<&str> = ready_channels
+                .iter()
+                .map(|c| c.channel_id.as_str())
+                .collect();
+            data.push(json!({
+                "id": row.model,
+                "object": "model",
+                "type": "model",
+                "created": created,
+                "owned_by": primary.vendor,
+                "display_name": row.model,
+                "channels": channel_ids,
+            }));
         }
     }
     (data, created)

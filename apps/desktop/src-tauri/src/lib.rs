@@ -203,6 +203,7 @@ pub fn run() {
             }
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            migrate_legacy_nexus_data(&data_dir);
             // 备份与导出住在用户目录下的 `~/.roviix`，不在应用数据目录里：卸载应用、
             // 换机器搬家时它得还在（ARCHITECTURE §1.1）。
             let roviix_dir = app.path().home_dir()?.join(".roviix");
@@ -420,6 +421,11 @@ pub fn run() {
             commands::gateway::gateway_update_settings,
             commands::gateway::gateway_test_proxy,
             commands::gateway::gateway_set_route,
+            commands::gateway::gateway_get_routing_policy,
+            commands::gateway::gateway_set_routing_policy,
+            commands::gateway::gateway_model_routing_matrix,
+            commands::gateway::pool_workbuddy_batch_import,
+            commands::gateway::pool_doubao_batch_import,
             commands::gateway::gateway_enroll,
             commands::gateway::gateway_unenroll,
             commands::gateway::gateway_set_current,
@@ -638,6 +644,44 @@ pub fn run() {
                 }
             }
         });
+}
+
+/// 从旧版 Nexus（`com.roviix.nexus`）无损迁移账号库与凭证至 AetherHub（`com.aetherhub.app`）。
+///
+/// 仅在目标目录尚无 `nexus.db` 且旧目录存在 `nexus.db` 时执行只读复制，
+/// 原 `com.roviix.nexus` 目录保持原封不动，确保 100% 零丢失且随时可回退。
+fn migrate_legacy_nexus_data(target_dir: &std::path::Path) {
+    if target_dir.join("nexus.db").exists() {
+        return;
+    }
+    let Some(parent) = target_dir.parent() else {
+        return;
+    };
+    let legacy_dir = parent.join("com.roviix.nexus");
+    if legacy_dir == target_dir || !legacy_dir.join("nexus.db").exists() {
+        return;
+    }
+    fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+        let Ok(entries) = std::fs::read_dir(src) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(dst);
+        for entry in entries.flatten() {
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if from.is_dir() {
+                copy_tree(&from, &to);
+            } else if from.is_file() && !to.exists() {
+                let _ = std::fs::copy(&from, &to);
+            }
+        }
+    }
+    tracing::info!(
+        from = %legacy_dir.display(),
+        to = %target_dir.display(),
+        "检测到旧版 Nexus 数据目录，正在无损继承账号库与网关配置至 AetherHub"
+    );
+    copy_tree(&legacy_dir, target_dir);
 }
 
 #[cfg(test)]

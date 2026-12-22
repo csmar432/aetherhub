@@ -70,14 +70,17 @@ import type {
   LocalBackup,
   MediaJob,
   MintedApiKey,
+  ModelRoutingRow,
   OauthStarted,
   OauthState,
   Overview,
   PermReport,
+  PoolBatchImportResult,
   ProbeReport,
   ProvisionPlan,
   ProvisionReport,
   RemoteHost,
+  RoutingPolicy,
   RemoteOutcome,
   RemoteOverview,
   RemoteRoute,
@@ -441,6 +444,26 @@ export const gateway = {
   /** 更新指定客户端（如 cursor）的路由。 */
   setRoute: (client: string, route: ClientRoute | null) =>
     call<GatewayStatus>("gateway_set_route", { client, route }),
+  /** 读取多厂商统一模型路由与优先级策略。 */
+  getRoutingPolicy: () => call<RoutingPolicy>("gateway_get_routing_policy"),
+  /** 保存并热更新多厂商模型路由与优先级策略。 */
+  setRoutingPolicy: (policy: RoutingPolicy) =>
+    call<RoutingPolicy>("gateway_set_routing_policy", { policy }),
+  /** 读取全部已联通通道的聚合模型矩阵（含同名多源模型标注与当前优先级）。 */
+  modelRoutingMatrix: () => call<ModelRoutingRow[]>("gateway_model_routing_matrix"),
+  /** 批量导入 WorkBuddy 号池。 */
+  batchImportWorkbuddyPool: (lines: string, baseUrl?: string, models?: string[]) =>
+    call<PoolBatchImportResult>("pool_workbuddy_batch_import", {
+      lines,
+      baseUrl: baseUrl ?? null,
+      models: models ?? null,
+    }),
+  /** 批量导入豆包号池。 */
+  batchImportDoubaoPool: (lines: string, models?: string[]) =>
+    call<PoolBatchImportResult>("pool_doubao_batch_import", {
+      lines,
+      models: models ?? null,
+    }),
   /** 把号放进网关的接力队。名单外的号网关一概不碰，所以只有用户点了才进来。 */
   enroll: (labels: string[]) => call<GatewayStatus>("gateway_enroll", { labels }),
   unenroll: (label: string) => call<GatewayStatus>("gateway_unenroll", { label }),

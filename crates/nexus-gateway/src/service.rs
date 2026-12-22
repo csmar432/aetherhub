@@ -17,6 +17,7 @@ use crate::lane::{
 use crate::ledger::{Ledger, RecentRequest, UsageSummary};
 use crate::media::{MediaJob, MediaJobs};
 use crate::platform::{self, PLATFORMS};
+use crate::priority::{build_routing_matrix, ModelRoutingRow, RoutingPolicy};
 use crate::provider::{self, ProviderLane};
 use crate::reqlog::{LogEntry, RequestLog};
 use crate::routes::{self, ClientRoute, ClientRoutes};
@@ -54,6 +55,8 @@ pub const SETTING_PROXY_URL: &str = "gateway.proxy_url";
 pub const SETTING_PUBLIC_URL: &str = "gateway.public_url";
 /// 按客户端的路由（`routes::ClientRoutes` 的 JSON）。
 pub const SETTING_CLIENT_ROUTES: &str = "gateway.client_routes";
+/// 多厂商模型路由与优先级策略（`priority::RoutingPolicy` 的 JSON）。
+pub const SETTING_ROUTING_POLICY: &str = "gateway.routing_policy";
 const SECRET_API_KEY: &str = "gateway/api_key";
 pub const DEFAULT_PORT: u16 = 8787;
 pub const DEFAULT_BIND_HOST: &str = "127.0.0.1";
@@ -395,6 +398,8 @@ pub struct GatewayService {
     public_url: Arc<RwLock<Option<String>>>,
     /// 按客户端的路由。跟正在听的网关共用这一把锁，改了不用重启。
     routes: Arc<RwLock<ClientRoutes>>,
+    /// 多厂商模型路由与优先级策略。跟正在听的 `ChannelRegistry` 共用这一把锁，改了立刻生效。
+    routing_policy: Arc<RwLock<RoutingPolicy>>,
     /// 最近请求的明细（只在内存里）。跨启停同一份。
     log: Arc<RequestLog>,
     /// 通道表：状态快照、模型目录、正在听的网关、Mesh 出借共用这一张，第一次要时才装。
@@ -749,6 +754,7 @@ impl GatewayService {
         let default_channel = Arc::new(RwLock::new(settings.default_channel.clone()));
         let public_url = Arc::new(RwLock::new(settings.public_url.clone()));
         let routes = Arc::new(RwLock::new(read_routes(&db)));
+        let routing_policy = Arc::new(RwLock::new(read_routing_policy(&db)));
         // 通道表在第一次要时才装（见 `channels` 字段）；Mesh 钩子和服务层拿的是同一个槽。
         let channels: Arc<OnceLock<Channels>> = Arc::new(OnceLock::new());
 
@@ -1132,6 +1138,7 @@ impl GatewayService {
             default_channel,
             public_url,
             routes,
+            routing_policy,
             log: Arc::new(RequestLog::new()),
             channels,
             cursor_cfg: RwLock::new(StreamConfig::default()),
@@ -1275,6 +1282,33 @@ impl GatewayService {
             self.mesh_lane.clone(),
             self.mesh.clone(),
         ));
+        // 内置开箱即用通道：本机 Grok Bot 原生反代 + WorkBuddy 独立号池 + 豆包独立号池。
+        // 只要对应号池有可用账号就自动就绪，自动汇入统一单 Key 多厂商优先级网关，无需手动建通道。
+        if reg.get(channel::GROKBOT).is_none() {
+            reg = reg.with(Channel {
+                id: channel::GROKBOT,
+                platform: channel::GROKBOT,
+                label: "Grok Bot 反代",
+                vendor: "grokbot",
+                prefixes: crate::grokbot::ROUTE_PREFIXES,
+                lane: self.lane.clone(),
+                upstream: Arc::new(crate::grokbot::GrokBotUpstream::default()),
+                gate: Arc::new(crate::grokbot::GrokBotGate::new(self.accounts.clone())),
+                passthrough: false,
+            });
+        }
+        if reg.get(channel::WORKBUDDY).is_none() {
+            reg = reg.with(provider::workbuddy_pool_channel(
+                self.db.clone(),
+                self.secrets.clone(),
+            ));
+        }
+        if reg.get(channel::DOUBAO).is_none() {
+            reg = reg.with(provider::doubao_pool_channel(
+                self.db.clone(),
+                self.secrets.clone(),
+            ));
+        }
         for p in PLATFORMS {
             if seen.contains(&p.id) {
                 continue;
@@ -1306,6 +1340,7 @@ impl GatewayService {
             ));
         }
         reg.share_default(self.default_channel.clone())
+            .share_routing_policy(self.routing_policy.clone())
     }
 
     /// 某条用户建的通道的号队。
@@ -1842,6 +1877,48 @@ impl GatewayService {
         settings::set(&self.db, SETTING_CLIENT_ROUTES, &next)?;
         *self.routes.write().expect("client routes") = next.clone();
         Ok(next)
+    }
+
+    /// 读取当前多厂商模型路由与优先级策略。
+    pub fn routing_policy(&self) -> RoutingPolicy {
+        self.routing_policy
+            .read()
+            .expect("routing policy")
+            .clone()
+    }
+
+    /// 保存并热更新多厂商模型路由与优先级策略（无需重启网关，下一发请求立刻生效）。
+    pub fn set_routing_policy(&self, policy: RoutingPolicy) -> Result<RoutingPolicy> {
+        let cleaned = policy.cleaned();
+        settings::set(&self.db, SETTING_ROUTING_POLICY, &cleaned)?;
+        *self.routing_policy.write().expect("routing policy") = cleaned.clone();
+        Ok(cleaned)
+    }
+
+    /// 返回当前全部已联通通道的聚合模型矩阵（含同名多源模型标注与当前生效优先级顺序）。
+    pub fn model_routing_matrix(&self) -> Vec<ModelRoutingRow> {
+        let reg = self.slot().load();
+        let policy = self.routing_policy();
+        build_routing_matrix(&reg, &policy)
+    }
+
+    /// 批量导入 WorkBuddy 号池账号，导入后立即可被 `workbuddy/` 及统一多厂商网关调度。
+    pub fn batch_import_workbuddy_pool(
+        &self,
+        lines: &str,
+        base_url: Option<&str>,
+        models: Option<Vec<String>>,
+    ) -> provider::PoolBatchImportResult {
+        provider::batch_import_workbuddy(&self.db, self.secrets.as_ref(), lines, base_url, models)
+    }
+
+    /// 批量导入豆包号池账号，导入后立即可被 `doubao/` 及统一多厂商网关调度。
+    pub fn batch_import_doubao_pool(
+        &self,
+        lines: &str,
+        models: Option<Vec<String>>,
+    ) -> provider::PoolBatchImportResult {
+        provider::batch_import_doubao(&self.db, self.secrets.as_ref(), lines, models)
     }
 
     /// 最近请求的明细，新的在前。
@@ -2530,6 +2607,13 @@ fn read_settings(db: &Db) -> GatewaySettings {
             .flatten(),
         public_url: normalize_public_url(Some(&pub_raw)).ok().flatten(),
     }
+}
+
+/// 读不出来（老库没有、JSON 坏了）就回到默认策略（开启单 Key 聚合路由 + 跨通道自动容灾）。
+fn read_routing_policy(db: &Db) -> RoutingPolicy {
+    let policy: RoutingPolicy =
+        settings::get_or(db, SETTING_ROUTING_POLICY, RoutingPolicy::default());
+    policy.cleaned()
 }
 
 /// 读不出来（老库没有、JSON 坏了）就当没有路由：客户端作用域的请求回到默认通道，不至于起不来。
