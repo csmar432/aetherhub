@@ -1,8 +1,22 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { errorText, gateway as gatewayApi } from "../../ipc/api";
+import {
+  accounts as accountsApi,
+  antigravity as antigravityApi,
+  chatgpt as chatgptApi,
+  claude as claudeApi,
+  errorText,
+  gateway as gatewayApi,
+  keyProviders as keyProvidersApi,
+  kiro as kiroApi,
+} from "../../ipc/api";
 import type {
+  Account,
+  AccountProxyBinding,
   AutoAssignMode,
+  ChatGptAccount,
+  DeviceAccount,
   ExitIpProbe,
+  KeyProvider,
   ModelRoutingRow,
   ProxyNode,
   RoutingPolicy,
@@ -20,14 +34,16 @@ const DEFAULT_POLICY: RoutingPolicy = {
 };
 
 const COST_EFFECTIVE_PRESETS = [
-  { id: "deepseek", label: "DeepSeek 官方", hint: "deepseek-chat / deepseek-reasoner（高性价比主力）" },
+  { id: "deepseek", label: "DeepSeek 官方", hint: "deepseek-chat / deepseek-reasoner" },
   { id: "siliconflow", label: "硅基流动 SiliconFlow", hint: "DeepSeek-R1 / V3 / Qwen3（国内直连低价）" },
-  { id: "openrouter", label: "OpenRouter", hint: "聚合 Claude / GPT / Gemini / DeepSeek 免费与低价池" },
-  { id: "zhipu", label: "智谱 BigModel (GLM)", hint: "glm-4.5 / glm-4-plus / glm-4-flash（含免费档）" },
+  { id: "openrouter", label: "OpenRouter", hint: "聚合 Claude / GPT / Gemini / DeepSeek" },
+  { id: "zhipu", label: "智谱 BigModel (GLM)", hint: "glm-4.5 / glm-4-plus / glm-4-flash" },
   { id: "bailian", label: "阿里云百炼 (Qwen)", hint: "qwen3-coder-plus / qwen-max / deepseek-r1" },
-  { id: "ark", label: "火山方舟 (豆包 API)", hint: "doubao-seed-2.0-pro / deepseek-r1 官方企业线路" },
+  { id: "ark", label: "火山方舟 (豆包 API)", hint: "doubao-seed-2.0-pro / deepseek-r1" },
   { id: "moonshot", label: "Kimi / Moonshot", hint: "kimi-k2-0905-preview / moonshot-v1-128k" },
 ] as const;
+
+type PoolTab = "grokbot" | "antigravity" | "chatgpt" | "workbuddy" | "doubao" | "presets";
 
 function randomHex64(): string {
   const arr = new Uint8Array(32);
@@ -36,7 +52,7 @@ function randomHex64(): string {
 }
 
 /**
- * 多厂商统一网关：单 Key 模型路由优先级与跨通道容灾面板。
+ * 1. 模型优先级面板：按「单模型 → 首选渠道 + 替补 1 / 替补 2」直观配置。
  */
 export function RoutingPriorityPanel() {
   const [policy, setPolicy] = useState<RoutingPolicy>(DEFAULT_POLICY);
@@ -45,6 +61,7 @@ export function RoutingPriorityPanel() {
   const [saving, setSaving] = useState(false);
   const [onlyMulti, setOnlyMulti] = useState(false);
   const [search, setSearch] = useState("");
+  const [selectedModel, setSelectedModel] = useState<string>("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -55,6 +72,9 @@ export function RoutingPriorityPanel() {
       ]);
       setPolicy({ ...DEFAULT_POLICY, ...p });
       setRows(m);
+      setSelectedModel((prev) =>
+        prev && m.some((r) => r.model === prev) ? prev : (m[0]?.model ?? ""),
+      );
     } catch (e) {
       toast.error("加载模型路由优先级失败", { detail: errorText(e) });
     } finally {
@@ -82,22 +102,35 @@ export function RoutingPriorityPanel() {
     }
   }
 
-  function moveChannel(row: ModelRoutingRow, index: number, delta: -1 | 1) {
-    const target = index + delta;
-    if (target < 0 || target >= row.channels.length) return;
-    const ids = row.channels.map((c) => c.channelId);
-    const [moved] = ids.splice(index, 1);
-    if (!moved) return;
-    ids.splice(target, 0, moved);
+  /** 按「首选 / 替补1 / 替补2」槽位设置该模型的渠道顺序。 */
+  function updateSlot(row: ModelRoutingRow, slotIndex: number, chosenChannelId: string) {
     const key = row.model.toLowerCase();
-    const next: RoutingPolicy = {
-      ...policy,
-      modelPriorities: {
-        ...policy.modelPriorities,
-        [key]: ids,
+    const currentOrder = row.channels.map((c) => c.channelId);
+    const nextOrder = [...currentOrder];
+    if (!chosenChannelId) {
+      // 清空该替补槽位 → 仅保留该槽位之前的顺序，把其余放到末尾
+      const trimmed = nextOrder.slice(0, Math.max(1, slotIndex));
+      void savePolicy(
+        {
+          ...policy,
+          modelPriorities: { ...policy.modelPriorities, [key]: trimmed },
+        },
+        `已更新 ${row.model} 的首选与替补顺序`,
+      );
+      return;
+    }
+    const existingIdx = nextOrder.indexOf(chosenChannelId);
+    if (existingIdx !== -1) {
+      nextOrder.splice(existingIdx, 1);
+    }
+    nextOrder.splice(Math.min(slotIndex, nextOrder.length), 0, chosenChannelId);
+    void savePolicy(
+      {
+        ...policy,
+        modelPriorities: { ...policy.modelPriorities, [key]: nextOrder },
       },
-    };
-    void savePolicy(next, `已调整 ${row.model} 渠道优先级`);
+      `已更新 ${row.model}：${slotIndex === 0 ? "首选" : `替补 ${slotIndex}`} → ${chosenChannelId}`,
+    );
   }
 
   function resetModelOverride(model: string) {
@@ -126,51 +159,32 @@ export function RoutingPriorityPanel() {
     });
   }, [rows, onlyMulti, search]);
 
+  const activeRow =
+    filtered.find((r) => r.model === selectedModel) ?? filtered[0] ?? null;
+
   const multiCount = useMemo(
     () => rows.filter((r) => r.multiSource).length,
     [rows],
   );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div
-        className="card"
-        style={{
-          padding: 16,
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 12,
-          }}
-        >
+    <div style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
+      <div className="card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
           <div>
             <div style={{ fontWeight: 600, fontSize: 15 }}>
-              单 Key 多厂商聚合网关 &amp; 同名模型优先级
+              单 Key 模型路由：选模型 → 定首选渠道与替补链
             </div>
-            <div style={{ opacity: 0.72, fontSize: 12, marginTop: 4 }}>
-              客户端只需配置 1 条本地网关 Key，即可统一调用全部已联通厂商模型；同名模型按下方顺序依次调度，无需重启网关。
+            <div style={{ opacity: 0.72, fontSize: 12, marginTop: 2 }}>
+              客户端只需填 1 条本地网关 Key，选中下方任意模型即可指定「首选渠道 → 替补 1 → 替补 2」，改完立刻热生效。
             </div>
           </div>
-          <button
-            type="button"
-            className="ti-key"
-            disabled={loading || saving}
-            onClick={() => void load()}
-          >
-            刷新矩阵
+          <button type="button" className="ti-key" disabled={loading || saving} onClick={() => void load()}>
+            刷新
           </button>
         </div>
-
-        <div style={{ display: "flex", gap: 18, flexWrap: "wrap", paddingTop: 4 }}>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 13 }}>
+        <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12 }}>
             <input
               type="checkbox"
               checked={policy.unifiedBareRouting}
@@ -178,14 +192,13 @@ export function RoutingPriorityPanel() {
               onChange={(e) =>
                 void savePolicy(
                   { ...policy, unifiedBareRouting: e.target.checked },
-                  e.target.checked ? "已开启单 Key 多厂商裸名聚合路由" : "已关闭裸名聚合路由",
+                  e.target.checked ? "已开启裸模型名多厂商聚合" : "已关闭裸模型名聚合",
                 )
               }
             />
-            <span>裸模型名多厂商聚合路由</span>
+            <span>单 Key 裸名聚合路由</span>
           </label>
-
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 13 }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12 }}>
             <input
               type="checkbox"
               checked={policy.crossChannelFailover}
@@ -193,14 +206,13 @@ export function RoutingPriorityPanel() {
               onChange={(e) =>
                 void savePolicy(
                   { ...policy, crossChannelFailover: e.target.checked },
-                  e.target.checked ? "已开启跨通道自动故障转移" : "已关闭跨通道自动故障转移",
+                  e.target.checked ? "已开启自动替补容灾" : "已关闭自动替补",
                 )
               }
             />
-            <span>跨通道自动故障转移（Failover）</span>
+            <span>首选失败自动切替补</span>
           </label>
-
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 13 }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12 }}>
             <input
               type="checkbox"
               checked={policy.sessionAffinity}
@@ -208,159 +220,122 @@ export function RoutingPriorityPanel() {
               onChange={(e) =>
                 void savePolicy(
                   { ...policy, sessionAffinity: e.target.checked },
-                  e.target.checked ? "已开启防风控会话粘性" : "已关闭会话粘性",
+                  e.target.checked ? "已开启同会话锁同号" : "已关闭会话粘性",
                 )
               }
             />
-            <span>防风控会话粘性（同会话锁同号）</span>
+            <span>防风控会话粘性</span>
           </label>
         </div>
       </div>
 
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          flexWrap: "wrap",
-        }}
-      >
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
         <input
           type="text"
           className="ti-input"
-          placeholder="搜索模型名或通道（如 claude-opus / deepseek-r1 / antigravity / chatgpt / workbuddy / doubao）"
+          placeholder="搜索模型名（如 claude-opus-4-6 / deepseek-r1 / gpt-5）"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          style={{ flex: "1 1 280px", maxWidth: 480 }}
+          style={{ flex: "1 1 240px", minWidth: 0 }}
         />
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 13 }}>
-          <input
-            type="checkbox"
-            checked={onlyMulti}
-            onChange={(e) => setOnlyMulti(e.target.checked)}
-          />
-          <span>仅看多厂商同名模型（{multiCount}）</span>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12 }}>
+          <input type="checkbox" checked={onlyMulti} onChange={(e) => setOnlyMulti(e.target.checked)} />
+          <span>仅看多源同名模型（{multiCount}）</span>
         </label>
       </div>
 
       {loading ? (
-        <div className="card" style={{ padding: 24, opacity: 0.7 }}>
-          正在读取聚合模型矩阵…
-        </div>
+        <div className="card" style={{ padding: 20, opacity: 0.7 }}>正在加载聚合模型…</div>
       ) : filtered.length === 0 ? (
-        <div className="card" style={{ padding: 24, opacity: 0.72 }}>
-          当前没有匹配的聚合模型。请先在「融合号池」或「账号」页导入至少一个平台的可用账号。
+        <div className="card" style={{ padding: 20, opacity: 0.72 }}>
+          暂无匹配模型，请先在「融合号池」或「账号」页导入可用账号。
         </div>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {filtered.map((row) => (
-            <div
-              key={row.model}
-              className="card"
-              style={{
-                padding: "12px 14px",
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 8,
-                  flexWrap: "wrap",
-                }}
-              >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {/* 1. 选择模型 */}
+          <div className="card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ fontSize: 12, opacity: 0.72 }}>第一步：选择要配置优先级的模型（共 {filtered.length} 个）</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 168, overflowY: "auto" }}>
+              {filtered.map((r) => {
+                const isSel = activeRow?.model === r.model;
+                return (
+                  <button
+                    key={r.model}
+                    type="button"
+                    className={`ti-key ${isSel ? "is-ink" : ""}`}
+                    style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 5 }}
+                    onClick={() => setSelectedModel(r.model)}
+                  >
+                    <span>{r.model}</span>
+                    {r.multiSource && (
+                      <span style={{ opacity: 0.75, fontSize: 11 }}>({r.channels.length}源)</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 2. 为选中模型配置 首选渠道 + 替补1 + 替补2 */}
+          {activeRow && (
+            <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <code style={{ fontWeight: 600, fontSize: 13 }}>{row.model}</code>
-                  {row.multiSource && (
-                    <span
-                      style={{
-                        fontSize: 11,
-                        padding: "2px 7px",
-                        borderRadius: 999,
-                        background: "rgba(99, 102, 241, 0.16)",
-                        color: "var(--ink, inherit)",
-                      }}
-                    >
-                      {row.channels.length} 源同名
-                    </span>
-                  )}
-                  {row.hasOverride && (
-                    <span style={{ fontSize: 11, opacity: 0.7 }}>已自定义优先级</span>
-                  )}
+                  <code style={{ fontWeight: 700, fontSize: 14 }}>{activeRow.model}</code>
+                  <span style={{ fontSize: 12, opacity: 0.7 }}>
+                    共 {activeRow.channels.length} 个来源渠道
+                  </span>
                 </div>
-                {row.hasOverride && (
+                {activeRow.hasOverride && (
                   <button
                     type="button"
                     className="ti-key"
                     disabled={saving}
-                    onClick={() => resetModelOverride(row.model)}
+                    onClick={() => resetModelOverride(activeRow.model)}
                   >
-                    恢复默认
+                    恢复默认顺序
                   </button>
                 )}
               </div>
 
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                {row.channels.map((ch, idx) => (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {activeRow.channels.slice(0, 4).map((slotCh, idx) => (
                   <div
-                    key={`${row.model}-${ch.channelId}`}
+                    key={`${activeRow.model}-slot-${idx}`}
                     style={{
-                      display: "inline-flex",
+                      display: "flex",
                       alignItems: "center",
-                      gap: 6,
-                      padding: "4px 8px",
-                      borderRadius: 8,
-                      border: "1px solid var(--line, rgba(128,128,128,0.25))",
-                      fontSize: 12,
+                      gap: 10,
+                      flexWrap: "wrap",
                     }}
                   >
-                    <span
-                      style={{
-                        width: 7,
-                        height: 7,
-                        borderRadius: "50%",
-                        background: ch.ready ? "#22c55e" : "#9ca3af",
-                        display: "inline-block",
-                      }}
-                      title={ch.ready ? "通道已就绪" : "当前无可用号"}
-                    />
-                    <strong>#{idx + 1}</strong>
-                    <span>{ch.label}</span>
-                    <code style={{ opacity: 0.65 }}>{ch.channelId}/</code>
-                    {row.channels.length > 1 && (
-                      <>
-                        <button
-                          type="button"
-                          className="ti-key"
-                          style={{ padding: "1px 5px", fontSize: 11 }}
-                          disabled={saving || idx === 0}
-                          onClick={() => moveChannel(row, idx, -1)}
-                          title="提高优先级"
-                        >
-                          ↑
-                        </button>
-                        <button
-                          type="button"
-                          className="ti-key"
-                          style={{ padding: "1px 5px", fontSize: 11 }}
-                          disabled={saving || idx === row.channels.length - 1}
-                          onClick={() => moveChannel(row, idx, 1)}
-                          title="降低优先级"
-                        >
-                          ↓
-                        </button>
-                      </>
-                    )}
+                    <div style={{ width: 92, fontSize: 13, fontWeight: idx === 0 ? 600 : 400 }}>
+                      {idx === 0 ? "首选渠道" : `替补渠道 ${idx}`}
+                    </div>
+                    <select
+                      className="ti-input"
+                      disabled={saving}
+                      value={slotCh.channelId}
+                      onChange={(e) => updateSlot(activeRow, idx, e.target.value)}
+                      style={{ flex: "1 1 220px", maxWidth: 360 }}
+                    >
+                      {activeRow.channels.map((opt) => (
+                        <option key={opt.channelId} value={opt.channelId}>
+                          {opt.ready ? "● [已就绪] " : "○ [无可用号] "}
+                          {opt.label} ({opt.channelId}/)
+                        </option>
+                      ))}
+                    </select>
+                    <span style={{ fontSize: 12, opacity: 0.7 }}>
+                      {idx === 0
+                        ? "优先走此渠道"
+                        : "上一渠道限流 / 满额 / 报错时自动切换"}
+                    </span>
                   </div>
                 ))}
               </div>
             </div>
-          ))}
+          )}
         </div>
       )}
     </div>
@@ -368,46 +343,154 @@ export function RoutingPriorityPanel() {
 }
 
 /**
- * 融合号池速导面板：本机 Grok Bot 原生反代 + WorkBuddy 号池 + 豆包号池 + 高性价比划算渠道一键速导。
+ * 2. 融合号池面板：Grok Bot / Antigravity / ChatGPT / WorkBuddy / 豆包 / 划算渠道 全部同级平权。
  */
 export function FusionPoolsPanel() {
+  const [poolTab, setPoolTab] = useState<PoolTab>("antigravity");
+  const [cursorAccts, setCursorAccts] = useState<Account[]>([]);
+  const [agyAccts, setAgyAccts] = useState<DeviceAccount[]>([]);
+  const [gptAccts, setGptAccts] = useState<ChatGptAccount[]>([]);
+  const [providers, setProviders] = useState<KeyProvider[]>([]);
+  const [bindings, setBindings] = useState<AccountProxyBinding[]>([]);
+  const [nodes, setNodes] = useState<ProxyNode[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  const [agyInput, setAgyInput] = useState("");
+  const [gptInput, setGptInput] = useState("");
   const [wbRealm, setWbRealm] = useState<"cn" | "intl">("cn");
   const [wbLines, setWbLines] = useState("");
-  const [wbImporting, setWbImporting] = useState(false);
-
   const [dbLines, setDbLines] = useState("");
-  const [dbImporting, setDbImporting] = useState(false);
-
   const [presetId, setPresetId] = useState<string>("deepseek");
   const [presetLines, setPresetLines] = useState("");
-  const [presetImporting, setPresetImporting] = useState(false);
 
-  const currentPreset =
-    COST_EFFECTIVE_PRESETS.find((p) => p.id === presetId) ?? COST_EFFECTIVE_PRESETS[0];
+  const refresh = useCallback(async () => {
+    try {
+      const [c, a, g, p, b, n] = await Promise.all([
+        accountsApi.list().catch(() => [] as Account[]),
+        antigravityApi.list().catch(() => [] as DeviceAccount[]),
+        chatgptApi.list().catch(() => [] as ChatGptAccount[]),
+        keyProvidersApi.list().catch(() => [] as KeyProvider[]),
+        gatewayApi.accountProxyBindingsList().catch(() => [] as AccountProxyBinding[]),
+        gatewayApi.proxyNodesList().catch(() => [] as ProxyNode[]),
+      ]);
+      setCursorAccts(c);
+      setAgyAccts(a);
+      setGptAccts(g);
+      setProviders(p);
+      setBindings(b);
+      setNodes(n);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const wbList = useMemo(() => providers.filter((p) => p.apiFormat === "workbuddy"), [providers]);
+  const dbList = useMemo(() => providers.filter((p) => p.apiFormat === "doubao"), [providers]);
+  const otherProviders = useMemo(
+    () => providers.filter((p) => p.apiFormat !== "workbuddy" && p.apiFormat !== "doubao"),
+    [providers],
+  );
+  const enabledNodesCount = useMemo(() => nodes.filter((n) => n.enabled).length, [nodes]);
+
+  function boundCountFor(platform: string): number {
+    return bindings.filter((b) => b.platform === platform).length;
+  }
+
+  async function autoBindPlatform(platform: string) {
+    setBusy(true);
+    try {
+      const res = await gatewayApi.accountProxyAutoAssign(platform, "unbound_only");
+      toast.ok(`已为 ${platform} 补齐固定线路：新绑 ${res.assigned}/${res.totalAccounts} 个账号`);
+      await refresh();
+      gatewayChanged();
+    } catch (e) {
+      toast.error("补齐固定线路失败", { detail: errorText(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function importAntigravityLines() {
+    const raw = agyInput.trim();
+    if (!raw) {
+      toast.error("请粘贴 Antigravity 凭证（支持 1//...、JSON、回调 URL，可多行）");
+      return;
+    }
+    setBusy(true);
+    try {
+      // 若是整段 JSON 直接单次导入，否则按行逐个导入
+      const chunks =
+        raw.startsWith("{") || raw.startsWith("[")
+          ? [raw]
+          : raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+      let ok = 0;
+      let lastErr = "";
+      for (const item of chunks) {
+        try {
+          await antigravityApi.importText(item);
+          ok += 1;
+        } catch (e) {
+          lastErr = errorText(e);
+        }
+      }
+      if (ok > 0) {
+        toast.ok(`Antigravity 号池已导入 ${ok} 个账号`);
+        setAgyInput("");
+        await refresh();
+        gatewayChanged();
+      } else {
+        toast.error("Antigravity 导入失败", { detail: lastErr });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function importChatGptLines() {
+    if (!gptInput.trim()) {
+      toast.error("请粘贴 ChatGPT / Codex 凭证（支持 auth.json、任意分隔符 refresh_token）");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await chatgptApi.importText(gptInput);
+      toast.ok(`ChatGPT 号池导入完成：新增/更新 ${res.created + res.updated} 个账号`);
+      setGptInput("");
+      await refresh();
+      gatewayChanged();
+    } catch (e) {
+      toast.error("ChatGPT 导入失败", { detail: errorText(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function importWorkbuddy() {
     if (!wbLines.trim()) {
       toast.error("请先粘贴至少一行 WorkBuddy Token");
       return;
     }
-    setWbImporting(true);
+    setBusy(true);
     try {
       const baseUrl =
-        wbRealm === "cn"
-          ? "https://copilot.tencent.com/v1"
-          : "https://www.workbuddy.ai/v1";
+        wbRealm === "cn" ? "https://copilot.tencent.com/v1" : "https://www.workbuddy.ai/v1";
       const res = await gatewayApi.batchImportWorkbuddyPool(wbLines, baseUrl);
       if (res.imported > 0) {
-        toast.ok(`WorkBuddy 号池已导入 ${res.imported} 个账号，立即可通过统一网关调用`);
+        toast.ok(`WorkBuddy 号池已导入 ${res.imported} 个账号`);
         setWbLines("");
+        await refresh();
         gatewayChanged();
       } else {
-        toast.error("未导入任何 WorkBuddy 账号", { detail: res.errors[0] || "请检查粘贴格式" });
+        toast.error("未导入任何 WorkBuddy 账号", { detail: res.errors[0] || "请检查格式" });
       }
     } catch (e) {
-      toast.error("WorkBuddy 批量导入失败", { detail: errorText(e) });
+      toast.error("WorkBuddy 导入失败", { detail: errorText(e) });
     } finally {
-      setWbImporting(false);
+      setBusy(false);
     }
   }
 
@@ -416,184 +499,312 @@ export function FusionPoolsPanel() {
       toast.error("请先粘贴至少一行豆包 Cookie");
       return;
     }
-    setDbImporting(true);
+    setBusy(true);
     try {
       const res = await gatewayApi.batchImportDoubaoPool(dbLines);
       if (res.imported > 0) {
-        toast.ok(`豆包号池已导入 ${res.imported} 个账号，立即可通过统一网关调用`);
+        toast.ok(`豆包号池已导入 ${res.imported} 个账号`);
         setDbLines("");
+        await refresh();
         gatewayChanged();
       } else {
-        toast.error("未导入任何豆包账号", { detail: res.errors[0] || "请检查 Cookie 格式" });
+        toast.error("未导入任何豆包账号", { detail: res.errors[0] || "请检查 Cookie" });
       }
     } catch (e) {
-      toast.error("豆包批量导入失败", { detail: errorText(e) });
+      toast.error("豆包导入失败", { detail: errorText(e) });
     } finally {
-      setDbImporting(false);
+      setBusy(false);
     }
   }
 
   async function importPreset() {
+    const currentPreset =
+      COST_EFFECTIVE_PRESETS.find((p) => p.id === presetId) ?? COST_EFFECTIVE_PRESETS[0];
     if (!presetLines.trim()) {
-      toast.error(`请先粘贴至少一把 ${currentPreset.label} API Key`);
+      toast.error(`请粘贴至少一把 ${currentPreset.label} API Key`);
       return;
     }
-    setPresetImporting(true);
+    setBusy(true);
     try {
       const res = await gatewayApi.batchImportPresetPool(presetId, presetLines);
       if (res.imported > 0) {
-        toast.ok(`${currentPreset.label} 已导入 ${res.imported} 把 Key，已自动并入单 Key 多厂商网关`);
+        toast.ok(`${currentPreset.label} 已导入 ${res.imported} 把 Key`);
         setPresetLines("");
+        await refresh();
         gatewayChanged();
       } else {
-        toast.error("未导入任何 Key", { detail: res.errors[0] || "请检查粘贴格式" });
+        toast.error("未导入任何 Key", { detail: res.errors[0] || "请检查格式" });
       }
     } catch (e) {
       toast.error("划算渠道导入失败", { detail: errorText(e) });
     } finally {
-      setPresetImporting(false);
+      setBusy(false);
     }
   }
 
+  const tabs: { id: PoolTab; label: string; count: number }[] = [
+    { id: "antigravity", label: "Antigravity 反重力", count: agyAccts.length },
+    { id: "chatgpt", label: "ChatGPT / GPT", count: gptAccts.length },
+    { id: "grokbot", label: "Grok Bot 反代", count: cursorAccts.length },
+    { id: "workbuddy", label: "WorkBuddy", count: wbList.length },
+    { id: "doubao", label: "豆包号池", count: dbList.length },
+    { id: "presets", label: "高性价比渠道", count: otherProviders.length },
+  ];
+
+  const currentPreset =
+    COST_EFFECTIVE_PRESETS.find((p) => p.id === presetId) ?? COST_EFFECTIVE_PRESETS[0];
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 8 }}>
-        <div style={{ fontWeight: 600, fontSize: 15 }}>
-          本机 Grok Bot 原生反代（<code>grokbot/</code>）
-        </div>
-        <div style={{ fontSize: 13, opacity: 0.8, lineHeight: 1.6 }}>
-          已内置原生 Rust <code>GrokBotService</code> 反代引擎与 Opus 5.5 三档系统提示词保真策略（<code>native</code> / <code>passthrough</code> / <code>strip</code>），
-          <strong>自动复用你已导入的 Cursor / Grok Build 账号池</strong>，无需再单独开启 3010 端口或重复导入账号。
-        </div>
-        <div style={{ fontSize: 12, opacity: 0.7 }}>
-          暴露模型：<code>claude-opus-5-5</code>、<code>grok-bot-new</code>、<code>opus</code>、<code>claude-opus-4-6</code>（已自动接入统一单 Key 网关与优先级矩阵）。
-        </div>
+    <div style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            className={`ti-key ${poolTab === t.id ? "is-ink" : ""}`}
+            onClick={() => setPoolTab(t.id)}
+          >
+            {t.label} ({t.count})
+          </button>
+        ))}
       </div>
 
-      <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-          <div>
-            <div style={{ fontWeight: 600, fontSize: 15 }}>
-              高性价比划算渠道一键速导（多 Key 轮换号池）
+      {poolTab === "antigravity" && (
+        <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 15 }}>Antigravity（反重力）融合号池</div>
+              <div style={{ fontSize: 12, opacity: 0.74, marginTop: 2 }}>
+                风控保险：已导入 {agyAccts.length} 个号 · 已锁固定线路 {boundCountFor("antigravity")}/{agyAccts.length}（可用节点 {enabledNodesCount} 个）
+              </div>
             </div>
-            <div style={{ fontSize: 12, opacity: 0.72, marginTop: 2 }}>
-              {currentPreset.hint} · 每行一把 Key（支持 <code>备注----sk-...</code> 或裸 Key），自动并入统一单 Key 优先级网关。
-            </div>
+            <button
+              type="button"
+              className="ti-key"
+              disabled={busy || enabledNodesCount === 0}
+              onClick={() => void autoBindPlatform("antigravity")}
+            >
+              一键补齐固定线路（防风控）
+            </button>
           </div>
-          <select
+          {agyAccts.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {agyAccts.slice(0, 12).map((a) => (
+                <span
+                  key={a.id}
+                  style={{
+                    fontSize: 12,
+                    padding: "3px 8px",
+                    borderRadius: 6,
+                    border: "1px solid var(--line, rgba(128,128,128,0.25))",
+                  }}
+                >
+                  {a.enabled ? "● " : "○ "}
+                  {a.email || a.id}
+                </span>
+              ))}
+              {agyAccts.length > 12 && <span style={{ fontSize: 12, opacity: 0.65 }}>…等 {agyAccts.length} 个</span>}
+            </div>
+          )}
+          <textarea
             className="ti-input"
-            value={presetId}
-            onChange={(e) => setPresetId(e.target.value)}
-            style={{ minWidth: 210 }}
-          >
-            {COST_EFFECTIVE_PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
-        </div>
-        <textarea
-          className="ti-input"
-          rows={3}
-          placeholder={`每行粘贴一把 ${currentPreset.label} API Key（可带 备注----Key）`}
-          value={presetLines}
-          onChange={(e) => setPresetLines(e.target.value)}
-          style={{ width: "100%", fontFamily: "monospace", fontSize: 12 }}
-        />
-        <div>
-          <button
-            type="button"
-            className="ti-key is-ink"
-            disabled={presetImporting}
-            onClick={() => void importPreset()}
-          >
-            {presetImporting ? "正在导入…" : `一键导入 ${currentPreset.label} 号池`}
-          </button>
-        </div>
-      </div>
-
-      <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            rows={3}
+            placeholder="自由粘贴 Antigravity 凭证：支持 1//...、email----1//...----备注、CLIProxyAPI JSON、回调 URL（支持多行）"
+            value={agyInput}
+            onChange={(e) => setAgyInput(e.target.value)}
+            style={{ width: "100%", fontFamily: "monospace", fontSize: 12 }}
+          />
           <div>
-            <div style={{ fontWeight: 600, fontSize: 15 }}>
-              WorkBuddy 独立号池（<code>workbuddy/</code>）
-            </div>
-            <div style={{ fontSize: 12, opacity: 0.72, marginTop: 2 }}>
-              每行一个账号，支持 <code>token</code>、<code>token::uid</code> 或 <code>备注----token::uid</code>，自动多号轮换接力。
-            </div>
-          </div>
-          <div style={{ display: "flex", gap: 6 }}>
-            <button
-              type="button"
-              className={`ti-key ${wbRealm === "cn" ? "is-ink" : ""}`}
-              onClick={() => setWbRealm("cn")}
-            >
-              国内版 (copilot.tencent.com)
-            </button>
-            <button
-              type="button"
-              className={`ti-key ${wbRealm === "intl" ? "is-ink" : ""}`}
-              onClick={() => setWbRealm("intl")}
-            >
-              国际版 (workbuddy.ai)
+            <button type="button" className="ti-key is-ink" disabled={busy} onClick={() => void importAntigravityLines()}>
+              {busy ? "导入中…" : "自由格式导入 Antigravity 号池"}
             </button>
           </div>
         </div>
-        <textarea
-          className="ti-input"
-          rows={3}
-          placeholder={"示例：\nwb-1----eyJhbGciOi...::uid123\neyJhbGciOi..."}
-          value={wbLines}
-          onChange={(e) => setWbLines(e.target.value)}
-          style={{ width: "100%", fontFamily: "monospace", fontSize: 12 }}
-        />
-        <div>
-          <button
-            type="button"
-            className="ti-key is-ink"
-            disabled={wbImporting}
-            onClick={() => void importWorkbuddy()}
-          >
-            {wbImporting ? "正在导入…" : "批量导入 WorkBuddy 号池"}
-          </button>
-        </div>
-      </div>
+      )}
 
-      <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
-        <div>
-          <div style={{ fontWeight: 600, fontSize: 15 }}>
-            豆包网页端独立号池（<code>doubao/</code>）
+      {poolTab === "chatgpt" && (
+        <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 15 }}>ChatGPT / Codex（GPT）融合号池</div>
+              <div style={{ fontSize: 12, opacity: 0.74, marginTop: 2 }}>
+                风控保险：已导入 {gptAccts.length} 个号 · 已锁固定线路 {boundCountFor("chatgpt")}/{gptAccts.length} · 独立 Cookie 罐 + 会话粘性已启用
+              </div>
+            </div>
+            <button
+              type="button"
+              className="ti-key"
+              disabled={busy || enabledNodesCount === 0}
+              onClick={() => void autoBindPlatform("chatgpt")}
+            >
+              一键补齐固定线路（防风控）
+            </button>
           </div>
-          <div style={{ fontSize: 12, opacity: 0.72, marginTop: 2 }}>
-            每行一个账号，粘贴浏览器抓到的豆包 <code>Cookie</code>（支持 <code>备注----Cookie</code>），自动支持 <code>doubao-seed-2.0-pro</code> / <code>deepseek-r1</code> / <code>deepseek-v3</code> 多号轮换。
+          {gptAccts.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {gptAccts.slice(0, 12).map((a) => (
+                <span
+                  key={a.id}
+                  style={{
+                    fontSize: 12,
+                    padding: "3px 8px",
+                    borderRadius: 6,
+                    border: "1px solid var(--line, rgba(128,128,128,0.25))",
+                  }}
+                >
+                  {a.enabled ? "● " : "○ "}
+                  {a.email || a.id}
+                </span>
+              ))}
+              {gptAccts.length > 12 && <span style={{ fontSize: 12, opacity: 0.65 }}>…等 {gptAccts.length} 个</span>}
+            </div>
+          )}
+          <textarea
+            className="ti-input"
+            rows={3}
+            placeholder="自由粘贴 GPT 凭证：支持 auth.json、sub2api JSON、email----refresh_token、| 或逗号分隔、Bearer/rt= 前缀（支持多行）"
+            value={gptInput}
+            onChange={(e) => setGptInput(e.target.value)}
+            style={{ width: "100%", fontFamily: "monospace", fontSize: 12 }}
+          />
+          <div>
+            <button type="button" className="ti-key is-ink" disabled={busy} onClick={() => void importChatGptLines()}>
+              {busy ? "导入中…" : "自由格式导入 GPT 号池"}
+            </button>
           </div>
         </div>
-        <textarea
-          className="ti-input"
-          rows={3}
-          placeholder={"示例：\n豆包主号----sessionid=...; ttwid=...\nsessionid=...; ttwid=..."}
-          value={dbLines}
-          onChange={(e) => setDbLines(e.target.value)}
-          style={{ width: "100%", fontFamily: "monospace", fontSize: 12 }}
-        />
-        <div>
-          <button
-            type="button"
-            className="ti-key is-ink"
-            disabled={dbImporting}
-            onClick={() => void importDoubao()}
-          >
-            {dbImporting ? "正在导入…" : "批量导入豆包号池"}
-          </button>
+      )}
+
+      {poolTab === "grokbot" && (
+        <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 15 }}>Grok Bot 原生反代号池（<code>grokbot/</code>）</div>
+              <div style={{ fontSize: 12, opacity: 0.74, marginTop: 2 }}>
+                复用已导入的 {cursorAccts.length} 个 Cursor / Grok 账号 · 已锁固定线路 {boundCountFor("cursor")}/{cursorAccts.length} · 内置 Opus 5.5 三档保真引擎
+              </div>
+            </div>
+            <button
+              type="button"
+              className="ti-key"
+              disabled={busy || enabledNodesCount === 0}
+              onClick={() => void autoBindPlatform("cursor")}
+            >
+              一键补齐固定线路
+            </button>
+          </div>
+          <div style={{ fontSize: 12, opacity: 0.78 }}>
+            暴露模型：<code>claude-opus-5-5</code>、<code>grok-bot-new</code>、<code>opus</code>、<code>claude-opus-4-6</code>（已在「模型优先级」中与其他渠道平权排序）。
+          </div>
+          {cursorAccts.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 140, overflowY: "auto" }}>
+              {cursorAccts.slice(0, 18).map((a) => (
+                <span
+                  key={a.id}
+                  style={{
+                    fontSize: 12,
+                    padding: "3px 8px",
+                    borderRadius: 6,
+                    border: "1px solid var(--line, rgba(128,128,128,0.25))",
+                  }}
+                >
+                  ● {a.email}
+                </span>
+              ))}
+              {cursorAccts.length > 18 && <span style={{ fontSize: 12, opacity: 0.65 }}>…共 {cursorAccts.length} 个号</span>}
+            </div>
+          )}
         </div>
-      </div>
+      )}
+
+      {poolTab === "workbuddy" && (
+        <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 15 }}>WorkBuddy 独立号池（<code>workbuddy/</code> · 已导入 {wbList.length} 个）</div>
+              <div style={{ fontSize: 12, opacity: 0.72, marginTop: 2 }}>
+                每行支持 <code>token</code>、<code>token::uid</code> 或 <code>备注----token::uid</code>，自动多号接力。
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button type="button" className={`ti-key ${wbRealm === "cn" ? "is-ink" : ""}`} onClick={() => setWbRealm("cn")}>国内版</button>
+              <button type="button" className={`ti-key ${wbRealm === "intl" ? "is-ink" : ""}`} onClick={() => setWbRealm("intl")}>国际版</button>
+            </div>
+          </div>
+          <textarea
+            className="ti-input"
+            rows={3}
+            placeholder={"wb-1----eyJhbGciOi...::uid123\neyJhbGciOi..."}
+            value={wbLines}
+            onChange={(e) => setWbLines(e.target.value)}
+            style={{ width: "100%", fontFamily: "monospace", fontSize: 12 }}
+          />
+          <div>
+            <button type="button" className="ti-key is-ink" disabled={busy} onClick={() => void importWorkbuddy()}>
+              {busy ? "导入中…" : "批量导入 WorkBuddy 号池"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {poolTab === "doubao" && (
+        <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 15 }}>豆包独立号池（<code>doubao/</code> · 已导入 {dbList.length} 个）</div>
+            <div style={{ fontSize: 12, opacity: 0.72, marginTop: 2 }}>
+              每行粘贴豆包网页版 <code>Cookie</code>（支持 <code>备注----Cookie</code>），自动支持 <code>doubao-seed-2.0-pro</code> / <code>deepseek-r1</code> / <code>deepseek-v3</code>。
+            </div>
+          </div>
+          <textarea
+            className="ti-input"
+            rows={3}
+            placeholder={"豆包主号----sessionid=...; ttwid=...\nsessionid=...; ttwid=..."}
+            value={dbLines}
+            onChange={(e) => setDbLines(e.target.value)}
+            style={{ width: "100%", fontFamily: "monospace", fontSize: 12 }}
+          />
+          <div>
+            <button type="button" className="ti-key is-ink" disabled={busy} onClick={() => void importDoubao()}>
+              {busy ? "导入中…" : "批量导入豆包号池"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {poolTab === "presets" && (
+        <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 15 }}>高性价比划算渠道一键速导（已接入 {otherProviders.length} 项）</div>
+              <div style={{ fontSize: 12, opacity: 0.72, marginTop: 2 }}>{currentPreset.hint} · 每行一把 Key，自动并入统一单 Key 网关。</div>
+            </div>
+            <select className="ti-input" value={presetId} onChange={(e) => setPresetId(e.target.value)} style={{ minWidth: 200 }}>
+              {COST_EFFECTIVE_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>{p.label}</option>
+              ))}
+            </select>
+          </div>
+          <textarea
+            className="ti-input"
+            rows={3}
+            placeholder={`每行粘贴一把 ${currentPreset.label} API Key（可带 备注----Key）`}
+            value={presetLines}
+            onChange={(e) => setPresetLines(e.target.value)}
+            style={{ width: "100%", fontFamily: "monospace", fontSize: 12 }}
+          />
+          <div>
+            <button type="button" className="ti-key is-ink" disabled={busy} onClick={() => void importPreset()}>
+              {busy ? "导入中…" : `一键导入 ${currentPreset.label} 号池`}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
 /**
- * 线路与风控精简面板：出口 IP / 地区风控探测 + 平台固定线路批量分配 + 账号固定机器码锁定。
+ * 3. 线路与风控精简面板：出口 IP 体检 + 直接从已有账号下拉选择绑定固定线路与固定机器码。
  */
 export function NetworkRiskPanel() {
   const [probeUrl, setProbeUrl] = useState("");
@@ -601,31 +812,82 @@ export function NetworkRiskPanel() {
   const [probeRes, setProbeRes] = useState<ExitIpProbe | null>(null);
 
   const [nodes, setNodes] = useState<ProxyNode[]>([]);
-  const [assignPlatform, setAssignPlatform] = useState("antigravity");
-  const [assignMode, setAssignMode] = useState<AutoAssignMode>("unbound_only");
-  const [assigning, setAssigning] = useState(false);
-
+  const [bindings, setBindings] = useState<AccountProxyBinding[]>([]);
   const [policy, setPolicy] = useState<RoutingPolicy>(DEFAULT_POLICY);
-  const [pinAccount, setPinAccount] = useState("");
-  const [pinMachineId, setPinMachineId] = useState("");
-  const [savingPin, setSavingPin] = useState(false);
 
-  const loadAll = useCallback(async () => {
+  const [platform, setPlatform] = useState("antigravity");
+  const [accountOptions, setAccountOptions] = useState<{ id: string; label: string }[]>([]);
+  const [selectedAcctId, setSelectedAcctId] = useState("");
+  const [selectedNodeId, setSelectedNodeId] = useState("");
+  const [pinMachineId, setPinMachineId] = useState("");
+  const [assignMode, setAssignMode] = useState<AutoAssignMode>("unbound_only");
+  const [busy, setBusy] = useState(false);
+
+  const loadBase = useCallback(async () => {
     try {
-      const [n, p] = await Promise.all([
+      const [n, b, p] = await Promise.all([
         gatewayApi.proxyNodesList(),
+        gatewayApi.accountProxyBindingsList(),
         gatewayApi.getRoutingPolicy(),
       ]);
       setNodes(n);
+      setBindings(b);
       setPolicy({ ...DEFAULT_POLICY, ...p });
     } catch (e) {
       toast.error("加载线路与风控配置失败", { detail: errorText(e) });
     }
   }, []);
 
+  const loadPlatformAccounts = useCallback(async (plat: string) => {
+    try {
+      let opts: { id: string; label: string }[] = [];
+      if (plat === "antigravity") {
+        const list = await antigravityApi.list();
+        opts = list.map((a) => ({ id: a.id, label: a.email || a.id }));
+      } else if (plat === "chatgpt") {
+        const list = await chatgptApi.list();
+        opts = list.map((a) => ({ id: a.id, label: a.email || a.id }));
+      } else if (plat === "cursor") {
+        const list = await accountsApi.list();
+        opts = list.map((a) => ({ id: a.id, label: a.email }));
+      } else if (plat === "claude") {
+        const list = await claudeApi.list();
+        opts = list.map((a) => ({ id: a.id, label: a.email || a.id }));
+      } else if (plat === "kiro") {
+        const list = await kiroApi.list();
+        opts = list.map((a) => ({ id: a.id, label: a.email || a.id }));
+      }
+      setAccountOptions(opts);
+      setSelectedAcctId(opts[0]?.id ?? "");
+    } catch {
+      setAccountOptions([]);
+      setSelectedAcctId("");
+    }
+  }, []);
+
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    void loadBase();
+  }, [loadBase]);
+
+  useEffect(() => {
+    void loadPlatformAccounts(platform);
+  }, [platform, loadPlatformAccounts]);
+
+  const selectedAcct = accountOptions.find((a) => a.id === selectedAcctId) ?? null;
+
+  useEffect(() => {
+    if (!selectedAcct) {
+      setSelectedNodeId("");
+      setPinMachineId("");
+      return;
+    }
+    const existingBind = bindings.find(
+      (b) => b.platform === platform && b.accountId === selectedAcct.id,
+    );
+    setSelectedNodeId(existingBind?.nodeId ?? "");
+    const existingPin = policy.accountMachinePins?.[selectedAcct.label.toLowerCase()] ?? "";
+    setPinMachineId(existingPin);
+  }, [selectedAcct, platform, bindings, policy]);
 
   async function runProbe(urlOverride?: string | null) {
     const target = urlOverride !== undefined ? urlOverride : probeUrl.trim() || null;
@@ -641,96 +903,90 @@ export function NetworkRiskPanel() {
     }
   }
 
-  async function runAutoAssign() {
-    setAssigning(true);
+  async function bindSelectedAccount() {
+    if (!selectedAcct) {
+      toast.error("当前平台暂无可选择的账号");
+      return;
+    }
+    setBusy(true);
     try {
-      const res = await gatewayApi.accountProxyAutoAssign(assignPlatform, assignMode);
+      await gatewayApi.accountProxyBind(platform, selectedAcct.id, selectedNodeId || null);
+      const mid = pinMachineId.trim().toLowerCase();
+      const nextPins = { ...(policy.accountMachinePins || {}) };
+      if (mid.length >= 16) {
+        nextPins[selectedAcct.label.toLowerCase()] = mid;
+      } else if (!mid) {
+        delete nextPins[selectedAcct.label.toLowerCase()];
+      }
+      const saved = await gatewayApi.setRoutingPolicy({
+        ...policy,
+        accountMachinePins: nextPins,
+      });
+      setPolicy({ ...DEFAULT_POLICY, ...saved });
+      await loadBase();
+      gatewayChanged();
+      toast.ok(`已保存 ${selectedAcct.label} 的固定线路与机器码配置`);
+    } catch (e) {
+      toast.error("保存账号风控配置失败", { detail: errorText(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runAutoAssign() {
+    setBusy(true);
+    try {
+      const res = await gatewayApi.accountProxyAutoAssign(platform, assignMode);
       toast.ok(
-        `已为 ${assignPlatform} 分配固定线路：新绑 ${res.assigned}/${res.totalAccounts} 个账号（可用节点 ${res.enabledNodes} 个）`,
+        `已为 ${platform} 分配固定线路：新绑 ${res.assigned}/${res.totalAccounts} 个账号（可用节点 ${res.enabledNodes} 个）`,
       );
+      await loadBase();
       gatewayChanged();
     } catch (e) {
       toast.error("批量分配线路失败", { detail: errorText(e) });
     } finally {
-      setAssigning(false);
-    }
-  }
-
-  async function saveMachinePin() {
-    const acct = pinAccount.trim().toLowerCase();
-    const mid = (pinMachineId.trim() || randomHex64()).toLowerCase();
-    if (!acct) {
-      toast.error("请输入要锁定机器码的账号邮箱或标识");
-      return;
-    }
-    setSavingPin(true);
-    try {
-      const next: RoutingPolicy = {
-        ...policy,
-        accountMachinePins: {
-          ...policy.accountMachinePins,
-          [acct]: mid,
-        },
-      };
-      const saved = await gatewayApi.setRoutingPolicy(next);
-      setPolicy({ ...DEFAULT_POLICY, ...saved });
-      setPinAccount("");
-      setPinMachineId("");
-      toast.ok(`已为 ${acct} 锁定固定机器码`);
-    } catch (e) {
-      toast.error("保存固定机器码失败", { detail: errorText(e) });
-    } finally {
-      setSavingPin(false);
+      setBusy(false);
     }
   }
 
   async function removeMachinePin(acct: string) {
     const rest = { ...policy.accountMachinePins };
     delete rest[acct];
-    setSavingPin(true);
+    setBusy(true);
     try {
-      const saved = await gatewayApi.setRoutingPolicy({
-        ...policy,
-        accountMachinePins: rest,
-      });
+      const saved = await gatewayApi.setRoutingPolicy({ ...policy, accountMachinePins: rest });
       setPolicy({ ...DEFAULT_POLICY, ...saved });
-      toast.ok(`已解除 ${acct} 的固定机器码绑定`);
+      toast.ok(`已解除 ${acct} 的固定机器码`);
     } catch (e) {
-      toast.error("解除固定机器码失败", { detail: errorText(e) });
+      toast.error("解除失败", { detail: errorText(e) });
     } finally {
-      setSavingPin(false);
+      setBusy(false);
     }
   }
 
   const pinEntries = Object.entries(policy.accountMachinePins || {});
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ fontWeight: 600, fontSize: 15 }}>
-          出口 IP &amp; 地区风控探测（Antigravity / ChatGPT 线路体检）
-        </div>
+    <div style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
+      {/* 1. 出口 IP 体检 */}
+      <div className="card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ fontWeight: 600, fontSize: 15 }}>出口 IP &amp; 地区风控体检</div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <input
             type="text"
             className="ti-input"
-            placeholder="留空测本机直连，或填代理如 http://127.0.0.1:7897 / socks5://..."
+            placeholder="留空测直连，或填代理如 http://127.0.0.1:7897"
             value={probeUrl}
             onChange={(e) => setProbeUrl(e.target.value)}
-            style={{ flex: "1 1 280px" }}
+            style={{ flex: "1 1 220px", minWidth: 0 }}
           />
-          <button
-            type="button"
-            className="ti-key is-ink"
-            disabled={probing}
-            onClick={() => void runProbe()}
-          >
-            {probing ? "探测中…" : "一键探测出口 IP"}
+          <button type="button" className="ti-key is-ink" disabled={probing} onClick={() => void runProbe()}>
+            {probing ? "探测中…" : "探测出口 IP"}
           </button>
         </div>
         {nodes.length > 0 && (
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-            <span style={{ fontSize: 12, opacity: 0.7 }}>快速测已有节点：</span>
+            <span style={{ fontSize: 12, opacity: 0.7 }}>速测节点：</span>
             {nodes.filter((n) => n.enabled).map((n) => (
               <button
                 key={n.id}
@@ -748,109 +1004,90 @@ export function NetworkRiskPanel() {
           </div>
         )}
         {probeRes && (
-          <div
-            style={{
-              padding: "10px 12px",
-              borderRadius: 8,
-              border: "1px solid var(--line, rgba(128,128,128,0.25))",
-              fontSize: 12,
-              lineHeight: 1.6,
-            }}
-          >
+          <div style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--line, rgba(128,128,128,0.25))", fontSize: 12, lineHeight: 1.6 }}>
             <div>
-              <strong>出口 IP：</strong><code>{probeRes.ip || "-"}</code> ·{" "}
+              <strong>IP：</strong><code>{probeRes.ip || "-"}</code> ·{" "}
               <strong>地区：</strong><code>{probeRes.country || "-"}</code> ·{" "}
               <strong>机房：</strong><code>{probeRes.colo || "-"}</code> ·{" "}
-              <strong>延迟：</strong><code>{probeRes.latencyMs} ms</code>
+              <strong>延迟：</strong><code>{probeRes.latencyMs}ms</code>
             </div>
-            <div style={{ marginTop: 4, opacity: 0.85 }}>
-              <strong>风控评估（{probeRes.riskLevel.toUpperCase()}）：</strong>
-              {probeRes.riskHint}
+            <div style={{ marginTop: 2, opacity: 0.85 }}>
+              <strong>风控评估（{probeRes.riskLevel.toUpperCase()}）：</strong>{probeRes.riskHint}
             </div>
           </div>
         )}
       </div>
 
-      <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ fontWeight: 600, fontSize: 15 }}>
-          平台线路自动分配（单号单线防关联）
-        </div>
-        <div style={{ fontSize: 12, opacity: 0.74 }}>
-          把代理节点池按策略固定绑定到指定平台的每个账号（支持 Antigravity / ChatGPT / Cursor / Claude / Kiro），每个账号走独立 HTTP 连接池与 Cookie 罐，互不串线。当前已有 {nodes.filter((n) => n.enabled).length} 个启用节点。
-        </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <select
-            className="ti-input"
-            value={assignPlatform}
-            onChange={(e) => setAssignPlatform(e.target.value)}
-          >
+      {/* 2. 直接从已有账号库选择 → 固定线路 + 固定机器码 */}
+      <div className="card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ fontWeight: 600, fontSize: 15 }}>单号固定线路 &amp; 固定机器码（直接选已有账号）</div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <select className="ti-input" value={platform} onChange={(e) => setPlatform(e.target.value)}>
             <option value="antigravity">Antigravity（反重力）</option>
             <option value="chatgpt">ChatGPT / Codex（GPT）</option>
-            <option value="cursor">Cursor / Grok Build</option>
+            <option value="cursor">Cursor / Grok Bot</option>
             <option value="claude">Claude</option>
             <option value="kiro">Kiro</option>
           </select>
           <select
             className="ti-input"
-            value={assignMode}
-            onChange={(e) => setAssignMode(e.target.value as AutoAssignMode)}
+            value={selectedAcctId}
+            onChange={(e) => setSelectedAcctId(e.target.value)}
+            style={{ flex: "1 1 200px", minWidth: 0 }}
           >
-            <option value="unbound_only">仅给未绑定账号分配（保留已固定线路）</option>
-            <option value="rebalance_all">全平台均衡重新分配</option>
+            {accountOptions.length === 0 ? (
+              <option value="">当前平台暂无已导入账号</option>
+            ) : (
+              accountOptions.map((a) => (
+                <option key={a.id} value={a.id}>{a.label}</option>
+              ))
+            )}
           </select>
-          <button
-            type="button"
-            className="ti-key is-ink"
-            disabled={assigning}
-            onClick={() => void runAutoAssign()}
-          >
-            {assigning ? "分配中…" : "立即分配固定线路"}
-          </button>
         </div>
-      </div>
 
-      <div className="card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ fontWeight: 600, fontSize: 15 }}>
-          部分账号固定机器码锁定（防漂移风控）
-        </div>
-        <div style={{ fontSize: 12, opacity: 0.74 }}>
-          为重点账号锁死 64 位 <code>machineId</code>，网关出站时恒定使用该指纹，不随环境或切机变化。
-        </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <select
+            className="ti-input"
+            value={selectedNodeId}
+            onChange={(e) => setSelectedNodeId(e.target.value)}
+            style={{ flex: "1 1 180px", minWidth: 0 }}
+          >
+            <option value="">跟随全局代理 / 直连（未锁单线）</option>
+            {nodes.filter((n) => n.enabled).map((n) => (
+              <option key={n.id} value={n.id}>固定线路：{n.name} ({n.url})</option>
+            ))}
+          </select>
           <input
             type="text"
             className="ti-input"
-            placeholder="账号邮箱 / 标识（如 user@outlook.com）"
-            value={pinAccount}
-            onChange={(e) => setPinAccount(e.target.value)}
-            style={{ flex: "1 1 200px" }}
-          />
-          <input
-            type="text"
-            className="ti-input"
-            placeholder="64 位机器码（留空自动生成）"
+            placeholder="64 位固定机器码（留空不锁，点右侧可生成）"
             value={pinMachineId}
             onChange={(e) => setPinMachineId(e.target.value)}
-            style={{ flex: "1 1 240px", fontFamily: "monospace", fontSize: 12 }}
+            style={{ flex: "1 1 200px", minWidth: 0, fontFamily: "monospace", fontSize: 12 }}
           />
-          <button
-            type="button"
-            className="ti-key"
-            onClick={() => setPinMachineId(randomHex64())}
-          >
-            生成随机码
+          <button type="button" className="ti-key" onClick={() => setPinMachineId(randomHex64())}>
+            生成机器码
           </button>
-          <button
-            type="button"
-            className="ti-key is-ink"
-            disabled={savingPin}
-            onClick={() => void saveMachinePin()}
-          >
-            锁定机器码
+          <button type="button" className="ti-key is-ink" disabled={busy || !selectedAcct} onClick={() => void bindSelectedAccount()}>
+            保存单号绑定
           </button>
         </div>
+
+        {/* 整平台一键分配 */}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", paddingTop: 6, borderTop: "1px solid var(--line, rgba(128,128,128,0.18))" }}>
+          <span style={{ fontSize: 12, opacity: 0.75 }}>整平台批量分配：</span>
+          <select className="ti-input" value={assignMode} onChange={(e) => setAssignMode(e.target.value as AutoAssignMode)}>
+            <option value="unbound_only">仅给未绑线路的号分配</option>
+            <option value="rebalance_all">全平台均衡重排</option>
+          </select>
+          <button type="button" className="ti-key" disabled={busy} onClick={() => void runAutoAssign()}>
+            {busy ? "分配中…" : `一键给 ${platform} 分配固定线路`}
+          </button>
+        </div>
+
         {pinEntries.length > 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ fontSize: 12, opacity: 0.7 }}>已锁定固定机器码的账号（{pinEntries.length}）：</div>
             {pinEntries.map(([acct, mid]) => (
               <div
                 key={acct}
@@ -859,21 +1096,16 @@ export function NetworkRiskPanel() {
                   justifyContent: "space-between",
                   alignItems: "center",
                   gap: 8,
-                  padding: "6px 10px",
+                  padding: "5px 10px",
                   borderRadius: 6,
                   border: "1px solid var(--line, rgba(128,128,128,0.22))",
                   fontSize: 12,
                 }}
               >
-                <span>
-                  <strong>{acct}</strong> · <code>{mid.slice(0, 16)}…{mid.slice(-8)}</code>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                  <strong>{acct}</strong> · <code>{mid.slice(0, 14)}…{mid.slice(-8)}</code>
                 </span>
-                <button
-                  type="button"
-                  className="ti-key"
-                  disabled={savingPin}
-                  onClick={() => void removeMachinePin(acct)}
-                >
+                <button type="button" className="ti-key" disabled={busy} onClick={() => void removeMachinePin(acct)}>
                   解除
                 </button>
               </div>
