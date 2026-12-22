@@ -95,8 +95,8 @@ export function QoderDrawer(base: DeviceDrawerBase) {
         </>
       )}
       source="Personal Access Token"
-      // 删的只是 Nexus 里这一份：Qoder 那边的 PAT 不会被吊销，免得以为删了就安全了。
-      deleteWarning="会把这把 Personal Access Token 从 Nexus 删除，不可恢复；它在 Qoder 那边仍然有效，要作废去 Qoder 的集成页。"
+      // 删的只是 AetherHub 里这一份：Qoder 那边的 PAT 不会被吊销，免得以为删了就安全了。
+      deleteWarning="会把这把 Personal Access Token 从 AetherHub 删除，不可恢复；它在 Qoder 那边仍然有效，要作废去 Qoder 的集成页。"
     />
   );
 }

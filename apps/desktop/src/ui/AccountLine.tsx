@@ -81,9 +81,9 @@ export function AccountLine({
   currentLabel?: string;
   compact?: boolean;
   alert?: ReactNode;
-  /** Nexus 2.0 所属通道胶囊 */
+  /** AetherHub 2.0 所属通道胶囊 */
   channelPill?: ReactNode;
-  /** Nexus 2.0 实时调用印记 */
+  /** AetherHub 2.0 实时调用印记 */
   recentActivity?: ReactNode;
   /**
    * 末行左边：这个号会被谁用到（`ChannelChips` 的通道小标 / 虚线「+ 放进通道」，Cursor 是

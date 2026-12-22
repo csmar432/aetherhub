@@ -850,7 +850,7 @@ function CursorRemoteConnectModal({
             value={method}
             onChange={setMethod}
             items={[
-              { value: "cli", label: "Nexus CLI" },
+              { value: "cli", label: "AetherHub CLI" },
               { value: "script", label: "免装脚本" },
               { value: "raw", label: "启动参数" },
             ]}

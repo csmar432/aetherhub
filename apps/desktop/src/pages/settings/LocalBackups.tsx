@@ -97,7 +97,7 @@ export function LocalBackups() {
       await relaunch();
     } catch (err) {
       // 库已经换好了，只是没能自己重启：说清楚已经还原了，下一步是手动重开。
-      toast.update(id, { tone: "bad", title: "已还原，但没能自动重启，请手动退出并重新打开 Nexus", detail: errorText(err) });
+      toast.update(id, { tone: "bad", title: "已还原，但没能自动重启，请手动退出并重新打开 AetherHub", detail: errorText(err) });
       setBusy(null);
     }
   }

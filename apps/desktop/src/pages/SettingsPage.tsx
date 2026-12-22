@@ -773,8 +773,8 @@ function AboutTab({ status, writable, isServer }: { status: AppStatus; writable:
   async function install() {
     const u = found.current;
     if (!u) return;
-    // 会中断服务：本地网关跟着 Nexus 一起停，先说清楚再动手。
-    const ok = await confirm(`会下载并安装 v${u.version}，装好后 Nexus 自动重启，本地网关会中断片刻。`, {
+    // 会中断服务：本地网关跟着 AetherHub 一起停，先说清楚再动手。
+    const ok = await confirm(`会下载并安装 v${u.version}，装好后 AetherHub 自动重启，本地网关会中断片刻。`, {
       title: "立即更新？",
       okLabel: "下载并重启",
       danger: true,
@@ -824,7 +824,7 @@ function AboutTab({ status, writable, isServer }: { status: AppStatus; writable:
         <div className="opts">
           <Opt
             icon={<Mark size={17} tight />}
-            title="Nexus"
+            title="AetherHub"
             desc={note ? `v${status.version} · ${note}` : `v${status.version}`}
             hint={upd.kind === "failed" ? upd.message : undefined}
           >
@@ -923,7 +923,7 @@ function AboutTab({ status, writable, isServer }: { status: AppStatus; writable:
               微信号：<strong className="mono selectable">{WECHAT_ID}</strong>
             </div>
             <div className="set-qr-note">
-              备注 <strong>AI 交流</strong> 或 <strong>Nexus</strong> 邀请进群
+              备注 <strong>AI 交流</strong> 或 <strong>AetherHub</strong> 邀请进群
               <br />
               分享大模型实操、Cursor / Claude Code 高阶玩法与技术落地心得
             </div>

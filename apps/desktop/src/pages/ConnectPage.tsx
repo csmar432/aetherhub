@@ -290,7 +290,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
         <Banner
           tone="warn"
           title={`网关${T.gatewayStopped}`}
-          hint="客户端的请求现在到不了 Nexus；一键接入时也会自动开启。"
+          hint="客户端的请求现在到不了 AetherHub；一键接入时也会自动开启。"
           action={
             <button type="button" className="btn btn-sm btn-primary" disabled={starting} onClick={() => void startGateway()}>
               {starting ? <Spinner /> : null}
@@ -663,7 +663,7 @@ function ClientPanel({
         : live
           ? (dirty ? "保存" : null)
           : health === "other"
-            ? "改接到 Nexus"
+            ? "改接到 AetherHub"
             : "一键接入";
 
   async function apply() {
@@ -696,7 +696,7 @@ function ClientPanel({
   }
 
   async function revert() {
-    const ok = await confirm(`${meta.label} 的配置恢复成接入前的样子，Nexus 新建的文件会删掉；之后它不再经过本地网关。`, {
+    const ok = await confirm(`${meta.label} 的配置恢复成接入前的样子，AetherHub 新建的文件会删掉；之后它不再经过本地网关。`, {
       title: `断开 ${meta.label} 的接入？`,
       okLabel: T.disconnect,
       danger: true,
@@ -805,7 +805,7 @@ function ClientPanel({
           </div>
           <div className="cfg-acts">
             {state?.revertible || live ? (
-              <button type="button" className="ti-key is-sm is-quiet is-danger" disabled={busy} onClick={() => void revert()} data-tip="按接入前的备份恢复；Nexus 建的文件会删掉">
+              <button type="button" className="ti-key is-sm is-quiet is-danger" disabled={busy} onClick={() => void revert()} data-tip="按接入前的备份恢复；AetherHub 建的文件会删掉">
                 {T.disconnect}
               </button>
             ) : null}
@@ -1374,7 +1374,7 @@ function CursorClientPanel({
 
   const cursorDisplayName = useMemo(() => {
     if (!bareModel) return null;
-    return `${bareModel} (Nexus)`;
+    return `${bareModel} (AetherHub)`;
   }, [bareModel]);
 
   const isModelSynced = useMemo(() => {
@@ -1596,7 +1596,7 @@ function CursorClientPanel({
     : dirty
       ? "有未保存的路由改动，保存后下一轮对话立即生效"
       : isSelectedMock
-        ? `官方模型照常直通；选「${cursorDisplayName}」时由 Nexus 转给${targetChannelLabel ? ` ${targetChannelLabel}` : "对应通道"}`
+        ? `官方模型照常直通；选「${cursorDisplayName}」时由 AetherHub 转给${targetChannelLabel ? ` ${targetChannelLabel}` : "对应通道"}`
         : isSelectedMeshCursor
           ? "算力来自远端共享设备的 Cursor 号池（端到端加密）"
           : "请求经本机 Cursor 号池自动调度与接力";

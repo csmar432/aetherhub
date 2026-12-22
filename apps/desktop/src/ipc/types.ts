@@ -620,7 +620,7 @@ export interface SandInstallOptions {
  * Grok Bot 鉴权的三种落法，都改 `applyAuthorization` 同一处、互为变体、重装原地切换。
  * - `off`：不动，Stream 用 Cursor 登着的号（或交给「推理经本机网关」）。
  * - `box_relay`：改道到 Grok Bot Box 内的 relay，token 留在 Box（v135 同款；依赖 pod 在线 + Bot 端装过 relay）。
- * - `direct`：直连 api2，补丁读本机凭证、自己续期（不依赖 Bot 端改动；凭证由 Nexus 从 Grok Bot 生成）。
+ * - `direct`：直连 api2，补丁读本机凭证、自己续期（不依赖 Bot 端改动；凭证由 AetherHub 从 Grok Bot 生成）。
  */
 export type GrokBotAuthMode = "off" | "box_relay" | "direct";
 
@@ -1935,7 +1935,7 @@ export interface ZcodeClientProbe {
 }
 
 // ==========================================
-// Nexus Mesh (去中心化订阅共享网络)
+// AetherHub Mesh (去中心化订阅共享网络)
 // ==========================================
 
 export type MeshRole = "disabled" | "provider" | "consumer" | "peer";

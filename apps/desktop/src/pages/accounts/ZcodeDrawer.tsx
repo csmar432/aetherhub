@@ -75,7 +75,7 @@ export function ZcodeDrawer(base: DeviceDrawerBase) {
       )}
       source={a.hasApiKey ? "API Key" : "客户端令牌"}
       // 导入时客户端的凭证文件没动过，删这一份也不会把官方客户端登出。
-      deleteWarning="会连同它的凭证一起从 Nexus 删除，不可恢复；官方 ZCode 客户端里的登录不受影响。"
+      deleteWarning="会连同它的凭证一起从 AetherHub 删除，不可恢复；官方 ZCode 客户端里的登录不受影响。"
     />
   );
 }

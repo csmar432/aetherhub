@@ -149,7 +149,7 @@ fn probe_app_management(product: &Path) -> (PermStatus, Option<String>) {
     }
     (
         PermStatus::Denied,
-        Some("系统未放行：请在系统设置 → 隐私与安全性 → App 管理 里允许 Nexus。".into()),
+        Some("系统未放行：请在系统设置 → 隐私与安全性 → App 管理 里允许 AetherHub。".into()),
     )
 }
 
@@ -188,7 +188,7 @@ fn cursor_app(state: &AppState, probe: bool) -> PermItem {
                 (
                     PermStatus::Denied,
                     Some(
-                        "系统没有放行：在系统设置 → 隐私与安全性 → App 管理 里允许 Nexus。".into(),
+                        "系统没有放行：在系统设置 → 隐私与安全性 → App 管理 里允许 AetherHub。".into(),
                     ),
                 )
             } else {
@@ -203,10 +203,10 @@ fn cursor_app(state: &AppState, probe: bool) -> PermItem {
     };
     let detail = detail.or_else(|| match status {
         PermStatus::Denied if cfg!(target_os = "macos") => {
-            Some("在系统设置 → 隐私与安全性 → App 管理 里允许 Nexus。".into())
+            Some("在系统设置 → 隐私与安全性 → App 管理 里允许 AetherHub。".into())
         }
         PermStatus::Denied if cfg!(target_os = "windows") => Some(
-            "这份 Cursor 装在需要管理员权限的目录（如 Program Files）。用管理员身份重开 Nexus，或把 Cursor 改装到用户目录。".into(),
+            "这份 Cursor 装在需要管理员权限的目录（如 Program Files）。用管理员身份重开 AetherHub，或把 Cursor 改装到用户目录。".into(),
         ),
         PermStatus::Denied => Some("当前用户改不动这个 Cursor 安装，检查它的属主与权限。".into()),
         _ => Some(product.display().to_string()),
@@ -268,7 +268,7 @@ fn cursor_automation(state: &AppState, probe: bool) -> PermItem {
                     (
                         PermStatus::Denied,
                         Some(
-                            "在系统设置 → 隐私与安全性 → 自动化 里，允许 Nexus 控制 Cursor。"
+                            "在系统设置 → 隐私与安全性 → 自动化 里，允许 AetherHub 控制 Cursor。"
                                 .into(),
                         ),
                     )
@@ -293,7 +293,7 @@ fn cursor_automation(state: &AppState, probe: bool) -> PermItem {
             status: r.status,
             detail: match r.status {
                 PermStatus::Denied => {
-                    Some("在系统设置 → 隐私与安全性 → 自动化 里，允许 Nexus 控制 Cursor。".into())
+                    Some("在系统设置 → 隐私与安全性 → 自动化 里，允许 AetherHub 控制 Cursor。".into())
                 }
                 _ => None,
             },

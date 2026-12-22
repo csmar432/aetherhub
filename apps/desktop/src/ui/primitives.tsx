@@ -707,7 +707,7 @@ const PATHS: Record<string, ReactNode> = {
       <path d="M20.6 4.6v5h-5" />
     </>
   ),
-  // 一朵云：云端号源 / Nexus 云端相关的地方用它。
+  // 一朵云：云端号源 / AetherHub 云端相关的地方用它。
   cloud: (
     <path d="M7.3 19h9.9a4.3 4.3 0 0 0 .5-8.6 5.6 5.6 0 0 0-10.8-1A3.9 3.9 0 0 0 7.3 19z" />
   ),

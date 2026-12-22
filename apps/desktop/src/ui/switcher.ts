@@ -169,7 +169,7 @@ export interface UnifiedSwitchEntry {
 }
 
 /**
- * Nexus 2.0 统一切号清单：
+ * AetherHub 2.0 统一切号清单：
  * 消除「账号库」与「切号池」割裂的二次操作门槛。所有托管的 Cursor 账号与切号快照
  * 合并为一个开箱即用的换号列表。如果账号未曾写入 switch book，点击时自动完成入池并换号。
  */

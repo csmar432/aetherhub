@@ -136,7 +136,7 @@ pub async fn app_check_latest_release() -> Result<Option<LatestReleaseInfo>> {
     let current = env!("CARGO_PKG_VERSION");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
-        .user_agent(format!("Nexus/{current}"))
+        .user_agent(format!("AetherHub/{current}"))
         .build()
         .map_err(|e| AppError::internal(format!("初始化 HTTP 客户端失败：{e}")))?;
 

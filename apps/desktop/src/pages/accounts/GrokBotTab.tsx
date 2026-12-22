@@ -327,7 +327,7 @@ export function GrokBotTab({ account }: { account: Account }) {
         <Banner
           tone="warn"
           title="需要 macOS「完全磁盘访问权限」才能读取 Grok Bot 登录态"
-          hint="检测到 Operation not permitted (os error 1)。点右侧打开系统设置，勾选 Nexus（若已勾选，先取消再重新勾选），然后重试。"
+          hint="检测到 Operation not permitted (os error 1)。点右侧打开系统设置，勾选 AetherHub（若已勾选，先取消再重新勾选），然后重试。"
           action={
             <button
               type="button"

@@ -132,7 +132,7 @@ const GROK: Spec = {
   cliTab: "从本机 Grok CLI",
   cliHint: (
     <>
-      读取本机 <code className="mono">~/.grok/auth.json</code>，也就是 Grok CLI 登录留下的态。文件不动，只把凭证收进 Nexus。
+      读取本机 <code className="mono">~/.grok/auth.json</code>，也就是 Grok CLI 登录留下的态。文件不动，只把凭证收进 AetherHub。
     </>
   ),
   pastePlaceholder:
@@ -154,12 +154,12 @@ const KIRO: Spec = {
   // 副标题说「能从哪进来」，渠道下面那行说「哪个渠道对应哪种订阅」，这一句只说「点了之后会发生什么」。
   addSubtitle: "用 Google、GitHub 或 AWS Builder ID 登录，也可以导入本机 Kiro IDE 的登录态。凭证只存在这台电脑上。",
   oauthHint:
-    "浏览器会打开登录页。Google / GitHub 登录完，浏览器问要不要打开 Nexus 时点「打开」就回到这里；AWS Builder ID 要在页面里输入弹窗给的那串码。",
+    "浏览器会打开登录页。Google / GitHub 登录完，浏览器问要不要打开 AetherHub 时点「打开」就回到这里；AWS Builder ID 要在页面里输入弹窗给的那串码。",
   waitingHint: "在打开的页面里输入这串码，用 AWS Builder ID 登录并同意。",
   cliTab: "从本机 Kiro IDE",
   cliHint: (
     <>
-      读取 <code className="mono">~/.aws/sso/cache/kiro-auth-token.json</code>，也就是 Kiro IDE 留下的登录态。文件不动，只把凭证收进 Nexus。
+      读取 <code className="mono">~/.aws/sso/cache/kiro-auth-token.json</code>，也就是 Kiro IDE 留下的登录态。文件不动，只把凭证收进 AetherHub。
     </>
   ),
   pastePlaceholder:
@@ -186,7 +186,7 @@ const ZCODE: Spec = {
   cliTab: "从本机 ZCode 客户端",
   cliHint: (
     <>
-      读取 <code className="mono">~/.zcode/v2/credentials.json</code>，也就是官方客户端登录后留下的态。文件不动，只把凭证收进 Nexus。一次会把里面所有套餐都收进来——个人版、团队版各算一个号，额度是分开的。
+      读取 <code className="mono">~/.zcode/v2/credentials.json</code>，也就是官方客户端登录后留下的态。文件不动，只把凭证收进 AetherHub。一次会把里面所有套餐都收进来——个人版、团队版各算一个号，额度是分开的。
       <br />
       这个文件的加密密钥绑了本机用户名与主目录，<strong>不能从别的电脑拷过来</strong>。
     </>
@@ -227,7 +227,7 @@ const CLAUDE: Spec = {
   cliTab: "从本机 Claude Code",
   cliHint: (
     <>
-      读取 <code className="mono">~/.claude/.credentials.json</code>。macOS 上如果 token 只在钥匙串「Claude Code-credentials」里，导入时会再读那里，可能会弹一次钥匙串确认。文件和钥匙串都不动，只把凭证收进 Nexus。
+      读取 <code className="mono">~/.claude/.credentials.json</code>。macOS 上如果 token 只在钥匙串「Claude Code-credentials」里，导入时会再读那里，可能会弹一次钥匙串确认。文件和钥匙串都不动，只把凭证收进 AetherHub。
     </>
   ),
   pastePlaceholder:
@@ -264,7 +264,7 @@ export const ANTIGRAVITY: Spec = {
   cliTab: "从本机 Antigravity",
   cliHint: (
     <>
-      读取本机 Antigravity 的登录：macOS 钥匙串，或 <code className="mono">~/.gemini</code> 下的配置。原处不动，只把凭证收进 Nexus。
+      读取本机 Antigravity 的登录：macOS 钥匙串，或 <code className="mono">~/.gemini</code> 下的配置。原处不动，只把凭证收进 AetherHub。
     </>
   ),
   pastePlaceholder:
@@ -880,14 +880,14 @@ export function AddModal({
       </div>
     );
   } else if (pkceUrl) {
-    // Kiro 社交登录：等 kiro:// 回调把浏览器带回 Nexus；没弹回来时把地址贴进来。
+    // Kiro 社交登录：等 kiro:// 回调把浏览器带回 AetherHub；没弹回来时把地址贴进来。
     oauthBody = (
       <div className="dev-add-sect">
         <div className="dev-add-wait">
           <Spinner />
           <div>
             <p className="dev-add-wait-t">正在等浏览器完成 {oauthProvider === "Github" ? "GitHub" : "Google"} 授权…</p>
-            <p className="faint tiny dev-add-p">浏览器问「要打开 Nexus 吗」时点「打开」，回到这里就完成了。</p>
+            <p className="faint tiny dev-add-p">浏览器问「要打开 AetherHub 吗」时点「打开」，回到这里就完成了。</p>
           </div>
         </div>
         <p className="muted tiny dev-add-p">没弹出来的话，把跳转后地址栏里的链接贴到下面。</p>

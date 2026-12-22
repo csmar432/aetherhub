@@ -168,7 +168,7 @@ export function BundleModal({
   return (
     <Modal
       title="JSON 账号导入 / 导出"
-      subtitle="自动识别 Nexus、sub2api、CLIProxyAPI 与官方 CLI 凭证文件，跨端迁移一键即用。"
+      subtitle="自动识别 AetherHub、sub2api、CLIProxyAPI 与官方 CLI 凭证文件，跨端迁移一键即用。"
       onClose={onClose}
       footer={
         tab === "import" ? (
@@ -322,7 +322,7 @@ export function BundleModal({
                   value={format}
                   label="导出格式"
                   items={[
-                    { value: "nexus", label: "Nexus 标准包" },
+                    { value: "nexus", label: "AetherHub 标准包" },
                     { value: "sub2api", label: "sub2api 兼容包" },
                     { value: "cliproxy", label: "CLIProxyAPI" },
                     ...(currentPlatform === "chatgpt"

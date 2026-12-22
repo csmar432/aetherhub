@@ -703,16 +703,16 @@ export function NoteLine({ note, onSave }: { note: string; onSave: (note: string
 /* ── 踢会话 ───────────────────────────────────────────────────────────────── */
 
 /**
- * 一键踢掉 Cursor 侧其它活跃会话（IDE / 网页 / 移动端…），尽量保留 Nexus 手里这把。
+ * 一键踢掉 Cursor 侧其它活跃会话（IDE / 网页 / 移动端…），尽量保留 AetherHub 手里这把。
  *
- * 对不上当前会话时会全踢，Nexus 这把也会掉、要重新授权 —— 所以先用危险确认框问一句（焦点落在「取消」上），
- * 正文一句话说后果。结果走 toast：踢了几个、Nexus 这把保没保住；没保住的那种是红点，因为接下来得动手。
+ * 对不上当前会话时会全踢，AetherHub 这把也会掉、要重新授权 —— 所以先用危险确认框问一句（焦点落在「取消」上），
+ * 正文一句话说后果。结果走 toast：踢了几个、AetherHub 这把保没保住；没保住的那种是红点，因为接下来得动手。
  */
 function KickSessions({ accountId, onDone }: { accountId: string; onDone: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
 
   async function kick() {
-    const ok = await confirm("会把 IDE、网页、移动端上 Nexus 以外的 Cursor 登录全部踢下线。对不上 Nexus 这把时会连它一起踢，之后要重新授权。", {
+    const ok = await confirm("会把 IDE、网页、移动端上 AetherHub 以外的 Cursor 登录全部踢下线。对不上 AetherHub 这把时会连它一起踢，之后要重新授权。", {
       title: "踢掉其它会话？",
       okLabel: "踢掉",
       danger: true,
@@ -733,10 +733,10 @@ function KickSessions({ accountId, onDone }: { accountId: string; onDone: () => 
     const failed = outcome.failed ? `另有 ${outcome.failed} 个没踢掉` : null;
     if (outcome.keptCurrent || outcome.refreshAlive) {
       toast.ok(outcome.revoked ? `已踢掉 ${outcome.revoked} 个会话` : "没有别的会话在登着", {
-        detail: [outcome.keptCurrent ? "Nexus 这把保留着" : "Nexus 这把被踢了，refresh_token 还能用，会自己换新的", failed].filter(Boolean).join("；"),
+        detail: [outcome.keptCurrent ? "AetherHub 这把保留着" : "AetherHub 这把被踢了，refresh_token 还能用，会自己换新的", failed].filter(Boolean).join("；"),
       });
     } else {
-      toast.error(`已踢掉 ${outcome.revoked} 个会话，Nexus 这把也掉了`, {
+      toast.error(`已踢掉 ${outcome.revoked} 个会话，AetherHub 这把也掉了`, {
         detail: ["到标题区点「重新授权」，授权一次就能接着用", failed].filter(Boolean).join("；"),
       });
     }
@@ -1461,7 +1461,7 @@ function CredsTab({ account, onChanged }: { account: Account; onChanged: () => P
       {/* 会话管理跟凭证是一回事：都是这个号的登录态。放在这里，页脚就只剩归档和删除。 */}
       {dashboard && account.status !== "dead" ? (
         <DrawerSection title="其它设备上的登录" aside="IDE / 网页 / 移动端">
-          <p className="cgp-none">怀疑号被别人用着、或想让旧设备下线，可以把 Cursor 侧其它会话全部踢掉；Nexus 自己这把会尽量保留。</p>
+          <p className="cgp-none">怀疑号被别人用着、或想让旧设备下线，可以把 Cursor 侧其它会话全部踢掉；AetherHub 自己这把会尽量保留。</p>
           <div className="cdr-acts">
             <KickSessions accountId={account.id} onDone={onChanged} />
           </div>

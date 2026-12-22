@@ -210,7 +210,7 @@ fn http() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(40))
-        .user_agent("Nexus")
+        .user_agent("AetherHub")
         .build()
         .map_err(|e| AppError::internal(format!("HTTP 客户端初始化失败：{e}")))
 }

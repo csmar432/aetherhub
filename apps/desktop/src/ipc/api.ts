@@ -874,7 +874,7 @@ export function onAccountProvisioned(cb: (r: ProvisionReport) => void): Promise<
 }
 
 // ==========================================
-// Nexus Mesh (去中心化共享网络)
+// AetherHub Mesh (去中心化共享网络)
 // ==========================================
 
 export async function meshGetStatus(): Promise<MeshStatus> {

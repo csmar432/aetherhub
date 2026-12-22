@@ -129,11 +129,11 @@ export function AntigravityDrawer({
         </>
       )}
       source="Google 登录"
-      // 删的只是 Nexus 里这一份；本机客户端正登着它时补一句，免得以为 Antigravity 也会被登出。
+      // 删的只是 AetherHub 里这一份；本机客户端正登着它时补一句，免得以为 Antigravity 也会被登出。
       deleteWarning={
         clientActive
-          ? "会连同它的凭证一起从 Nexus 删除，不可恢复；本机 Antigravity 的登录不受影响。"
-          : "会连同它的凭证一起从 Nexus 删除，不可恢复。"
+          ? "会连同它的凭证一起从 AetherHub 删除，不可恢复；本机 Antigravity 的登录不受影响。"
+          : "会连同它的凭证一起从 AetherHub 删除，不可恢复。"
       }
     />
   );

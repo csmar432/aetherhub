@@ -259,7 +259,7 @@ export function opencodeJson(ep: Endpoint, key: string, model: string): string {
         provider: {
           nexus: {
             npm: "@ai-sdk/openai-compatible",
-            name: "Nexus",
+            name: "AetherHub",
             options: {
               baseURL: ep.v1,
               apiKey: key,
@@ -318,7 +318,7 @@ export function piModelsJson(ep: Endpoint, key: string, model: string): string {
       {
         providers: {
           nexus: {
-            name: "Nexus",
+            name: "AetherHub",
             baseUrl: ep.v1,
             api: "openai-completions",
             apiKey: piLiteral(key),
@@ -364,7 +364,7 @@ export function dshPatchYaml(ep: Endpoint, model: string): string {
     "  config:",
     "    providers:",
     "      nexus:",
-    "        displayName: Nexus",
+    "        displayName: AetherHub",
     "        api: openai-completions",
     `        baseURL: ${yamlStr(ep.v1)}`,
     "        apiKeyEnv: NEXUS_API_KEY",

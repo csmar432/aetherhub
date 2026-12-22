@@ -1,4 +1,4 @@
-//! Nexus 桌面端的 Tauri 壳。
+//! AetherHub 桌面端的 Tauri 壳。
 //!
 //! 这一层只做三件事：装配状态、注册命令、把长任务的进度变成事件。业务逻辑一行都不在
 //! 这里 —— 全在 `crates/nexus-*` 里，那样它们才能被单独测到。
@@ -583,7 +583,7 @@ pub fn run() {
             commands::playground::playground_image_reveal,
             commands::playground::playground_assets,
             commands::playground::playground_image_delete,
-            // Nexus Mesh (去中心化共享网络)
+            // AetherHub Mesh (去中心化共享网络)
             commands::mesh::mesh_get_status,
             commands::mesh::mesh_set_sharing,
             commands::mesh::mesh_update_config,
@@ -635,7 +635,7 @@ pub fn run() {
             });
         })
         .build(tauri::generate_context!())
-        .expect("启动 Nexus 失败")
+        .expect("启动 AetherHub 失败")
         .run(|app, event| {
             // 隧道是我们唯一会留在系统里的子进程；应用退出时显式收掉，别让一条 ssh 挂在那儿
             // 占着远程端口。`kill_on_drop` 是兜底，不是主路径。

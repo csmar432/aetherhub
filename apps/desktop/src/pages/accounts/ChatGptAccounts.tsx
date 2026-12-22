@@ -723,7 +723,7 @@ function AddModal({
 
         {mode === "cli" ? (
           <p className="muted" style={{ margin: 0 }}>
-            读取本机 <code className="mono">~/.codex/auth.json</code>，也就是终端里 <code className="mono">codex login</code> 留下的登录态。文件不动，只把凭证收进 Nexus。
+            读取本机 <code className="mono">~/.codex/auth.json</code>，也就是终端里 <code className="mono">codex login</code> 留下的登录态。文件不动，只把凭证收进 AetherHub。
           </p>
         ) : null}
 

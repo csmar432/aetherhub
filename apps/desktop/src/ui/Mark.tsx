@@ -1,5 +1,5 @@
 /**
- * Nexus 品牌标：莫比乌斯无限环。
+ * AetherHub 品牌标：莫比乌斯无限环。
  *
  * 几何、渐变档位、墨迹范围都与 shop 的 `_components/brand-mark.ts` 逐字一致 ——
  * 两边显示的必须是同一个标，改了要一起改。
@@ -41,7 +41,7 @@ export function Mark({
       height={tight ? (size * 11.4) / 21.4 : size}
       className={className}
       role="img"
-      aria-label="Nexus"
+      aria-label="AetherHub"
     >
       <defs>
         {/* userSpaceOnUse + useId：同一页面里侧栏和弹窗各渲染一个也不会互相抢 defs。 */}
@@ -68,7 +68,7 @@ export function Wordmark() {
   return (
     <span className="wordmark">
       <Mark size={26} tight />
-      <span className="wordmark-text">Nexus</span>
+      <span className="wordmark-text">AetherHub</span>
     </span>
   );
 }

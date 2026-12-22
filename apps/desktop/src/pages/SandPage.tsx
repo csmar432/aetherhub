@@ -162,7 +162,7 @@ export const MARKER_ROWS: Array<{
  */
 export const GROKBOT_MODE_LABEL: Record<Exclude<GrokBotAuthMode, "off">, string> = {
   box_relay: "Box Relay（经 Grok Bot 客户端）",
-  direct: "直连（Nexus 生成凭证）",
+  direct: "直连（AetherHub 生成凭证）",
 };
 
 export const GROKBOT_MODE_CHOICES: Array<Exclude<GrokBotAuthMode, "off">> = ["box_relay", "direct"];
@@ -207,7 +207,7 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
   // 自摘要关，这一页要做的正是把它们带到新默认——选项摆在明处、旁边标着「盘上：…」，点
   // 「重新安装」就原地切。
   const [selfSummary, setSelfSummary] = useState(true);
-  // 跟盘上走，并记住上次点过的值。默认关；重启 Nexus 后如果仍写死 false，
+  // 跟盘上走，并记住上次点过的值。默认关；重启 AetherHub 后如果仍写死 false，
   // 卸装再装会把已经开着的 4.5→CUA 又写回去。
   const [grok45ViaCuaChoice, setGrok45ViaCuaChoice] = useState<boolean | null>(readGrok45ViaCua);
   const [modeGate, setModeGate] = useState<ModeGate>("all");
@@ -461,7 +461,7 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
                   hint={
                     grokbotAuth === "box_relay"
                       ? "请求改道到 Grok Bot 客户端的 Box，token 不出 Box。需要 Grok Bot 客户端已登录。"
-                      : "注入体自己拿 Nexus 生成的凭证并续期。用哪个号，在账号页打开该账号的「Grok Bot」页选。"
+                      : "注入体自己拿 AetherHub 生成的凭证并续期。用哪个号，在账号页打开该账号的「Grok Bot」页选。"
                   }
                   tone={grokbotDiffers ? "warn" : "on"}
                 >

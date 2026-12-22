@@ -104,11 +104,11 @@ export function ClaudeDrawer(base: DeviceDrawerBase) {
             )
       }
       source={auth}
-      // 删的只是 Nexus 里这一份：Console 那边的 Key 不会被吊销，免得以为删了就安全了。
+      // 删的只是 AetherHub 里这一份：Console 那边的 Key 不会被吊销，免得以为删了就安全了。
       deleteWarning={
         isApiKey
-          ? "会把这把 API Key 从 Nexus 删除，不可恢复；它在 Anthropic 那边仍然有效，要作废去 Console 里删。"
-          : "会连同它的凭证一起从 Nexus 删除，不可恢复。"
+          ? "会把这把 API Key 从 AetherHub 删除，不可恢复；它在 Anthropic 那边仍然有效，要作废去 Console 里删。"
+          : "会连同它的凭证一起从 AetherHub 删除，不可恢复。"
       }
     />
   );
