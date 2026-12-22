@@ -26,7 +26,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.11.1"
 edition = "2021"
 # Claude 通道直接用 boring2（BoringSSL）写 HTTP/1.1。wreq 0.15 写不出头的大小写。
 rust-version = "1.85"

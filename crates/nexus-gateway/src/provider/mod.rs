@@ -804,6 +804,138 @@ pub fn batch_import_doubao(
     }
 }
 
+/// 高性价比划算渠道一键预设（共享 `ProviderLane` 多 Key 接力与统一单 Key 优先级路由）。
+pub fn batch_import_preset_provider(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    preset_id: &str,
+    lines: &str,
+    models: Option<Vec<String>>,
+) -> PoolBatchImportResult {
+    let (label, website, base_url, default_models): (&str, &str, &str, &[&str]) =
+        match preset_id.trim().to_ascii_lowercase().as_str() {
+            "deepseek" => (
+                "DeepSeek",
+                "https://platform.deepseek.com",
+                "https://api.deepseek.com/v1",
+                &["deepseek-chat", "deepseek-reasoner", "deepseek-r1", "deepseek-v3"],
+            ),
+            "siliconflow" => (
+                "硅基流动",
+                "https://cloud.siliconflow.cn",
+                "https://api.siliconflow.cn/v1",
+                &[
+                    "Pro/deepseek-ai/DeepSeek-R1",
+                    "Pro/deepseek-ai/DeepSeek-V3",
+                    "Qwen/Qwen3-235B-A22B",
+                    "deepseek-r1",
+                ],
+            ),
+            "openrouter" => (
+                "OpenRouter",
+                "https://openrouter.ai",
+                "https://openrouter.ai/api/v1",
+                &[
+                    "anthropic/claude-sonnet-4.5",
+                    "openai/gpt-5",
+                    "google/gemini-2.5-pro",
+                    "deepseek/deepseek-r1",
+                ],
+            ),
+            "zhipu" => (
+                "智谱GLM",
+                "https://open.bigmodel.cn",
+                "https://open.bigmodel.cn/api/paas/v4",
+                &["glm-4.5", "glm-4-plus", "glm-4-flash"],
+            ),
+            "bailian" => (
+                "阿里云百炼",
+                "https://bailian.console.aliyun.com",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                &["qwen3-coder-plus", "qwen-max", "deepseek-r1"],
+            ),
+            "ark" => (
+                "火山方舟",
+                "https://console.volcengine.com/ark",
+                "https://ark.cn-beijing.volces.com/api/v3",
+                &["doubao-seed-2.0-pro", "doubao-1-5-pro-32k-250115", "deepseek-r1"],
+            ),
+            "moonshot" => (
+                "Kimi",
+                "https://platform.moonshot.cn",
+                "https://api.moonshot.cn/v1",
+                &["kimi-k2-0905-preview", "moonshot-v1-128k"],
+            ),
+            other => {
+                return PoolBatchImportResult {
+                    imported: 0,
+                    skipped: 0,
+                    errors: vec![format!("未知的划算渠道预设：{other}")],
+                };
+            }
+        };
+
+    let model_list: Vec<String> = models
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| default_models.iter().map(|s| (*s).to_string()).collect());
+    let existing = key_providers::list(db).unwrap_or_default();
+    let mut seq = existing
+        .iter()
+        .filter(|p| p.name.starts_with(label))
+        .count();
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+
+    for (idx, raw_line) in lines.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (custom_name, key) = if let Some((left, right)) = line.split_once("----") {
+            (Some(left.trim()), right.trim())
+        } else if let Some((left, right)) = line.split_once('|') {
+            (Some(left.trim()), right.trim())
+        } else {
+            (None, line)
+        };
+        let key = key
+            .strip_prefix("Bearer ")
+            .or_else(|| key.strip_prefix("bearer "))
+            .unwrap_or(key)
+            .trim();
+        if key.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        seq += 1;
+        let name = custom_name
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{label}-{seq}"));
+        let input = KeyProviderInput {
+            id: None,
+            name: name.clone(),
+            website: Some(website.to_string()),
+            base_url: base_url.to_string(),
+            api_format: ApiFormat::OpenaiChat,
+            auth_field: AuthField::AuthToken,
+            api_key: Some(key.to_string()),
+            models: model_list.clone(),
+            enabled: Some(true),
+        };
+        match key_providers::save(db, secrets, input) {
+            Ok(_) => imported += 1,
+            Err(e) => errors.push(format!("第 {} 行（{}）：{}", idx + 1, name, e)),
+        }
+    }
+    PoolBatchImportResult {
+        imported,
+        skipped,
+        errors,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

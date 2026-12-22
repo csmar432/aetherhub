@@ -260,8 +260,40 @@ fn imported_from_value(v: &serde_json::Value) -> Option<Imported> {
 
 fn parse_parts(raw: &str) -> Option<Imported> {
     let mut out = Imported::default();
-    for part in raw.split("----").map(str::trim).filter(|p| !p.is_empty()) {
-        if part.contains('@') || part.contains(char::is_whitespace) {
+    // 兼容自由格式分隔符：`----`、`---`、`--`、`|`、`\t`、`,`、`;` 以及 `key=value` / `Bearer ` 前缀。
+    let normalized = raw
+        .replace("------", "\n")
+        .replace("-----", "\n")
+        .replace("----", "\n")
+        .replace("---", "\n")
+        .replace("--", "\n");
+    for chunk in normalized.split(['\n', '|', '\t', ',', ';']) {
+        let mut part = chunk.trim().trim_matches(|c| c == '"' || c == '\'');
+        if part.is_empty() {
+            continue;
+        }
+        // 剥离常见键名前缀（如 `refresh_token=rt_...`、`access_token=eyJ...`、`Bearer eyJ...`）
+        for prefix in [
+            "Bearer ",
+            "bearer ",
+            "refresh_token=",
+            "refreshToken=",
+            "access_token=",
+            "accessToken=",
+            "id_token=",
+            "idToken=",
+            "token=",
+            "rt=",
+        ] {
+            if let Some(rest) = part.strip_prefix(prefix) {
+                part = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+            }
+        }
+        if part.is_empty()
+            || part.contains('@')
+            || part.contains("mailto:")
+            || part.contains(char::is_whitespace)
+        {
             continue;
         }
         if looks_like_jwt(part) {

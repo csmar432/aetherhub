@@ -57,6 +57,7 @@ import type {
   DeviceLoginHandle,
   SocialLoginStart,
   DeviceLoginState,
+  ExitIpProbe,
   KiroActiveInfo,
   KiroSwitchOutcome,
   ExportOutcome,
@@ -464,6 +465,16 @@ export const gateway = {
       lines,
       models: models ?? null,
     }),
+  /** 批量导入高性价比划算渠道预设（DeepSeek / 硅基流动 / OpenRouter / 智谱 / 百炼 / 火山方舟 / Kimi）。 */
+  batchImportPresetPool: (presetId: string, lines: string, models?: string[]) =>
+    call<PoolBatchImportResult>("pool_preset_batch_import", {
+      presetId,
+      lines,
+      models: models ?? null,
+    }),
+  /** 出口 IP 与防风控地区探测（支持直连或任意代理节点）。 */
+  probeExitIp: (proxyUrl?: string | null) =>
+    call<ExitIpProbe>("gateway_probe_exit_ip", { proxyUrl: proxyUrl ?? null }),
   /** 把号放进网关的接力队。名单外的号网关一概不碰，所以只有用户点了才进来。 */
   enroll: (labels: string[]) => call<GatewayStatus>("gateway_enroll", { labels }),
   unenroll: (label: string) => call<GatewayStatus>("gateway_unenroll", { label }),

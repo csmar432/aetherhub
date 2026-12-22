@@ -1921,6 +1921,22 @@ impl GatewayService {
         provider::batch_import_doubao(&self.db, self.secrets.as_ref(), lines, models)
     }
 
+    /// 批量导入高性价比划算渠道预设（DeepSeek / 硅基流动 / OpenRouter / 智谱 / 百炼 / 火山方舟 / Kimi）。
+    pub fn batch_import_preset_provider(
+        &self,
+        preset_id: &str,
+        lines: &str,
+        models: Option<Vec<String>>,
+    ) -> provider::PoolBatchImportResult {
+        provider::batch_import_preset_provider(
+            &self.db,
+            self.secrets.as_ref(),
+            preset_id,
+            lines,
+            models,
+        )
+    }
+
     /// 最近请求的明细，新的在前。
     pub fn requests(&self, limit: usize) -> Vec<LogEntry> {
         self.log.recent(limit)

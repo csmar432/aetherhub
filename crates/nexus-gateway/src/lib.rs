@@ -130,7 +130,7 @@ pub use normalized::{
     ChatRequest, Completion, Delta, FinishReason, ImageInput, InputBasis, Message, Reasoning, Role,
     Sampling, ToolCall, ToolChoice, ToolDef, ToolResult, Usage,
 };
-pub use outbound::ProxyTestOutcome;
+pub use outbound::{probe_exit_ip, ExitIpProbe, ProxyTestOutcome};
 pub use priority::{build_routing_matrix, ModelChannelOption, ModelRoutingRow, RoutingPolicy};
 pub use server::Gateway;
 pub use service::{

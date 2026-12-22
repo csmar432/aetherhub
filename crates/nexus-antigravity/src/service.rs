@@ -665,13 +665,21 @@ impl AntigravityService {
             }
         }
 
-        // 3. 如果包含以 "1//" 开头的 Google Refresh Token（支持直接粘贴、pbtxt、或环境变量）
+        // 3. 如果包含以 "1//" 开头的 Google Refresh Token（支持直接粘贴、email----1//...----备注、pbtxt、或环境变量）
         if let Some(idx) = candidate_text.find("1//") {
             let rest = &candidate_text[idx..];
-            let token_end = rest
-                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == '}')
-                .unwrap_or(rest.len());
-            let rt = &rest[..token_end];
+            let sep_end = rest.find("--").unwrap_or(rest.len());
+            let rest_before_dash = &rest[..sep_end];
+            let token_end = rest_before_dash
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\'' | ',' | '}' | ']' | ')' | '|' | ';' | '&' | '<' | '>'
+                        )
+                })
+                .unwrap_or(rest_before_dash.len());
+            let rt = rest_before_dash[..token_end].trim_end_matches('-');
             if rt.len() > 10 {
                 let tokens = oauth::refresh_with_client(&self.http_client(), rt).await?;
                 let em = tokens

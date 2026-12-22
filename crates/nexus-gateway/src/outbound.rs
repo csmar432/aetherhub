@@ -441,6 +441,95 @@ pub struct ProxyTestOutcome {
     pub message: String,
 }
 
+/// 出口 IP 与风控地区探测结果（支持测直连或任意代理节点）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExitIpProbe {
+    pub ok: bool,
+    pub proxy_url: Option<String>,
+    pub ip: Option<String>,
+    pub country: Option<String>,
+    pub colo: Option<String>,
+    pub latency_ms: u64,
+    /// 对 Antigravity / ChatGPT 的地区风控适配判断。
+    pub risk_level: String,
+    pub risk_hint: String,
+}
+
+/// 探测直连或指定代理节点的真实出口 IP、国家/地区、机房与防风控适配建议。
+pub async fn probe_exit_ip(raw_proxy: Option<&str>) -> Result<ExitIpProbe, String> {
+    let proxy_url = normalize_proxy_url(raw_proxy)?;
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(10));
+    if let Some(ref url) = proxy_url {
+        let proxy = reqwest::Proxy::all(url).map_err(|e| format!("代理格式无效：{e}"))?;
+        builder = builder.no_proxy().proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("初始化探测客户端失败：{e}"))?;
+
+    let started = Instant::now();
+    let resp = client
+        .get("https://www.cloudflare.com/cdn-cgi/trace")
+        .send()
+        .await
+        .map_err(|e| format!("出口 IP 探测失败：{e}"))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let body = resp.text().await.unwrap_or_default();
+
+    let mut ip: Option<String> = None;
+    let mut country: Option<String> = None;
+    let mut colo: Option<String> = None;
+    for line in body.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match k.trim() {
+                "ip" => ip = Some(v.to_string()),
+                "loc" => country = Some(v.to_ascii_uppercase()),
+                "colo" => colo = Some(v.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    let (risk_level, risk_hint) = match country.as_deref() {
+        Some("CN" | "HK" | "MO" | "RU" | "BY" | "IR" | "KP") => (
+            "high".to_string(),
+            "受限地区：Antigravity / ChatGPT / Claude 易触发地区拦截或风控，建议换 US / JP / SG / TW / UK / DE 节点".to_string(),
+        ),
+        Some("US" | "JP" | "SG" | "TW" | "KR" | "UK" | "GB" | "DE" | "NL" | "CA" | "AU") => (
+            "low".to_string(),
+            "推荐线路：适合作为 Antigravity / ChatGPT / Cursor 账号固定绑定线路".to_string(),
+        ),
+        Some(other) => (
+            "medium".to_string(),
+            format!("可用地区（{other}）：建议固定单号单线，避免同号跨国跳 IP"),
+        ),
+        None => (
+            "unknown".to_string(),
+            "已联通但未识别国家代码，请留意代理出口地区".to_string(),
+        ),
+    };
+
+    Ok(ExitIpProbe {
+        ok: ip.is_some(),
+        proxy_url,
+        ip,
+        country,
+        colo,
+        latency_ms,
+        risk_level,
+        risk_hint,
+    })
+}
+
 /// 测试一个代理地址是否可达并能建立出站隧道。
 ///
 /// 先验代理端口 TCP 可连，再经该代理对 `https://www.cloudflare.com/cdn-cgi/trace`（或 `https://api.openai.com`）

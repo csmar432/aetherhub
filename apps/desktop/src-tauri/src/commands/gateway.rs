@@ -14,9 +14,9 @@ use nexus_gateway::sub_keys::{
 };
 use nexus_gateway::provider::PoolBatchImportResult;
 use nexus_gateway::{
-    local_lan_ipv4s, BundleExportOptions, BundleExportResult, BundleImportOptions,
-    BundleImportResult, ChannelInput, ChannelPatch, GatewaySettings, GatewayStatus, MediaJob,
-    ModelRoutingRow, PlatformAccountView, ProxyTestOutcome, RecentRequest, RoutingPolicy,
+    local_lan_ipv4s, probe_exit_ip, BundleExportOptions, BundleExportResult, BundleImportOptions,
+    BundleImportResult, ChannelInput, ChannelPatch, ExitIpProbe, GatewaySettings, GatewayStatus,
+    MediaJob, ModelRoutingRow, PlatformAccountView, ProxyTestOutcome, RecentRequest, RoutingPolicy,
     SettingsPatch, UsageSummary,
 };
 use nexus_playground::Endpoint;
@@ -606,4 +606,32 @@ pub fn pool_doubao_batch_import(
         );
     }
     Ok(res)
+}
+
+#[tauri::command(async)]
+pub fn pool_preset_batch_import(
+    state: State<'_, AppState>,
+    preset_id: String,
+    lines: String,
+    models: Option<Vec<String>>,
+) -> Result<PoolBatchImportResult> {
+    let res = state
+        .gateway
+        .batch_import_preset_provider(&preset_id, &lines, models);
+    if res.imported > 0 {
+        activity::info(
+            &state.db,
+            "accounts",
+            None,
+            format!("划算渠道（{}）批量导入 {} 把 Key", preset_id, res.imported),
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn gateway_probe_exit_ip(proxy_url: Option<String>) -> Result<ExitIpProbe> {
+    probe_exit_ip(proxy_url.as_deref())
+        .await
+        .map_err(AppError::invalid)
 }

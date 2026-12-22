@@ -29,6 +29,9 @@ pub struct RoutingPolicy {
     /// 当前优先级通道不可用且未向客户端出字时，是否自动故障转移到下一优先级通道（默认开启）。
     #[serde(default = "default_true")]
     pub cross_channel_failover: bool,
+    /// 防风控会话粘性：同一会话优先复用同一上游号，保持 Prompt Cache 命中并避免多号乱跳（默认开启）。
+    #[serde(default = "default_true")]
+    pub session_affinity: bool,
     /// 全局通道默认优先级（通道 id 从高到低）。未列出的通道按注册顺序排在后面。
     #[serde(default)]
     pub channel_order: Vec<String>,
@@ -36,6 +39,9 @@ pub struct RoutingPolicy {
     /// `"deepseek-r1" => ["doubao", "workbuddy", "provider"]`
     #[serde(default)]
     pub model_priorities: BTreeMap<String, Vec<String>>,
+    /// 账号级固定机器码绑定（小写邮箱/账号标识 → 64 位十六进制机器码），防止跨环境漂移触发风控。
+    #[serde(default)]
+    pub account_machine_pins: BTreeMap<String, String>,
 }
 
 impl Default for RoutingPolicy {
@@ -43,8 +49,10 @@ impl Default for RoutingPolicy {
         Self {
             unified_bare_routing: true,
             cross_channel_failover: true,
+            session_affinity: true,
             channel_order: Vec::new(),
             model_priorities: BTreeMap::new(),
+            account_machine_pins: BTreeMap::new(),
         }
     }
 }
@@ -65,7 +73,22 @@ impl RoutingPolicy {
             }
         }
         self.model_priorities = normalized;
+        let mut pins = BTreeMap::new();
+        for (acct, mid) in self.account_machine_pins {
+            let k = acct.trim().to_ascii_lowercase();
+            let v = mid.trim().to_ascii_lowercase();
+            if !k.is_empty() && v.len() >= 16 {
+                pins.insert(k, v);
+            }
+        }
+        self.account_machine_pins = pins;
         self
+    }
+
+    /// 查找某账号是否锁定了固定机器码。
+    pub fn pinned_machine_id(&self, label: &str) -> Option<&str> {
+        let key = label.trim().to_ascii_lowercase();
+        self.account_machine_pins.get(&key).map(String::as_str)
     }
 
     /// 获取某模型（裸名）对应的专属优先级列表（若存在）。
@@ -263,6 +286,7 @@ mod tests {
                 "claude-opus-4-6".to_string(),
                 vec!["grokbot".into(), "kiro".into()],
             )]),
+            ..RoutingPolicy::default()
         }
         .cleaned();
 
@@ -283,6 +307,7 @@ mod tests {
             cross_channel_failover: true,
             channel_order: vec!["doubao".into(), "workbuddy".into()],
             model_priorities: BTreeMap::new(),
+            ..RoutingPolicy::default()
         }
         .cleaned();
 
@@ -305,6 +330,7 @@ mod tests {
                 " DeepSeek-R1 ".into(),
                 vec!["doubao".into(), "DOUBAO".into(), "workbuddy".into()],
             )]),
+            ..RoutingPolicy::default()
         }
         .cleaned();
 

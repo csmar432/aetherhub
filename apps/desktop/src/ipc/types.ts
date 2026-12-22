@@ -2105,8 +2105,21 @@ export interface AutoAssignOutcome {
 export interface RoutingPolicy {
   unifiedBareRouting: boolean;
   crossChannelFailover: boolean;
+  sessionAffinity: boolean;
   channelOrder: string[];
   modelPriorities: Record<string, string[]>;
+  accountMachinePins: Record<string, string>;
+}
+
+export interface ExitIpProbe {
+  ok: boolean;
+  proxyUrl?: string | null;
+  ip?: string | null;
+  country?: string | null;
+  colo?: string | null;
+  latencyMs: number;
+  riskLevel: string;
+  riskHint: string;
 }
 
 export interface ModelChannelOption {

@@ -1755,7 +1755,7 @@ async fn relay(
         channel_ctx.model_label = model_label.clone();
 
         for attempt in 1..=MAX_ACCOUNT_ATTEMPTS {
-            let credential = match route.lane.acquire(&model_label).await {
+            let mut credential = match route.lane.acquire(&model_label).await {
                 Ok(c) => c,
                 Err(e) => {
                     if last.is_none() && ch_idx + 1 >= candidates.len() {
@@ -1765,6 +1765,11 @@ async fn relay(
                     break;
                 }
             };
+            // 若用户为该账号锁定了固定机器码，则恒定使用锁定指纹，防止跨环境漂移触发风控。
+            if let Some(pinned_mid) = policy.pinned_machine_id(&credential.label) {
+                credential.identity =
+                    crate::identity::DeviceIdentity::pinned(&credential.access_token, pinned_mid);
+            }
             if let (Some(_), true) = (&last, tried.contains(&credential.label)) {
                 break;
             }

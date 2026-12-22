@@ -40,11 +40,11 @@ import { Banner, Icon, Modal } from "../ui/primitives";
 import { Segmented, Tabs } from "../ui/Segmented";
 import { toast } from "../ui/toast";
 import { ChannelEditor, platformLabel, type EditorTarget } from "./channels/ChannelEditor";
-import { FusionPoolsPanel, RoutingPriorityPanel } from "./channels/RoutingPriorityPanel";
+import { FusionPoolsPanel, NetworkRiskPanel, RoutingPriorityPanel } from "./channels/RoutingPriorityPanel";
 import { SubKeysSection, useSubKeysCount } from "./channels/SubKeysSection";
 import "./channels/channels.css";
 
-type ChannelTab = "routes" | "priority" | "pools" | "subkeys";
+type ChannelTab = "routes" | "priority" | "pools" | "risk" | "subkeys";
 type Filter = "all" | "local" | "remote" | "shared";
 
 let cachedMeshStatus: MeshStatus | null = null;
@@ -409,6 +409,7 @@ function ChannelsMainView({
             { value: "routes", label: "路由通道", count: settled ? totalChannels : null },
             { value: "priority", label: "模型优先级", count: null },
             { value: "pools", label: "融合号池", count: null },
+            { value: "risk", label: "线路与风控", count: null },
             { value: "subkeys", label: "分发密钥", count: subKeysCount && subKeysCount > 0 ? subKeysCount : null },
           ]}
         />
@@ -464,6 +465,8 @@ function ChannelsMainView({
         <RoutingPriorityPanel />
       ) : tab === "pools" ? (
         <FusionPoolsPanel />
+      ) : tab === "risk" ? (
+        <NetworkRiskPanel />
       ) : (
         <>
           {showFilterBar ? (

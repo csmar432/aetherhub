@@ -426,6 +426,8 @@ pub fn run() {
             commands::gateway::gateway_model_routing_matrix,
             commands::gateway::pool_workbuddy_batch_import,
             commands::gateway::pool_doubao_batch_import,
+            commands::gateway::pool_preset_batch_import,
+            commands::gateway::gateway_probe_exit_ip,
             commands::gateway::gateway_enroll,
             commands::gateway::gateway_unenroll,
             commands::gateway::gateway_set_current,
