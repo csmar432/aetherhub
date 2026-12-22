@@ -20,18 +20,19 @@ if (!outputPath) {
   console.error("用法：node scripts/write-release-config.mjs <output.json>");
   process.exit(2);
 }
-if (!updaterPublicKey) {
-  console.error("缺少 TAURI_UPDATER_PUBLIC_KEY；公开版本不能生成无法验证来源的更新包。");
-  process.exit(1);
-}
-if (!updaterEndpoint.startsWith("https://")) {
+if (updaterPublicKey && !updaterEndpoint.startsWith("https://")) {
   console.error("TAURI_UPDATER_ENDPOINT 必须使用 HTTPS。");
   process.exit(1);
+}
+if (!updaterPublicKey) {
+  console.warn(
+    "未配置 TAURI_UPDATER_PUBLIC_KEY：跳过 Tauri updater 签名产物生成，仅打包常规安装包（macOS DMG / Windows EXE）。",
+  );
 }
 
 const releaseConfig = {
   bundle: {
-    createUpdaterArtifacts: true,
+    createUpdaterArtifacts: Boolean(updaterPublicKey),
     // Tauri v2 默认开启 hardenedRuntime：有正式 Apple Developer ID 证书时公证要求必须开启；
     // 但无证书走 ad-hoc 签名（APPLE_SIGNING_IDENTITY="-"）时，ad-hoc + hardened runtime 会在
     // macOS Sequoia / Apple Silicon 上触发更严格的 AMFI 拦截，因此仅在有证书时开启。
@@ -48,12 +49,16 @@ const releaseConfig = {
         }
       : {}),
   },
-  plugins: {
-    updater: {
-      endpoints: [updaterEndpoint],
-      pubkey: updaterPublicKey,
-    },
-  },
+  ...(updaterPublicKey
+    ? {
+        plugins: {
+          updater: {
+            endpoints: [updaterEndpoint],
+            pubkey: updaterPublicKey,
+          },
+        },
+      }
+    : {}),
 };
 
 await fs.mkdir(path.dirname(outputPath), { recursive: true });

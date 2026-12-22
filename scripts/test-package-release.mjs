@@ -222,6 +222,29 @@ try {
   const signedConfig = JSON.parse(await fs.readFile(signedConfigPath, "utf8"));
   assert.equal(signedConfig.bundle.macOS.hardenedRuntime, true);
 
+  // 未配置 TAURI_UPDATER_PUBLIC_KEY 时：允许降级为仅打包安装包（不生成 updater 产物）。
+  const noUpdaterConfigPath = path.join(temporaryRoot, "tauri.no-updater.conf.json");
+  const noUpdaterConfigRun = spawnSync(
+    process.execPath,
+    [path.join(scriptDirectory, "write-release-config.mjs"), noUpdaterConfigPath],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        TAURI_UPDATER_PUBLIC_KEY: "",
+        APPLE_CERTIFICATE: "",
+      },
+    },
+  );
+  assert.equal(
+    noUpdaterConfigRun.status,
+    0,
+    noUpdaterConfigRun.stderr || noUpdaterConfigRun.stdout,
+  );
+  const noUpdaterConfig = JSON.parse(await fs.readFile(noUpdaterConfigPath, "utf8"));
+  assert.equal(noUpdaterConfig.bundle.createUpdaterArtifacts, false);
+  assert.equal(noUpdaterConfig.plugins, undefined);
+
   console.log("release packaging regression passed");
 } finally {
   await fs.rm(temporaryRoot, { recursive: true, force: true });

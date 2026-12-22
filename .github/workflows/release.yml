@@ -112,15 +112,23 @@ jobs:
         run: npm ci
         working-directory: apps/desktop
 
-      - name: 校验 updater 签名密钥
+      - name: 检查 updater 签名密钥（可选）
         shell: bash
         run: |
+          missing=()
           for name in TAURI_UPDATER_PUBLIC_KEY TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
             if [[ -z "${!name:-}" ]]; then
-              echo "::error::缺少发布变量或 Secret：$name（用 \`npx tauri signer generate\` 生成一对）"
-              exit 1
+              missing+=("$name")
             fi
           done
+          if [[ ${#missing[@]} -eq 0 ]]; then
+            echo "HAS_UPDATER_KEYS=true" >> "$GITHUB_ENV"
+            echo "已配置 Tauri updater 签名密钥，将生成应用内更新包与 latest.json。"
+          else
+            echo "HAS_UPDATER_KEYS=false" >> "$GITHUB_ENV"
+            echo "TAURI_UPDATER_PUBLIC_KEY=" >> "$GITHUB_ENV"
+            echo "::warning::未完整配置 updater 签名密钥（缺少：${missing[*]}），本次将跳过 .sig / latest.json，直接发布 macOS DMG 与 Windows EXE 安装包。"
+          fi
 
       - name: 导入 Windows 代码签名证书（可选）
         if: matrix.platform == 'windows' && env.WINDOWS_CERTIFICATE_BASE64 != ''
@@ -182,6 +190,9 @@ jobs:
           else
             unset APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_P8 APPLE_API_KEY_PATH
           fi
+          if [[ "${HAS_UPDATER_KEYS:-false}" != "true" ]]; then
+            unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          fi
           npx tauri build \
             --target universal-apple-darwin \
             --bundles app,dmg \
@@ -192,6 +203,10 @@ jobs:
         shell: pwsh
         working-directory: apps/desktop
         run: |
+          if ($env:HAS_UPDATER_KEYS -ne "true") {
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+          }
           npx tauri build `
             --bundles nsis `
             --config "$env:RUNNER_TEMP\tauri.release.conf.json"
@@ -229,8 +244,10 @@ jobs:
           ls -la "$app/Contents/MacOS" || true
           test -d "$app"
           test ${#dmgs[@]} -eq 1
-          test ${#updater_bundles[@]} -eq 1
-          test ${#updater_signatures[@]} -eq 1
+          if [[ "${HAS_UPDATER_KEYS:-false}" == "true" ]]; then
+            test ${#updater_bundles[@]} -eq 1
+            test ${#updater_signatures[@]} -eq 1
+          fi
           # 可执行文件不一定叫 Nexus（Cargo 包名是 nexus-desktop）；打完 dmg 后
           # .app 里有时会被掏空，那时从 updater 包里找。
           bin=""
@@ -240,7 +257,7 @@ jobs:
               break
             fi
           done
-          if [ -z "$bin" ]; then
+          if [ -z "$bin" ] && [ ${#updater_bundles[@]} -gt 0 ]; then
             tmp="$(mktemp -d)"
             tar -xzf "${updater_bundles[0]}" -C "$tmp"
             bin="$(find "$tmp" -type f -path '*/Contents/MacOS/*' | head -1)"
@@ -288,7 +305,7 @@ jobs:
           if ($installers.Count -ne 1) {
             Write-Error "NSIS EXE 应恰好有一个，实际 $($installers.Count) 个。"
           }
-          if (-not (Test-Path "$($installers[0].FullName).sig")) {
+          if ($env:HAS_UPDATER_KEYS -eq "true" -and -not (Test-Path "$($installers[0].FullName).sig")) {
             Write-Error "缺少 Tauri updater 签名。"
           }
           if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) {
