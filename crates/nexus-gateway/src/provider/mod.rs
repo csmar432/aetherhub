@@ -221,6 +221,16 @@ impl ProviderLane {
                 format!("供应商「{}」的钥匙读不出来，重新填一次。", p.name),
             )
         })?;
+        // WorkBuddy 账号采用只读 JWT exp 校验：已过期直接判不可用并跳过，绝不盲目刷新导致上游吊销。
+        if p.api_format == ApiFormat::Workbuddy
+            && workbuddy::is_token_expired(secret.expose(), 0)
+        {
+            return Err(UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                format!("WorkBuddy 账号「{}」JWT 访问令牌已过期（只读跳过，未触发刷新）", p.name),
+            ));
+        }
         Ok(Credential {
             label: p.name.clone(),
             access_token: secret.expose().to_string(),
@@ -497,7 +507,15 @@ impl Lane for ProviderLane {
                         st.cooled.insert((key.clone(), m.clone()), hold(RATE_HOLD));
                     }
                     UpstreamKind::ModelUnsupported => {
-                        st.cooled.insert((key.clone(), m.clone()), hold(MODEL_HOLD));
+                        let model_hold = e
+                            .reset_at_ms
+                            .map(|ms| {
+                                let left = ms - crate::media::now_ms();
+                                Duration::from_millis(left.max(0) as u64)
+                                    .min(Duration::from_secs(24 * 3600))
+                            })
+                            .unwrap_or(MODEL_HOLD);
+                        st.cooled.insert((key.clone(), m.clone()), hold(model_hold));
                     }
                     UpstreamKind::Upstream | UpstreamKind::Timeout => {
                         st.cooled
@@ -536,6 +554,12 @@ fn build_provider_target(
     {
         extra_headers.push(("anthropic-beta".into(), "context-1m-2025-08-07".into()));
     }
+    let raw_model = base_model(&request.model, &[]);
+    let upstream_model = if p.api_format == key_providers::ApiFormat::Workbuddy {
+        workbuddy::rewrite_legacy_model(raw_model).to_string()
+    } else {
+        raw_model.to_string()
+    };
     wire::Target {
         name: p.name,
         base_url: p.base_url,
@@ -543,7 +567,7 @@ fn build_provider_target(
         format: p.api_format,
         auth: p.auth_field,
         // 选路已经剥掉了通道前缀；这里只防一手直接拿全名来的调用方。
-        upstream_model: base_model(&request.model, &[]).to_string(),
+        upstream_model,
         extra_headers,
         claude_oauth: None,
     }
@@ -606,6 +630,8 @@ pub const DOUBAO_PREFIXES: &[&str] = &["doubao/", "db/"];
 pub const WORKBUDDY_DEFAULT_BASE_URL_CN: &str = "https://copilot.tencent.com/v1";
 pub const WORKBUDDY_DEFAULT_BASE_URL_INTL: &str = "https://www.workbuddy.ai/v1";
 pub const WORKBUDDY_DEFAULT_MODELS: &[&str] = &[
+    "hy4flash-free",
+    "glm-5.4",
     "claude-sonnet-4-6",
     "claude-opus-4-6",
     "deepseek-r1",

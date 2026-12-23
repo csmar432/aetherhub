@@ -789,6 +789,13 @@ async fn finish_send(target: &Target, resp: UpResp) -> Result<UpResp, UpstreamEr
         // 头得在读正文之前取：读正文会把响应吃掉。
         let reset = reset_at_ms(|name| resp.header(name));
         let text = resp.error_text().await;
+        if target.format == ApiFormat::Workbuddy {
+            if let Some(wb_err) =
+                super::workbuddy::classify_workbuddy_error(&target.name, status, &text)
+            {
+                return Err(wb_err);
+            }
+        }
         let mut err = http_err(&target.name, status, &text);
         if let Some(at) = reset {
             err = err.with_reset_at_ms(at);
@@ -872,7 +879,8 @@ fn reset_at_ms(header: impl Fn(&str) -> Option<String>) -> Option<i64> {
 
 /// 流里两帧之间最多空这么久。官方的流在长思考、长工具参数时也一直有增量或 ping；
 /// 再长就是连接僵死了——不掐的话这个请求永远挂着，客户端等不到结局。
-const STREAM_IDLE: Duration = Duration::from_secs(300);
+/// 流式空闲超时放宽至 1200 秒（20 分钟），适配长思考模型与公网隧道保活。
+const STREAM_IDLE: Duration = Duration::from_secs(1200);
 
 /// 共享客户端和 Claude 专用客户端的响应，读的方式一样。
 enum UpResp {

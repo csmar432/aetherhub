@@ -1395,10 +1395,17 @@ async fn handle(
         }
     };
     let requested = parsed.request.model.clone();
-    let target = gw.scoped_model_for(&principal, client, &requested);
     let reg = gw.registry();
-    let (candidates, did_fallback) =
-        resolve_candidates_for_capability(&reg, &principal, &target, &requested, Capability::Chat);
+    let policy = reg.routing_policy();
+    let aliased_requested = policy.apply_alias(&requested).to_string();
+    let target = gw.scoped_model_for(&principal, client, &aliased_requested);
+    let (candidates, did_fallback) = resolve_candidates_for_capability(
+        &reg,
+        &principal,
+        &target,
+        &aliased_requested,
+        Capability::Chat,
+    );
     let (resolved_channel, resolved_base_model) = candidates[0].clone();
     if let Some(sk) = principal.sub_key() {
         if !sk.allows_channel(resolved_channel.id) {
@@ -1720,9 +1727,10 @@ async fn relay(
     let reg = gw.registry();
     let policy = reg.routing_policy();
     // 若客户端传的是裸名且开启跨通道容灾，按优先级拿到完整候选通道链；显式前缀则只有单一通道。
-    let target = gw.scoped_model_for(principal, ctx.client, &ctx.requested);
+    let aliased_req = policy.apply_alias(&ctx.requested);
+    let target = gw.scoped_model_for(principal, ctx.client, aliased_req);
     let (mut candidates, _) =
-        resolve_candidates_for_capability(&reg, principal, &target, &ctx.requested, Capability::Chat);
+        resolve_candidates_for_capability(&reg, principal, &target, aliased_req, Capability::Chat);
     if !policy.cross_channel_failover && candidates.len() > 1 {
         candidates.truncate(1);
     }

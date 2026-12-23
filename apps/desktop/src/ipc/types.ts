@@ -2109,6 +2109,7 @@ export interface RoutingPolicy {
   channelOrder: string[];
   modelPriorities: Record<string, string[]>;
   accountMachinePins: Record<string, string>;
+  modelAliases?: Record<string, string>;
 }
 
 export interface ExitIpProbe {

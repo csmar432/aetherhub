@@ -42,6 +42,9 @@ pub struct RoutingPolicy {
     /// 账号级固定机器码绑定（小写邮箱/账号标识 → 64 位十六进制机器码），防止跨环境漂移触发风控。
     #[serde(default)]
     pub account_machine_pins: BTreeMap<String, String>,
+    /// 通用模型别名映射（小写旧名 → 目标可用模型名，例如 `hy3` → `hy4flash-free`），热生效。
+    #[serde(default)]
+    pub model_aliases: BTreeMap<String, String>,
 }
 
 impl Default for RoutingPolicy {
@@ -53,6 +56,10 @@ impl Default for RoutingPolicy {
             channel_order: Vec::new(),
             model_priorities: BTreeMap::new(),
             account_machine_pins: BTreeMap::new(),
+            model_aliases: BTreeMap::from([
+                ("hy3".to_string(), "hy4flash-free".to_string()),
+                ("hy4-preview-f".to_string(), "hy4flash-free".to_string()),
+            ]),
         }
     }
 }
@@ -82,7 +89,25 @@ impl RoutingPolicy {
             }
         }
         self.account_machine_pins = pins;
+        let mut aliases = BTreeMap::new();
+        for (from, to) in self.model_aliases {
+            let k = from.trim().to_ascii_lowercase();
+            let v = to.trim().to_string();
+            if !k.is_empty() && !v.is_empty() {
+                aliases.insert(k, v);
+            }
+        }
+        self.model_aliases = aliases;
         self
+    }
+
+    /// 按别名表重写裸模型名（若命中），未命中原样返回。
+    pub fn apply_alias<'a>(&'a self, model: &'a str) -> &'a str {
+        let key = model.trim().to_ascii_lowercase();
+        self.model_aliases
+            .get(&key)
+            .map(String::as_str)
+            .unwrap_or(model)
     }
 
     /// 查找某账号是否锁定了固定机器码。

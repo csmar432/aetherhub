@@ -13,9 +13,96 @@
 //!   `X-Conversation-Message-ID`、`X-Root-Request-ID`（32 位无连字符 hex），
 //!   缺失会触发上游 400 / code `11-128`（`conversation id missing`）。
 
+use crate::error::{UpstreamError, UpstreamKind};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+/// 11140 账号受限单号冷却时长：24 小时（绝不连坐整池）。
+pub const RESTRICTED_ACCOUNT_COOLDOWN_SECS: i64 = 86_400;
+/// 11158 免费号模型门控单号×模型冷却时长：24 小时（不罚整个账号）。
+pub const ENTITLEMENT_MODEL_COOLDOWN_SECS: i64 = 86_400;
+
+/// 兼容旧配置包的已知废弃 / 免费受限模型别名映射。
+pub fn rewrite_legacy_model(model: &str) -> &str {
+    let trimmed = model.trim();
+    if trimmed.eq_ignore_ascii_case("hy3") || trimmed.eq_ignore_ascii_case("hy4-preview-f") {
+        "hy4flash-free"
+    } else {
+        trimmed
+    }
+}
+
+/// 从 WorkBuddy JWT payload 解析 `exp`（Unix 秒）。
+/// 优先信任 JWT 自身 `exp`，避免外部导出文件错误的 `expiresAt=0` 引发误刷新吊销。
+pub fn jwt_exp_unix(raw_key: &str) -> Option<i64> {
+    let (token, _) = parse_token_and_uid(raw_key);
+    let payload = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("exp").and_then(|x| x.as_i64())
+}
+
+/// 只读判断 WorkBuddy 访问令牌是否已过期（不触发刷新，防止上游吊销会话）。
+/// 非 JWT 格式或不含 `exp` 时保守返回 `false`（交给上游判定）。
+pub fn is_token_expired(raw_key: &str, skew_secs: i64) -> bool {
+    let Some(exp) = jwt_exp_unix(raw_key) else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    now + skew_secs >= exp
+}
+
+/// 识别 WorkBuddy 专属业务错误码（11140 / 11158 / 11102）：
+/// - `11140`：账号风控受限 → 仅该号冷却 24 小时，绝不停整池，立即接力下一个号；
+/// - `11158`：免费号无权调用该 PRO 模型 → 仅 `(该号, 该模型)` 冷却 24 小时，不罚整个号；
+/// - `11102`：模型已下架/不存在 → 标记 `ModelUnsupported`。
+pub fn classify_workbuddy_error(name: &str, status: u16, body: &str) -> Option<UpstreamError> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let has_code = |code: &str| {
+        body.contains(&format!("\"code\":{code}"))
+            || body.contains(&format!("\"code\": {code}"))
+            || body.contains(&format!("\"code\":\"{code}\""))
+            || body.contains(&format!("\"code\": \"{code}\""))
+            || body.contains(&format!("code={code}"))
+            || body.contains(&format!(" {code} "))
+    };
+    if has_code("11140") {
+        return Some(
+            UpstreamError::new(
+                UpstreamKind::Quota,
+                status.max(429),
+                format!("WorkBuddy 账号「{name}」触发 11140 受限，已单号冷却 24h 并自动接力其他号"),
+            )
+            .with_reset_at_ms(now_ms + RESTRICTED_ACCOUNT_COOLDOWN_SECS * 1000),
+        );
+    }
+    if has_code("11158") {
+        return Some(
+            UpstreamError::new(
+                UpstreamKind::ModelUnsupported,
+                status.max(403),
+                format!("WorkBuddy 账号「{name}」触发 11158（免费号无权使用该模型），已对该模型门控并自动切号"),
+            )
+            .with_reset_at_ms(now_ms + ENTITLEMENT_MODEL_COOLDOWN_SECS * 1000),
+        );
+    }
+    if has_code("11102") {
+        return Some(UpstreamError::new(
+            UpstreamKind::ModelUnsupported,
+            status.max(400),
+            format!("WorkBuddy 账号「{name}」返回 11102：上游模型已下架或不存在"),
+        ));
+    }
+    None
+}
 
 pub const CN_REALM_MARKERS: &[&str] = &["copilot.tencent.com", "codebuddy.cn", "workbuddy.cn"];
 
@@ -135,5 +222,38 @@ mod tests {
             Some(32),
             "request id 必须是 32 位无连字符 hex"
         );
+    }
+
+    #[test]
+    fn jwt_exp_and_legacy_alias_and_error_codes_work() {
+        // 过期 JWT (exp = 1000)
+        let expired_payload = URL_SAFE_NO_PAD.encode(r#"{"uid":"u1","exp":1000}"#);
+        let expired_jwt = format!("hdr.{expired_payload}.sig");
+        assert_eq!(jwt_exp_unix(&expired_jwt), Some(1000));
+        assert!(is_token_expired(&expired_jwt, 0));
+
+        // 远期有效 JWT (exp = 4102444800 -> year 2100)
+        let valid_payload = URL_SAFE_NO_PAD.encode(r#"{"uid":"u1","exp":4102444800}"#);
+        let valid_jwt = format!("hdr.{valid_payload}.sig");
+        assert!(!is_token_expired(&valid_jwt, 120));
+
+        // 旧模型别名兼容
+        assert_eq!(rewrite_legacy_model("hy3"), "hy4flash-free");
+        assert_eq!(rewrite_legacy_model("hy4-preview-f"), "hy4flash-free");
+        assert_eq!(rewrite_legacy_model("claude-sonnet-4-6"), "claude-sonnet-4-6");
+
+        // 11140 -> Quota + 24h reset_at_ms
+        let e11140 = classify_workbuddy_error("wb-1", 403, r#"{"code":11140,"msg":"restricted"}"#).unwrap();
+        assert_eq!(e11140.kind, UpstreamKind::Quota);
+        assert!(e11140.reset_at_ms.is_some());
+
+        // 11158 -> ModelUnsupported + 24h reset_at_ms
+        let e11158 = classify_workbuddy_error("wb-1", 400, r#"{"code":11158,"msg":"free user"}"#).unwrap();
+        assert_eq!(e11158.kind, UpstreamKind::ModelUnsupported);
+        assert!(e11158.reset_at_ms.is_some());
+
+        // 11102 -> ModelUnsupported
+        let e11102 = classify_workbuddy_error("wb-1", 400, r#"{"code":11102,"msg":"model gone"}"#).unwrap();
+        assert_eq!(e11102.kind, UpstreamKind::ModelUnsupported);
     }
 }

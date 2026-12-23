@@ -31,6 +31,7 @@ const DEFAULT_POLICY: RoutingPolicy = {
   channelOrder: [],
   modelPriorities: {},
   accountMachinePins: {},
+  modelAliases: { hy3: "hy4flash-free", "hy4-preview-f": "hy4flash-free" },
 };
 
 const COST_EFFECTIVE_PRESETS = [
