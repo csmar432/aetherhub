@@ -10,8 +10,8 @@
 //   ... --soak-n 120          # 稳定性小测的请求数（并发固定为 2，等于出借方的上限）
 //
 // 前提
-// - 那台机器的 ~/nexus-mesh-test/（可用 NEXUS_E2E_MESH_DIR 改）里有 `mesh_node`（交叉编译：
-//   `cargo zigbuild --release -p nexus-mesh --example mesh_node --target x86_64-unknown-linux-musl`）
+// - 那台机器的 ~/aetherhub-mesh-test/（可用 NEXUS_E2E_MESH_DIR 改）里有 `mesh_node`（交叉编译：
+//   `cargo zigbuild --release -p aetherhub-mesh --example mesh_node --target x86_64-unknown-linux-musl`）
 //   和已经配对好的 node.json（`mesh_node --state node.json pair <配对码>`，指纹要和出借方应用里
 //   显示的逐位核对，见 README）。
 // - 本机应用开着，Mesh 已启用、角色是出借方，并共享了 kiro 通道。
@@ -33,7 +33,7 @@ const DEFAULT_OFF = ["recover", "revoked"];
 const want = (g) => (only ? only.split(",").includes(g) : !DEFAULT_OFF.includes(g));
 
 const HOST = process.env.NEXUS_E2E_MESH_HOST;
-const DIR = process.env.NEXUS_E2E_MESH_DIR ?? "nexus-mesh-test";
+const DIR = process.env.NEXUS_E2E_MESH_DIR ?? "aetherhub-mesh-test";
 if (!HOST) {
   console.error("需要 NEXUS_E2E_MESH_HOST，例如 ubuntu@203.0.113.7（那台当使用方的机器）");
   process.exit(2);

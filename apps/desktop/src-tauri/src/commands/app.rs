@@ -1,9 +1,9 @@
 //! 应用级命令：自检、设置、活动日志。
 
 use crate::state::AppState;
-use nexus_core::{AppError, ErrorCode, Result};
-use nexus_cursor::{is_cursor_install, normalize_app_dir, Cursor, SchemaCheck};
-use nexus_store::{activity, settings};
+use aetherhub_core::{AppError, ErrorCode, Result};
+use aetherhub_cursor::{is_cursor_install, normalize_app_dir, Cursor, SchemaCheck};
+use aetherhub_store::{activity, settings};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
@@ -44,7 +44,7 @@ pub fn app_status(state: State<'_, AppState>) -> Result<AppStatus> {
         backup_keep: settings::get_or(
             &state.db,
             settings::BACKUP_KEEP,
-            nexus_switcher::DEFAULT_KEEP,
+            aetherhub_switcher::DEFAULT_KEEP,
         ),
     })
 }

@@ -1238,3 +1238,646 @@
   line-height: 1.5;
   word-break: break-all;
 }
+
+/* ── 多通道与分发子分段 ─────────────────────────────────────────────────── */
+
+.chn-adv-seg {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+/* ── 聚合号池（UnifiedPoolPanel） ───────────────────────────────────────── */
+
+.upool {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.upool-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  min-width: 0;
+}
+
+.upool-gw {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.upool-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--dot-off);
+}
+
+.upool-dot.is-on {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.upool-gw-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.upool-gw-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.upool-gw-sub {
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+.upool-policies {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+}
+
+.upool-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--color-ink-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.upool-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.upool-search {
+  width: 220px;
+}
+
+.upool-tip {
+  flex: 1 1 200px;
+  color: var(--color-faint);
+  font-size: 12px;
+}
+
+.upool-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 36px 0;
+  color: var(--color-muted);
+  font-size: 13px;
+}
+
+.upool-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.upool-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  min-width: 0;
+}
+
+.upool-card.is-ready {
+  border-color: var(--line-strong);
+}
+
+.upool-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.upool-card-id {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.upool-card-names {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.upool-card-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.upool-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.upool-card-prefix {
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.upool-card-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--color-muted);
+}
+
+.upool-card-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.upool-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line-soft);
+}
+
+.upool-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  min-height: 36px;
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--line-soft);
+  min-width: 0;
+}
+
+.upool-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.upool-row-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.upool-row-label {
+  font-size: 13px;
+  color: var(--color-ink-2);
+}
+
+.upool-row.is-enrolled .upool-row-label {
+  color: var(--color-ink);
+  font-weight: 500;
+}
+
+.upool-row-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+}
+
+.upool-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--color-line);
+  border-radius: 999px;
+  background: var(--color-canvas);
+  color: var(--color-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.upool-tag.is-accent {
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+
+.upool-tag.is-ok {
+  color: var(--ok);
+}
+
+.upool-tag.is-warn {
+  color: var(--warn);
+}
+
+.upool-tag.is-bad {
+  color: var(--bad);
+}
+
+/* ── 模型优先级（RoutingPriorityPanel） ─────────────────────────────────── */
+
+.rprio {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.rprio-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.rprio-search {
+  flex: 1 1 220px;
+  max-width: 340px;
+  margin-left: auto;
+}
+
+.rprio-layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+  min-width: 0;
+}
+
+@media (max-width: 820px) {
+  .rprio-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.rprio-list-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.rprio-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-ink-2);
+}
+
+.rprio-list-count {
+  color: var(--color-faint);
+  font-weight: 400;
+}
+
+.rprio-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 440px;
+  overflow-y: auto;
+  padding: 6px;
+  gap: 2px;
+}
+
+.rprio-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rprio-item:hover {
+  background: var(--ti-wash);
+  color: var(--color-ink);
+}
+
+.rprio-item.is-active {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+.rprio-item-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.rprio-item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.rprio-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  min-width: 0;
+}
+
+.rprio-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.rprio-detail-id {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rprio-model-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.rprio-detail-meta {
+  font-size: 12px;
+  color: var(--color-faint);
+}
+
+.rprio-slots {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rprio-slot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--color-canvas);
+  min-width: 0;
+}
+
+.rprio-slot-rank {
+  width: 74px;
+  flex: none;
+}
+
+.rprio-rank-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface);
+  color: var(--color-ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.rprio-rank-badge.is-primary {
+  border-color: var(--accent-line);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.rprio-slot-pick {
+  flex: 1 1 210px;
+  min-width: 0;
+  max-width: 340px;
+}
+
+.rprio-select {
+  width: 100%;
+}
+
+.rprio-slot-move {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.rprio-slot-hint {
+  color: var(--color-faint);
+  font-size: 11.5px;
+}
+
+/* ── 模型分配顶部策略条与折叠高级区 ─────────────────────────────────────── */
+
+.rprio-policy-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  padding: 10px 14px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  min-width: 0;
+}
+
+.rprio-adv-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.rprio-adv-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rprio-adv-head:hover {
+  background: var(--ti-wash);
+}
+
+.rprio-adv-title {
+  font-weight: 600;
+}
+
+.rprio-adv-summary {
+  margin-left: auto;
+  color: var(--color-faint);
+  font-size: 11.5px;
+}
+
+.rprio-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 14px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.rprio-adv-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rprio-adv-block-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rprio-adv-block-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.rprio-adv-block-hint {
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+.rprio-order-list,
+.rprio-alias-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rprio-order-row,
+.rprio-alias-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--color-canvas);
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.rprio-order-idx {
+  color: var(--color-faint);
+  font-size: 11.5px;
+  width: 24px;
+}
+
+.rprio-order-name {
+  font-weight: 500;
+  color: var(--color-ink);
+}
+
+.rprio-order-id {
+  color: var(--color-faint);
+  font-size: 11.5px;
+}
+
+.rprio-alias-arrow {
+  color: var(--color-faint);
+}
+
+.rprio-alias-add,
+.rprio-force-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rprio-alias-add > .input,
+.rprio-force-row > .input {
+  flex: 1 1 180px;
+  min-width: 0;
+}

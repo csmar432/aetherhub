@@ -19,7 +19,7 @@ export const PLATFORM: Platform = detectPlatform(
   typeof navigator === "undefined" ? "" : navigator.userAgent,
 );
 
-/** 是否运行在 `nexusd` 内嵌的浏览器 Web 管理控制台模式。 */
+/** 是否运行在 `aetherhubd` 内嵌的浏览器 Web 管理控制台模式。 */
 export const IS_WEB_ADMIN: boolean =
   typeof window !== "undefined" &&
   Boolean((window as { __NEXUS_WEB_ADMIN__?: boolean }).__NEXUS_WEB_ADMIN__);

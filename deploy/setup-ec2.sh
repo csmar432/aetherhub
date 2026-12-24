@@ -9,7 +9,7 @@
 # 对外只需要 22 / 80 / 443：配对、密文中继和出借隧道（GET /v2/mesh/tunnel 协议升级成长连接）
 # 都走 Caddy 的 443，Broker 自己不对公网监听任何端口，也不需要证书。
 #
-# 用法:  sudo bash deploy/setup-ec2.sh <域名> [nexus-broker 二进制路径]
+# 用法:  sudo bash deploy/setup-ec2.sh <域名> [aetherhub-broker 二进制路径]
 # 已经装好、只想升级 broker：用 deploy/deploy-broker.sh（带自动回滚）。
 # ==============================================================================
 set -euo pipefail
@@ -53,7 +53,7 @@ CADDY
 systemctl enable caddy >/dev/null 2>&1 || true
 systemctl restart caddy
 echo "== 3/5 写 systemd 单元与环境文件"
-install -m 0644 "${SCRIPT_DIR}/nexus-broker.service" /etc/systemd/system/nexus-broker.service
+install -m 0644 "${SCRIPT_DIR}/aetherhub-broker.service" /etc/systemd/system/aetherhub-broker.service
 if [ ! -f "${ENV_DIR}/broker.env" ]; then
   install -m 0600 "${SCRIPT_DIR}/broker.env.example" "${ENV_DIR}/broker.env"
   echo "   已生成 ${ENV_DIR}/broker.env"
@@ -61,19 +61,19 @@ else
   echo "   ${ENV_DIR}/broker.env 已存在，保持不变"
 fi
 systemctl daemon-reload
-echo "== 4/5 放入并启动 nexus-broker"
+echo "== 4/5 放入并启动 aetherhub-broker"
 if [ -n "${BIN_SRC}" ]; then
-  install -m 0755 "${BIN_SRC}" "${APP_DIR}/nexus-broker"
+  install -m 0755 "${BIN_SRC}" "${APP_DIR}/aetherhub-broker"
 fi
-if [ -x "${APP_DIR}/nexus-broker" ]; then
-  systemctl enable nexus-broker >/dev/null 2>&1 || true
-  systemctl restart nexus-broker
+if [ -x "${APP_DIR}/aetherhub-broker" ]; then
+  systemctl enable aetherhub-broker >/dev/null 2>&1 || true
+  systemctl restart aetherhub-broker
 else
-  echo "   ${APP_DIR}/nexus-broker 还不存在。把二进制放进去后执行:"
-  echo "     sudo systemctl enable --now nexus-broker"
+  echo "   ${APP_DIR}/aetherhub-broker 还不存在。把二进制放进去后执行:"
+  echo "     sudo systemctl enable --now aetherhub-broker"
 fi
 echo "== 5/5 健康检查"
-if [ -x "${APP_DIR}/nexus-broker" ]; then
+if [ -x "${APP_DIR}/aetherhub-broker" ]; then
   OK=0
   for i in $(seq 1 15); do
     H="$(curl -fsS "http://127.0.0.1:8790/v2/mesh/health" 2>/dev/null || true)"
@@ -82,7 +82,7 @@ if [ -x "${APP_DIR}/nexus-broker" ]; then
   done
   if [ "${OK}" != 1 ]; then
     echo "!! 健康检查没通过，最近的日志:" >&2
-    journalctl -u nexus-broker -n 30 --no-pager >&2 || true
+    journalctl -u aetherhub-broker -n 30 --no-pager >&2 || true
     exit 1
   fi
   echo "   OK：HTTP 正常，出借隧道的升级入口可用"

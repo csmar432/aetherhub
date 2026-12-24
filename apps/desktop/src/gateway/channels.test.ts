@@ -16,21 +16,21 @@ import {
 } from "./channels";
 
 const candidate = (label: string, state: GatewayCandidate["state"]): GatewayCandidate =>
-  ({ label, state, pinned: false, percentUsed: null, source: "grok", storedId: "id" }) as GatewayCandidate;
+  ({ label, state, pinned: false, percentUsed: null, source: "chatgpt", storedId: "id" }) as GatewayCandidate;
 
 const channel = (over: Partial<ChannelSnapshot>): ChannelSnapshot => ({
-  id: "grok",
-  platform: "grok",
-  label: "Grok Build",
-  vendor: "xai",
+  id: "chatgpt",
+  platform: "chatgpt",
+  label: "ChatGPT",
+  vendor: "openai",
   members: [],
   ready: false,
   mediaReady: false,
   lane: { current: null, candidates: [], missing: [], available: [] },
-  chatModels: ["grok-4.5"],
-  imageModels: ["grok-imagine-image"],
-  videoModels: ["grok-imagine-video-1.5"],
-  prefixes: ["grok/", "xai/"],
+  chatModels: ["gpt-5.4"],
+  imageModels: ["gpt-image-2"],
+  videoModels: [],
+  prefixes: ["chatgpt/", "codex/"],
   ...over,
 });
 
@@ -49,7 +49,7 @@ describe("channelSummary", () => {
   it("says a prefixed id is required when the channel has no account", () => {
     const s = channelSummary(channel({}));
     expect(s.tone).toBe("default");
-    expect(s.text).toContain("grok/");
+    expect(s.text).toContain("chatgpt/");
     expect(s.text).not.toContain("会走 Cursor");
   });
 
@@ -98,14 +98,22 @@ describe("channelOfModel / defaultChannelId", () => {
     const status = {
       ...base,
       settings: { ...base.settings, defaultChannel: "chatgpt" },
-      channels: [channel({ id: "chatgpt", platform: "chatgpt", label: "ChatGPT", vendor: "openai", prefixes: ["chatgpt/", "codex/"] }), channel({})],
+      channels: [
+        channel({ id: "chatgpt", platform: "chatgpt", label: "ChatGPT", vendor: "openai", prefixes: ["chatgpt/", "codex/"] }),
+        channel({ id: "grokbot", platform: "cursor", label: "Grok Bot", vendor: "xai", prefixes: ["grokbot/", "gb/"], chatModels: ["grok-4.5"], imageModels: [], videoModels: [] }),
+      ],
     };
     const channels = localChannels(status, []);
     expect(defaultChannelId(status)).toBe("chatgpt");
     expect(channelOfModel(channels, "cursor/claude-opus-5")).toBe("cursor");
     expect(channelOfModel(channels, "chatgpt/gpt-5.4")).toBe("chatgpt");
     expect(channelOfModel(channels, "codex/gpt-5.4")).toBe("chatgpt");
-    expect(channelOfModel(channels, "xai/grok-4.5")).toBe("grok");
+    expect(channelOfModel(channels, "grokbot/grok-4.5")).toBe("grokbot");
+    expect(channelOfModel(channels, "gb/grok-4.5")).toBe("grokbot");
+    expect(splitModelId("grokbot/grok-4.5").channel).toBe("grokbot");
+    expect(splitModelId("gb/grok-4.5").channel).toBe("grokbot");
+    expect(splitModelId("grok/grok-4.5").channel).toBeNull();
+    expect(splitModelId("xai/grok-4.5").channel).toBeNull();
     expect(channelOfModel(channels, "gpt-5.4")).toBe("chatgpt");
   });
 
@@ -189,8 +197,8 @@ describe("channelOfModel / defaultChannelId", () => {
 
 describe("laneOf / starved", () => {
   it("returns an empty lane for a platform without channels", () => {
-    expect(laneOf(base, "grok").candidates).toEqual([]);
-    expect(channelOf(null, "grok")).toBeNull();
+    expect(laneOf(base, "kiro").candidates).toEqual([]);
+    expect(channelOf(null, "kiro")).toBeNull();
   });
 
   it("merges every channel of a platform for the account cards", () => {
@@ -217,7 +225,7 @@ describe("laneOf / starved", () => {
             available: [{ label: "a@x", source: "claude", pinned: false, percentUsed: null }, { label: "d@x", source: "claude", pinned: false, percentUsed: null }],
           },
         }),
-        channel({ id: "grok" }),
+        channel({ id: "kiro", platform: "kiro", label: "Kiro" }),
       ],
     };
     const lane = laneOf(status, "claude");
@@ -232,8 +240,8 @@ describe("laneOf / starved", () => {
     expect(starved(base)).toBe(false);
     const running = { ...base, running: { addr: "a", baseUrl: "b", startedAt: "" } };
     expect(starved(running)).toBe(true);
-    const withGrok = { ...running, channels: [channel({ lane: { current: null, candidates: [candidate("a", { kind: "ready" })], missing: [], available: [] } })] };
-    expect(starved(withGrok)).toBe(false);
+    const withChannel = { ...running, channels: [channel({ lane: { current: null, candidates: [candidate("a", { kind: "ready" })], missing: [], available: [] } })] };
+    expect(starved(withChannel)).toBe(false);
   });
 
   it("lists mesh peers as their own channels and keeps unknown latency out of the model", () => {

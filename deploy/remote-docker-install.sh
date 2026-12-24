@@ -16,21 +16,21 @@
 set -u
 DOMAIN="${DOMAIN:?需要 DOMAIN 环境变量}"
 DOCKER="${DOCKER:-docker}"
-NAME="${NEXUS_CONTAINER:-nexus-broker}"
+NAME="${NEXUS_CONTAINER:-aetherhub-broker}"
 NETWORK="${NEXUS_NETWORK:-production_default}"
 STAGE="${NEXUS_STAGE_DIR:-/tmp/nexus-deploy}"
-IMAGE_REPO="${NEXUS_IMAGE:-nexus-broker}"
+IMAGE_REPO="${NEXUS_IMAGE:-aetherhub-broker}"
 PUBLISH_HTTP="${NEXUS_PUBLISH_HTTP:-127.0.0.1:8790:8790}"
 WAIT_SECS="${HEALTH_WAIT_SECS:-30}"
 SKIP_CADDY_CHECK="${NEXUS_SKIP_CADDY_CHECK:-0}"
 PREV="$NAME-prev"
 say() { echo "   $*"; }
-if [ ! -f "$STAGE/nexus-broker" ] || [ ! -f "$STAGE/Dockerfile" ]; then
-  echo "!! $STAGE 里缺少 nexus-broker 或 Dockerfile" >&2
+if [ ! -f "$STAGE/aetherhub-broker" ] || [ ! -f "$STAGE/Dockerfile" ]; then
+  echo "!! $STAGE 里缺少 aetherhub-broker 或 Dockerfile" >&2
   exit 2
 fi
 # ── 1. 构建新镜像（此时旧容器完全不受影响） ──
-SUM="$(sha256sum "$STAGE/nexus-broker" | cut -c1-12)"
+SUM="$(sha256sum "$STAGE/aetherhub-broker" | cut -c1-12)"
 TAG="${NEXUS_TAG:-v2-$SUM}"
 NEW_IMAGE="$IMAGE_REPO:$TAG"
 say "构建镜像 $NEW_IMAGE"

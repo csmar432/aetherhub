@@ -134,7 +134,7 @@ jobs:
         if: matrix.platform == 'windows' && env.WINDOWS_CERTIFICATE_BASE64 != ''
         shell: pwsh
         run: |
-          $certificatePath = Join-Path $env:RUNNER_TEMP "nexus-release.pfx"
+          $certificatePath = Join-Path $env:RUNNER_TEMP "aetherhub-release.pfx"
           [IO.File]::WriteAllBytes(
             $certificatePath,
             [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64)
@@ -248,7 +248,7 @@ jobs:
             test ${#updater_bundles[@]} -eq 1
             test ${#updater_signatures[@]} -eq 1
           fi
-          # 可执行文件不一定叫 Nexus（Cargo 包名是 nexus-desktop）；打完 dmg 后
+          # 可执行文件不一定叫 AetherHub（Cargo 包名是 aetherhub-desktop）；打完 dmg 后
           # .app 里有时会被掏空，那时从 updater 包里找。
           bin=""
           for f in "$app/Contents/MacOS"/*; do
@@ -268,7 +268,7 @@ jobs:
           echo "architectures: $architectures"
           [[ "$architectures" == *arm64* && "$architectures" == *x86_64* ]]
           codesign --verify --deep --strict --verbose=2 "$app"
-          # 同时验证实际分发的 DMG 内的 Nexus.app 签名完整，避免打 DMG 过程破坏签名或残留坏链接。
+          # 同时验证实际分发的 DMG 内的 AetherHub.app 签名完整，避免打 DMG 过程破坏签名或残留坏链接。
           dmg_mount="$(mktemp -d)"
           hdiutil attach "${dmgs[0]}" -mountpoint "$dmg_mount" -nobrowse -readonly >/dev/null
           trap 'hdiutil detach "$dmg_mount" -force >/dev/null 2>&1 || true' EXIT

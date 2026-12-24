@@ -1,14 +1,14 @@
 //! 游乐场命令：会话的增删改、发一轮对话、出一批图、停、看进行中的。
 //!
 //! 这一层只做两件事：解出本地网关的地址与口令（`gateway::local_endpoint`），
-//! 以及把流式回字变成 `playground://chat` 事件。持久化与历史拼装都在 `nexus-playground`。
-//! 图片字节不走 IPC —— 前端凭 id 经 `nexus-image://` 协议取（见 `lib.rs`）。
+//! 以及把流式回字变成 `playground://chat` 事件。持久化与历史拼装都在 `aetherhub-playground`。
+//! 图片字节不走 IPC —— 前端凭 id 经 `aetherhub-image://` 协议取（见 `lib.rs`）。
 
 use crate::commands::events;
 use crate::commands::gateway::{local_endpoint, TryFrame};
 use crate::state::AppState;
-use nexus_core::{AppError, Result};
-use nexus_playground::{
+use aetherhub_core::{AppError, Result};
+use aetherhub_playground::{
     ActiveRun, Asset, Attachment, ImageRequest, Kind, Message, Source, Thread, ThreadDetail,
     ThreadSummary, VideoRequest,
 };

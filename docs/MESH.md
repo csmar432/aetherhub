@@ -9,7 +9,7 @@
 >
 > | 本文描述 | 当前实现 |
 > | :--- | :--- |
-> | `iroh` / QUIC 直连、UDP 打洞、DERP 盲中继 | **未实现**。所有流量都经协调服务器 `nexus-broker` 中继；它是**盲中继**（只转发密文，见 §7） |
+> | `iroh` / QUIC 直连、UDP 打洞、DERP 盲中继 | **未实现**。所有流量都经协调服务器 `aetherhub-broker` 中继；它是**盲中继**（只转发密文，见 §7） |
 > | 端到端加密 | **已实现**。请求与回复用 Noise_X 加密，Broker 看不到内容；出借隧道经 HTTPS 的 443 端口建立（协议升级），外面另有一层 TLS |
 > | 节点密码学身份 | **已实现**，但不是 Ed25519：每台设备一对长期 X25519 密钥，`node_id` 是公钥的哈希，配对时由配对码派生的密钥签名钉住 |
 > | 本文旧版写的“6 位配对码” | 现在是 **16 位**（约 74 位随机，`NX-XXXX-XXXX-XXXX-XXXX`），用一次就作废 |
@@ -25,7 +25,7 @@
 
 ## 目录
 
-1. [一页纸看懂 Nexus Mesh](#1-一页纸看懂-nexus-mesh)
+1. [一页纸看懂 Nexus Mesh](#1-一页纸看懂-aetherhub-mesh)
 2. [Nexus 现有资产与架构基线](#2-nexus-现有资产与架构基线)
 3. [为什么不做复杂的企业 Mesh？——设计去伪存真](#3-为什么不做复杂的企业-mesh设计去伪存真)
 4. [核心拓扑：Nexus Peer Link 对等隧道与传输技术选型](#4-核心拓扑nexus-peer-link-对等隧道与传输技术选型)
@@ -68,7 +68,7 @@ Nexus 绝不是空中楼阁，Mesh 完全建立在 Nexus 现有的扎实资产�
 1. **单进程桌面客户端 (`apps/desktop`)**：
    * 基于 Tauri v2 + 纯 Rust Tokio 运行时 + React 19 / TypeScript / Vite；
    * 零云端依赖（Zero-Cloud）、零遥测（Zero-Telemetry），账号数据库与密钥完全保存在本地 SQLite。
-2. **本地统一兼容网关 (`crates/nexus-gateway`)**：
+2. **本地统一兼容网关 (`crates/aetherhub-gateway`)**：
    * 本机监听 `127.0.0.1:15721`；
    * 自动在 OpenAI (`/v1/chat/completions`)、Anthropic (`/v1/messages`) 与 Responses 协议之间做双向转换，支持逐帧流式（SSE）、Prompt Caching 与 Thinking 签名。
 3. **已深度逆向的成熟通道 (`crates/nexus-*`)**：
@@ -298,7 +298,7 @@ sequenceDiagram
 ```bash
 # 指向本地 Nexus 网关
 export ANTHROPIC_BASE_URL="http://127.0.0.1:15721"
-export ANTHROPIC_API_KEY="nexus-mesh"
+export ANTHROPIC_API_KEY="aetherhub-mesh"
 
 # 跑远程节点的 Claude 3.7
 claude --model node-a/claude-3-7-sonnet
@@ -306,7 +306,7 @@ claude --model node-a/claude-3-7-sonnet
 
 #### 场景 B：Cursor / VS Code Cline
 * **Base URL**: `http://127.0.0.1:15721/v1`
-* **API Key**: `nexus-mesh`
+* **API Key**: `aetherhub-mesh`
 * **Model**: `node-a/claude-3-7-sonnet`
 
 ---

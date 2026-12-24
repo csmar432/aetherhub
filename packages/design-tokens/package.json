@@ -1,8 +1,8 @@
 {
-  "name": "@nexus/design-tokens",
-  "version": "0.1.0",
+  "name": "@aetherhub/design-tokens",
+  "version": "0.2.0",
   "private": true,
-  "description": "Nexus 与 shop 共享的设计 token（CSS 变量）。只放变量，组件各自实现。",
+  "description": "AetherHub（灵枢网关）专属设计系统 Token（曜石灵枢暗色 / 青瓷灵枢亮色）。",
   "exports": {
     "./tokens.css": "./tokens.css"
   },

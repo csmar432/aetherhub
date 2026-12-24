@@ -5,14 +5,14 @@
 #   scripts/macos-signing-identity.sh --show     # 只找，不造；没有则退出码 1
 #
 # 选择顺序：
-#   1. 环境变量 NEXUS_SIGNING_IDENTITY（显式指定）
+#   1. 环境变量 AETHERHUB_SIGNING_IDENTITY（兼容旧名 NEXUS_SIGNING_IDENTITY）
 #   2. 钥匙串里的 "Developer ID Application: …"（真正能对外分发的那种）
 #   3. 钥匙串里的 "Apple Development: …"（Xcode 登录 Apple ID 后自动有的；本机自用够了）
-#   4. 自签的 "Nexus Local Signing"（没有就现造）
+#   4. 自签的 "AetherHub Local Signing"（没有就现造）
 #
 # 为什么必须签（2026-09-07 的教训）：
 #
-# - Tauri 打出来的 Nexus.app 若不签名，bundle 里没有 _CodeSignature，只有链接器给可执行文件
+# - Tauri 打出来的 AetherHub.app 若不签名，bundle 里没有 _CodeSignature，只有链接器给可执行文件
 #   加的 `adhoc, linker-signed`。macOS 的「App 管理」（Sand 补丁要改 Cursor.app 用的）把授权
 #   绑在申请方的 designated requirement 上；没签名就算不出这个东西，弹窗点了允许也存不住，
 #   于是「一直申请、一直没权限」。
@@ -24,24 +24,25 @@
 # 本机安装时没有隔离属性，不会被拦；拷到别的机器上会被拦。对外分发走发布手册里那条路。
 set -euo pipefail
 
-self_signed="Nexus Local Signing"
+self_signed="AetherHub Local Signing"
 keychain="$HOME/Library/Keychains/login.keychain-db"
 
 # `security find-identity -v -p codesigning` 的输出形如：
-#   1) 82AA…24 "Apple Development: shangwu zhong (HKL79WN5P6)"
+#   1) 82AA…24 "Apple Development: Example Developer (TEAMID1234)"
 identities() {
   security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(.*\)"$/\1/p'
 }
 
 pick() {
-  local all
+  local all explicit_identity
   all="$(identities)"
-  if [ -n "${NEXUS_SIGNING_IDENTITY:-}" ]; then
-    if printf '%s\n' "$all" | grep -Fx -- "$NEXUS_SIGNING_IDENTITY" >/dev/null; then
-      echo "$NEXUS_SIGNING_IDENTITY"
+  explicit_identity="${AETHERHUB_SIGNING_IDENTITY:-${NEXUS_SIGNING_IDENTITY:-}}"
+  if [ -n "$explicit_identity" ]; then
+    if printf '%s\n' "$all" | grep -Fx -- "$explicit_identity" >/dev/null; then
+      echo "$explicit_identity"
       return 0
     fi
-    echo "钥匙串里没有 NEXUS_SIGNING_IDENTITY 指定的身份「$NEXUS_SIGNING_IDENTITY」" >&2
+    echo "钥匙串里没有 AETHERHUB_SIGNING_IDENTITY 指定的身份「$explicit_identity」" >&2
     return 1
   fi
   local hit
@@ -73,7 +74,7 @@ for bin in openssl security; do
 done
 
 echo "· 钥匙串里没有可用的签名身份，造一张自签的「$self_signed」" >&2
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/nexus-sign.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aetherhub-sign.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 # Code Signing 证书：EKU 必须是 codeSigning，否则 codesign 找不到它；十年有效，到期重跑本脚本。
@@ -84,7 +85,7 @@ x509_extensions = v3
 prompt = no
 [dn]
 CN = $self_signed
-O = Roviix
+O = AetherHub
 [v3]
 basicConstraints = critical,CA:false
 keyUsage = critical,digitalSignature
@@ -97,13 +98,13 @@ openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
 # 导出成 .p12 再导入：security import 只认这种形态带私钥。OpenSSL 3 默认的 PKCS12 加密
 # （AES + PBKDF2）macOS 读不了（报 "MAC verification failed"），要 -legacy；老 openssl 没这个开关。
 if ! openssl pkcs12 -export -legacy -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -out "$tmp/identity.p12" \
-  -name "$self_signed" -passout pass:nexus-local >/dev/null 2>&1; then
+  -name "$self_signed" -passout pass:aetherhub-local >/dev/null 2>&1; then
   openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -out "$tmp/identity.p12" \
-    -name "$self_signed" -passout pass:nexus-local >/dev/null 2>&1
+    -name "$self_signed" -passout pass:aetherhub-local >/dev/null 2>&1
 fi
 
 # -T：允许 codesign 直接用这把私钥；否则每次签名系统都会弹「是否允许访问钥匙串」。
-security import "$tmp/identity.p12" -k "$keychain" -P nexus-local \
+security import "$tmp/identity.p12" -k "$keychain" -P aetherhub-local \
   -T /usr/bin/codesign -T /usr/bin/security -T /usr/bin/productbuild >/dev/null
 
 # 自签证书要被信任为可签代码，codesign 才认它是有效身份（用户级信任设置，不需要 sudo；

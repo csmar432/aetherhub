@@ -289,7 +289,7 @@
   color: var(--color-faint);
 }
 
-/* `.pill-key` 也挂在 `.plan` 上（Claude / Grok 的「API Key」档位），所以字色、字重、字距要写全。 */
+/* `.pill-key` 也挂在 `.plan` 上（Claude 的「API Key」档位），所以字色、字重、字距要写全。 */
 .pill-session,
 .pill-key,
 .pill-tag,
@@ -299,6 +299,14 @@
 .pill-client-active {
   background: transparent;
   color: var(--color-muted);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.pill-web-session {
+  background: color-mix(in srgb, var(--plan-max, #a78bfa) 14%, transparent);
+  border-color: color-mix(in srgb, var(--plan-max, #a78bfa) 34%, transparent);
+  color: var(--plan-max, #a78bfa);
   font-weight: 500;
   letter-spacing: 0;
 }

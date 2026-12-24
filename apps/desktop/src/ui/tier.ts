@@ -7,9 +7,9 @@
  * | 档 | 意思 | 例子 |
  * |---|---|---|
  * | free  | 没付费 | Free、免费体验版 |
- * | pro   | 入门付费档 | Cursor Pro、ChatGPT Plus、Google AI Pro、Claude Pro、Kiro Pro、X Premium |
- * | max   | 加量档 | Cursor Pro+、ChatGPT Pro Lite、Claude Max、Kiro Pro+、SuperGrok |
- * | ultra | 最高档 | Cursor Ultra、ChatGPT Pro、Google AI Ultra、Claude Max 20x、Kiro Power、SuperGrok Heavy |
+ * | pro   | 入门付费档 | Cursor Pro、ChatGPT Plus、Google AI Pro、Claude Pro、Kiro Pro |
+ * | max   | 加量档 | Cursor Pro+、ChatGPT Pro Lite、Claude Max、Kiro Pro+ |
+ * | ultra | 最高档 | Cursor Ultra、ChatGPT Pro、Google AI Ultra、Claude Max 20x、Kiro Power |
  * | team  | 团队 / 企业 | Team、Business、Enterprise、团队版 |
  *
  * 认不出的档给 null，徽章是中性的 `plan`：不该凭空给一个没见过的档安上颜色。
@@ -80,17 +80,6 @@ export function googleTier(tier: string | null | undefined): Tier | null {
   if (has(t, "ultra", "helium")) return "ultra";
   if (has(t, "pro", "premium", "advanced", "plus")) return "pro";
   if (has(t, "free", "starter")) return "free";
-  return null;
-}
-
-/** Grok：X Premium < SuperGrok / Premium+ < SuperGrok Heavy。 */
-export function grokTier(plan: string | null | undefined): Tier | null {
-  const p = norm(plan);
-  if (!p) return null;
-  if (has(p, "heavy")) return "ultra";
-  if (has(p, "super", "premium+", "premium plus", "premiumplus", "premium_plus")) return "max";
-  if (has(p, "premium", "pro")) return "pro";
-  if (has(p, "free", "basic")) return "free";
   return null;
 }
 

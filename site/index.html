@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Roviix Nexus — Open-Source Local AI Subscription Gateway, Zero-Patch Cursor Relay &amp; E2EE Mesh Pool</title>
-  <meta name="description" content="Roviix Nexus (roviix/nexus) is an open-source (MIT) local AI API gateway &amp; P2P mesh pool for macOS, Windows, and Linux (nexusd). Turn ChatGPT, Claude, Cursor, Kiro, Gemini &amp; Grok subscriptions into unified OpenAI &amp; Anthropic endpoints for Claude Code, Cursor IDE &amp; Codex CLI." />
-  <meta name="keywords" content="Roviix Nexus, roviix/nexus, AI gateway, local LLM gateway, Claude Code subscription proxy, Cursor zero-patch relay, Codex CLI gateway, Kiro proxy, Google Antigravity, OpenAI compatible gateway, Anthropic Messages proxy, nexusd, E2EE P2P AI mesh" />
+  <meta name="description" content="Roviix Nexus (roviix/nexus) is an open-source (MIT) local AI API gateway &amp; P2P mesh pool for macOS, Windows, and Linux (aetherhubd). Turn ChatGPT, Claude, Cursor, Kiro, Gemini &amp; Grok subscriptions into unified OpenAI &amp; Anthropic endpoints for Claude Code, Cursor IDE &amp; Codex CLI." />
+  <meta name="keywords" content="Roviix Nexus, roviix/nexus, AI gateway, local LLM gateway, Claude Code subscription proxy, Cursor zero-patch relay, Codex CLI gateway, Kiro proxy, Google Antigravity, OpenAI compatible gateway, Anthropic Messages proxy, aetherhubd, E2EE P2P AI mesh" />
   <link rel="canonical" href="https://roviix.github.io/nexus/" />
   <link rel="alternate" hreflang="en" href="https://roviix.github.io/nexus/" />
   <link rel="alternate" hreflang="zh-CN" href="https://roviix.github.io/nexus/zh/" />
@@ -33,7 +33,7 @@
       {
         "@type": "SoftwareApplication",
         "name": "Roviix Nexus",
-        "alternateName": ["Nexus AI Gateway", "roviix/nexus", "nexusd"],
+        "alternateName": ["Nexus AI Gateway", "roviix/nexus", "aetherhubd"],
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "macOS 10.15+, Windows 10/11 (x64), Linux (x86_64, aarch64)",
         "softwareVersion": "0.10.2",
@@ -48,14 +48,14 @@
         "downloadUrl": "https://github.com/roviix/nexus/releases/latest",
         "codeRepository": "https://github.com/roviix/nexus",
         "screenshot": "https://roviix.github.io/nexus/images/channels.png",
-        "description": "Open-source local-first AI subscription gateway, zero-patch dual-track Cursor Connect-RPC relay, headless server (nexusd), and Noise_X end-to-end encrypted P2P mesh pool.",
+        "description": "Open-source local-first AI subscription gateway, zero-patch dual-track Cursor Connect-RPC relay, headless server (aetherhubd), and Noise_X end-to-end encrypted P2P mesh pool.",
         "featureList": [
           "Unified localhost OpenAI Chat, Responses, Images, and Anthropic Messages gateway",
           "9 native upstream subscription drivers: ChatGPT, Claude, Cursor, Kiro, Google Antigravity, Gemini Web, Grok, ZCode, Qoder",
           "Zero-patch Cursor IDE dual-track Connect-RPC pool relay and external models in Cursor Composer Agent",
           "1-click client configuration with backup/restore for Claude Code, Codex CLI, Cursor, OpenCode, Grok CLI, Pi, and DeepSeek Harness",
           "Noise_X end-to-end encrypted P2P Mesh quota sharing over HTTPS port 443 without public IP",
-          "Scoped sub-keys with USD spending limits, RPM caps, channel multipliers, and headless nexusd Web Admin"
+          "Scoped sub-keys with USD spending limits, RPM caps, channel multipliers, and headless aetherhubd Web Admin"
         ]
       },
       {
@@ -74,7 +74,7 @@
             "name": "How does Roviix Nexus connect to Cursor IDE without modifying Cursor.app?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Nexus uses Cursor's official --test-backend-url launch flag (or nexusd cursor connect) combined with local Connect-RPC control-plane rewriting. It modifies zero bytes on disk, survives Cursor updates, relays native Cursor features across pooled accounts, and lets external models drive Cursor's Composer Agent."
+              "text": "Nexus uses Cursor's official --test-backend-url launch flag (or aetherhubd cursor connect) combined with local Connect-RPC control-plane rewriting. It modifies zero bytes on disk, survives Cursor updates, relays native Cursor features across pooled accounts, and lets external models drive Cursor's Composer Agent."
             }
           },
           {
@@ -82,7 +82,7 @@
             "name": "Can Roviix Nexus run headless on a Linux VPS, Docker container, or NAS?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. The nexusd binary bundles the unified inference gateway (:8787), an embedded Web Admin console (:8788, mobile QR and PWA ready), and a complete CLI with Docker Compose, systemd, and launchd support."
+              "text": "Yes. The aetherhubd binary bundles the unified inference gateway (:8787), an embedded Web Admin console (:8788, mobile QR and PWA ready), and a complete CLI with Docker Compose, systemd, and launchd support."
             }
           }
         ]
@@ -119,7 +119,7 @@
       <div class="cta-row">
         <a class="keycap primary" href="https://github.com/roviix/nexus/releases/latest">📥 Download for macOS &amp; Windows</a>
         <a class="keycap" href="https://github.com/roviix/nexus">View on GitHub (roviix/nexus)</a>
-        <a class="keycap" href="#headless">Run Headless on Linux (nexusd)</a>
+        <a class="keycap" href="#headless">Run Headless on Linux (aetherhubd)</a>
       </div>
       <div class="hero-shot">
         <img src="./images/channels.png" alt="Roviix Nexus Channels, Sub-Keys, and E2EE Mesh Dashboard" width="980" />
@@ -151,8 +151,8 @@
           <p>Share idle channels across personal computers or trusted teammates via 16-character one-time codes over HTTPS port 443. Raw tokens never leave the lender's machine.</p>
         </article>
         <article class="card">
-          <h3>🔑 Sub-Keys &amp; Headless <code>nexusd</code></h3>
-          <p>Mint scoped <code>nx-...</code> sub-keys with USD caps, RPM limits, and <code>0.01x–100x</code> channel multipliers. Deploy <code>nexusd</code> on Linux/Docker with an embedded mobile-ready Web Admin.</p>
+          <h3>🔑 Sub-Keys &amp; Headless <code>aetherhubd</code></h3>
+          <p>Mint scoped <code>nx-...</code> sub-keys with USD caps, RPM limits, and <code>0.01x–100x</code> channel multipliers. Deploy <code>aetherhubd</code> on Linux/Docker with an embedded mobile-ready Web Admin.</p>
         </article>
       </div>
     </section>
@@ -213,17 +213,17 @@
     </section>
 
     <section id="headless">
-      <h2>Quick Start: Desktop &amp; Headless Linux (<code>nexusd</code>)</h2>
-      <p class="sec-sub">Install the native macOS universal <code>.dmg</code> or Windows <code>.exe</code>, or run <code>nexusd</code> on any Linux server / Docker host:</p>
+      <h2>Quick Start: Desktop &amp; Headless Linux (<code>aetherhubd</code>)</h2>
+      <p class="sec-sub">Install the native macOS universal <code>.dmg</code> or Windows <code>.exe</code>, or run <code>aetherhubd</code> on any Linux server / Docker host:</p>
       <pre><code># Call your local unified gateway from any OpenAI or Anthropic SDK
 curl http://127.0.0.1:8787/v1/chat/completions \
-  -H "Authorization: Bearer $NEXUS_GATEWAY_TOKEN" \
+  -H "Authorization: Bearer $AETHERHUB_GATEWAY_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"Hello from Roviix Nexus!"}]}'
 
 # Or run headless daemon + embedded Web Admin (:8788) on Linux / Docker
 docker compose -f deploy/docker-compose.server.yml up -d --build
-nexusd cursor connect --url http://127.0.0.1:8787 --shim</code></pre>
+aetherhubd cursor connect --url http://127.0.0.1:8787 --shim</code></pre>
     </section>
 
     <section id="faq">

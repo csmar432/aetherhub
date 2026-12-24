@@ -1,7 +1,7 @@
 /**
  * 服务端 Web 管理控制台构建配置：
  * 把 `@tauri-apps/*` 别名替换为 HTTP RPC + SSE 适配层，复用完整的 `src/` 界面，
- * 产物输出到 `dist-web/` 供 `nexusd` 编译期内嵌为单二进制静态资源。
+ * 产物输出到 `dist-web/` 供 `aetherhubd` 编译期内嵌为单二进制静态资源。
  */
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";

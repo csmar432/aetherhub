@@ -8,6 +8,40 @@
 
 ## [未发布]
 
+## [0.12.0] — 2026-12-24
+
+### 新增
+
+- **全栈 17 大通道体系 + 自定义三协议 API 号池（OpenAI / Anthropic / Gemini）。**
+  - **7 大主流订阅通道**：完整整合 **Cursor**（三组独立会话隔离 + 纯 Rust 原生 `Grok Bot` 反代）、**ChatGPT / Codex**（安全冷切号 + 每账号固定 3-UUID 机器码）、**Antigravity（反重力）**、**Claude**、**Kiro**、**Qoder** 与 **ZCode**。
+  - **10 大内置福利 / 编码号池**：原生内置 **WorkBuddy / CodeBuddy / CodeBuddy CLI**（支持国内/国际版切换与可选出口面）、**豆包 & 豆包工作（Doubao / Doubao Work）**、**Trae IDE / SOLO**、**华为云 CodeArts**、**Loomy**、**QuWork**、**商汤小浣熊（SenseTime Raccoon）**、**美团 CatPaw**、**Kimi Code** 与 **Amazon Quick**。
+  - **自定义 API 通道升级**：支持 OpenAI、Anthropic 与 Gemini 三协议格式，内置 DeepSeek、硅基流动、OpenRouter、智谱、百炼、火山方舟、Kimi 等高性价比渠道预设与多 Key 接力池。
+- **隔离无痕 WebView 登录器 + 全栈官方登录流。**
+  - 新增桌面端独立沙箱化无痕 WebView 登录会话（Cookie / 存储完全隔离），杜绝与系统浏览器串号。
+  - 完整支持官方 OAuth、本地 Loopback 回调、PKCE + DPoP 认证、微信扫码（WeChat QR）与手机短信验证码（SMS）登录。
+- **Clash Verge Rev 多端口节点导入 + S/A/B/C/F 节点分级 + 智能线路分配器。**
+  - 支持直接导入 Clash Verge Rev 多端口监听代理节点，一键探测真实出口 IP、归属地、机房特征与延迟并评定 **S / A / B / C / F** 质量等级。
+  - 新增 **1:1 账号独享固定线路** 与 **低配额溢出自动调度** 分配策略，每账号独立 HTTP 连接池与 Cookie 罐。
+- **实时配额监控 & 每日签到保活账本（Live Quota & Daily Check-in Ledger）。**
+  - 统一聚合各通道实时额度、余额与重置周期；新增每日签到与保活任务执行账本，支持自动巡检、明细追踪与失败重试。
+- **本地客户端雷达升级（支持 WorkBuddy 5.13+ 加密凭据自动解密）。**
+  - 本地客户端扫描器新增 **WorkBuddy 5.13+ `$wbEncrypted:1` AES-256-GCM** 本地加密存储自动解密导入，并与 Cursor、Codex、Antigravity、ZCode 等一键探测统一收敛。
+- **统一单 Key 多厂商聚合网关 & 同名模型优先级热路由。**
+  - 新增可视化同名模型首选 / 兜底优先级编排与同级融合号池，在尚未向客户端输出字节前遇 429 / 额度耗尽 / 5xx / 超时自动跨通道无缝容灾。
+
+### 变更
+
+- **全面更名为 AetherHub（灵枢网关）并完成底层 crate 与打包体系统一。**
+  - 全部工作区 crate、桌面应用（`AetherHub.app` / `com.aetherhub.app`）、无头服务端（`aetherhubd`）、发布产物（`AetherHub_0.12.0_macOS_universal.dmg` / `AetherHub_0.12.0_Windows_x64-setup.exe`）、CI 产物与本机签名脚本统一至 `AetherHub` 品牌。
+  - 首次启动保持对旧版 SQLite 数据库、账号库与网关配置的零丢失无损自动继承。
+- **WorkBuddy / 编码号池稳定性强化。**
+  - 引入 JWT `exp` 只读过期守卫、`11140` 错误单号 24h 冷却隔离、`11158` 模型门控、兼容别名路由与 1200s 长思考请求超时保护。
+
+### 移除
+
+- **移除独立 `aetherhub-grok`（`Grok Build`）通道与过时原型文件。**
+  - 精简下线已失效的独立 `aetherhub-grok` / `Grok Build` 模块（Grok / Opus 能力统一由 Cursor 号池内置原生 `Grok Bot` 引擎承载），并清理仓库内未被引用的旧版 HTML 原型与生成脚本。
+
 ## [0.10.2] — 2026-12-02
 
 ### 新增
@@ -38,15 +72,15 @@
 ### 新增
 
 - **跨生态万能 JSON 凭证导入 / 导出（「JSON 一等公民」）。**
-  - 「账号」页右上角与 `nexusd` Web 管理台新增全局「**JSON 导入 / 导出**」弹窗，同时 `nexusd` CLI 新增顶层 `nexusd import <file.json | dir/ | ->` 与 `nexusd export [--platform ...] [--format nexus|sub2api] [-o <file>]`。
-  - **免选平台自动嗅探**：一次兼容原生 `nexus-accounts` 整包、`sub2api-data` 备份包、`CLIProxyAPI` 的 `auth-dir/*.json`（含整个目录批量扫入）、本机 `~/.codex/auth.json`、`~/.claude/.credentials.json`、JSON 数组与多行凭证文本，全平台幂等去重。
-  - **导完即用（自动建通道）**：导入成功后自动创建或并入对应平台通道并切好默认就绪通道，支持 `nexusd export | ssh user@server "nexusd import -"` 一行管道无损上云。
+  - 「账号」页右上角与 `aetherhubd` Web 管理台新增全局「**JSON 导入 / 导出**」弹窗，同时 `aetherhubd` CLI 新增顶层 `aetherhubd import <file.json | dir/ | ->` 与 `aetherhubd export [--platform ...] [--format nexus|sub2api] [-o <file>]`。
+  - **免选平台自动嗅探**：一次兼容原生 `aetherhub-accounts` 整包、`sub2api-data` 备份包、`CLIProxyAPI` 的 `auth-dir/*.json`（含整个目录批量扫入）、本机 `~/.codex/auth.json`、`~/.claude/.credentials.json`、JSON 数组与多行凭证文本，全平台幂等去重。
+  - **导完即用（自动建通道）**：导入成功后自动创建或并入对应平台通道并切好默认就绪通道，支持 `aetherhubd export | ssh user@server "aetherhubd import -"` 一行管道无损上云。
 - **ChatGPT 原生端到端加密（`Noise_X`）Mesh 共享隧道与单号并发护栏。**
-  - 支持将本机 ChatGPT Plus / Pro / Team 订阅通过 `Upgrade: nexus-tunnel/2` 端到端加密出借给远端电脑或云端 `nexusd` 节点（协调服务零知识盲中继，所有上游流量从出借方本机真实住宅 IP 发出，不共享单次轮换的 `refresh_token`）。
+  - 支持将本机 ChatGPT Plus / Pro / Team 订阅通过 `Upgrade: nexus-tunnel/2` 端到端加密出借给远端电脑或云端 `aetherhubd` 节点（协调服务零知识盲中继，所有上游流量从出借方本机真实住宅 IP 发出，不共享单次轮换的 `refresh_token`）。
   - 完整打通 `/backend-api/codex/responses`、`/responses/compact` 与 `/models`，剥离借用方设备头并按出借账号静态身份归一化 `session_id` / `x-codex-turn-state`，内置单号并发信号量与 429 换号接力保护。
-- **`nexusd` 极简零重启运维工作流与 `nexusd test` 流式自检。**
-  - 新增 `nexusd test [model] [--prompt <text>]` 一行命令真流式探针，自动探测运行中网关与默认就绪通道，实测输出首字延迟（TTFT）与模型回复。
-  - `status`、`import`、`export`、`accounts`、`channels`、`subkeys`、`gateway-key --rotate`、`connect`、`mesh` 在 `nexusd serve` 运行中均自动通过本机管理 RPC 0ms 热生效，彻底告别改配置重启进程。
+- **`aetherhubd` 极简零重启运维工作流与 `aetherhubd test` 流式自检。**
+  - 新增 `aetherhubd test [model] [--prompt <text>]` 一行命令真流式探针，自动探测运行中网关与默认就绪通道，实测输出首字延迟（TTFT）与模型回复。
+  - `status`、`import`、`export`、`accounts`、`channels`、`subkeys`、`gateway-key --rotate`、`connect`、`mesh` 在 `aetherhubd serve` 运行中均自动通过本机管理 RPC 0ms 热生效，彻底告别改配置重启进程。
 
 ### 变更
 
@@ -54,7 +88,7 @@
   - **ChatGPT (Codex)**：升级对齐 `codex-cli/0.118.0` 请求头、粘性会话路由与最新 GPT-5.4 / GPT-6.2 模型目录，修复混合套餐号池丢失高阶模型目录的问题。
   - **Claude**：升级对齐 `claude-code/2.1.88`、`anthropic-beta` 标头集、动态 `cch=` 校验占位与 `x-app: cli` 指纹，消除异构客户端调用时的降智与风控特征。
   - **Google Antigravity**：全面对齐 `antigravity/1.21.6` 单端点 `cloudcode-pa.googleapis.com` `v1internal` 协议栈，补齐 `sessionId`、工具名禁词消毒、思考签名自愈重试、Prompt 安全拒绝免连坐与 Free / Pro 混合档位分流。
-- **守护服务默认回环安全绑定。** `nexusd service generate / install` 默认绑定 `127.0.0.1` 防止公网裸奔，需对外直连时通过 `--expose` 显式开启 `0.0.0.0`。
+- **守护服务默认回环安全绑定。** `aetherhubd service generate / install` 默认绑定 `127.0.0.1` 防止公网裸奔，需对外直连时通过 `--expose` 显式开启 `0.0.0.0`。
 
 ### 修复
 
@@ -65,14 +99,14 @@
 
 ### 新增
 
-- **无头服务端 `nexusd` 与内嵌 Web 管理控制台（含移动端扫码与 PWA 适配）。**
-  - 单二进制集成统一网关、内嵌静态管理台与 CLI，支持 Docker 部署以及 `nexusd service` 一键安装/管理 `systemd` 与 `launchd` 守护服务。
+- **无头服务端 `aetherhubd` 与内嵌 Web 管理控制台（含移动端扫码与 PWA 适配）。**
+  - 单二进制集成统一网关、内嵌静态管理台与 CLI，支持 Docker 部署以及 `aetherhubd service` 一键安装/管理 `systemd` 与 `launchd` 守护服务。
   - 「接入」页新增移动端扫码面板与免依赖纯 SVG 二维码，手机或平板扫码即可在浏览器/PWA 中管理网关与使用游乐场。
 - **子密钥（Sub-Keys）分发、通道倍率计费与跑付对账单。**
   - 「通道」页拆分为「路由通道 / 分发密钥」双页签：支持创建多把子密钥并分别限制可用通道、总额度上限与每分钟请求数（RPM）。
   - 路由通道支持配置 `0.01x ~ 100x` 自定义费率倍率，实时折算记入微美元账本；支持用子密钥受限登录 Web 管理台自助查账，出借方支持一键结清归零与导出对账单文本。
 - **Cursor 双轨 Connect-RPC 网关与跨平台云端直连。**
-  - **原生直通轨（Cursor → Cursor）**：通过 `--test-backend-url` 零补丁接管、`nexusd cursor connect` CLI 或跨平台免装直连脚本（兼容 macOS / Windows `%APPDATA%` / Linux）直连本地或远端网关；除对话流外完整覆盖模型目录、`@Codebase` 索引、`⌘K`、FastApply、Tab 补全与 MCP 服务号池换票，自动剥离本机占位或子密钥凭证并统一出借号静态设备指纹。
+  - **原生直通轨（Cursor → Cursor）**：通过 `--test-backend-url` 零补丁接管、`aetherhubd cursor connect` CLI 或跨平台免装直连脚本（兼容 macOS / Windows `%APPDATA%` / Linux）直连本地或远端网关；除对话流外完整覆盖模型目录、`@Codebase` 索引、`⌘K`、FastApply、Tab 补全与 MCP 服务号池换票，自动剥离本机占位或子密钥凭证并统一出借号静态设备指纹。
   - **异构 Composer 轨（外部模型 → Cursor Agent）**：在 Cursor 模型列表中动态广播 Nexus 自选通道模型（含思考强度与上下文档位），经 `AgentService/Run` 与 `RunSSE + BidiAppend` 完整驱动本地终端、文件读写编辑、搜索、IDE Lints 诊断、本地 MCP 工具、Plan 模式与子代理多步循环。
 - **全平台出站代理贯通与模型目录更新。** 各上游平台的 OAuth 登录、Token 刷新、额度查询与推理请求统一遵循本地出站代理设置；Google Antigravity 补齐 Gemini 4 Carbon 等新模型支持。
 
@@ -121,7 +155,7 @@
   （`Upgrade: nexus-tunnel/2`），Broker 回 101 后这条连接就是长连接，和配对、中继共用同一个入口：
   整个服务只需要放行 443，能穿过 HTTP 代理和只开 80/443 的网络，Broker 也不再需要证书和私钥。
   客户端用系统根证书校验，私有 CA 用 `NEXUS_EXTRA_CA_FILE`；升级请求只讲 HTTP/1.1。
-  想要独立 TCP 端口的部署者仍可设 `NEXUS_PORT_TUNNEL`：Broker 自己终结 TLS（`NEXUS_TLS_CERT` / `NEXUS_TLS_KEY`，
+  想要独立 TCP 端口的部署者仍可设 `AETHERHUB_PORT_TUNNEL`：Broker 自己终结 TLS（`NEXUS_TLS_CERT` / `NEXUS_TLS_KEY`，
   证书文件更新后自动热加载），出借方在配置里填同一个 `tunnel_port`；没配证书时 Broker 拒绝启动，除非显式设
   `NEXUS_ALLOW_PLAINTEXT_TUNNEL=1`（只给本机调试）。明文 `http://` 的协调服务器地址只允许本机回环。
   连不上时界面给出原因：Broker 版本过旧、被限流、或者中间的代理没放行 Upgrade。
@@ -333,7 +367,7 @@
   停下并保留为 `<名字>-prev`，新容器依次通过容器内健康检查、经反向代理的 HTTPS 与隧道升级检查才算成功，
   任何一步失败都恢复旧容器。容器以非 root、只读根文件系统、去掉全部 Linux 能力运行；systemd 部署同样改为临时的
   非特权用户。`scripts/test-deploy.sh` 与 `scripts/test-deploy-docker.sh` 在本机沙箱里演练这些流程；
-  `cargo run -p nexus-mesh --example broker_smoke -- <地址>` 对真实 Broker 做不依赖账号的端到端验收。
+  `cargo run -p aetherhub-mesh --example broker_smoke -- <地址>` 对真实 Broker 做不依赖账号的端到端验收。
 - **Broker 部署默认收紧。** HTTP 默认只绑 `127.0.0.1`（由 Caddy 反代）；`X-Forwarded-For` 只在直连方是本机
   反代时才信（否则外部能伪造它逃过频控）；中继有单次请求大小上限、每节点并发上限和每来源频控；
   旧的明文接口一律回 426 并说明原因，绝不静默降级。
@@ -342,7 +376,7 @@
 > **升级须知**
 > 1. **先升级 Broker**，再升级客户端。新客户端连旧 Broker 会明确提示「协调服务器版本过旧」；旧客户端连新
 >    Broker 会收到 426 与升级说明。Broker 只需要放行 443（不再需要 8791 和证书），部署步骤见
->    `docs/CLOUD_DEPLOYMENT.md`；已有环境文件里残留的 `NEXUS_HTTP_BIND=0.0.0.0` 与没有证书的 `NEXUS_PORT_TUNNEL`
+>    `docs/CLOUD_DEPLOYMENT.md`；已有环境文件里残留的 `NEXUS_HTTP_BIND=0.0.0.0` 与没有证书的 `AETHERHUB_PORT_TUNNEL`
 >    会被部署脚本清理。
 > 2. **所有旧配对作废，需要重做一次。** 旧配对没有设备公钥，请求无法加密给它们；升级后这些条目会被移除。
 > 3. 升级后每台设备的 `node_id` 会变成公钥的哈希，出借方需要重新生成配对码、使用方重新输入。
@@ -510,12 +544,12 @@
 
 ### 新增
 
-- **Kiro 有了真上游探针。** `cargo run -p nexus-gateway --example kiro_matrix`：`status` 看账号与
+- **Kiro 有了真上游探针。** `cargo run -p aetherhub-gateway --example kiro_matrix`：`status` 看账号与
   token 有效期、`usage` 看套餐和额度、`profiles` 看企业 profile、`models` 把模型表逐个打一遍、
   `import` 复现「库里已有共用 ARN 旧行」再导入、`raw` 直接看上游回的字节、`matrix` 走网关真正的
   出站路径逐条判 PASS / FAIL / LIMIT（上游不支持的单独标出来，不混进失败）。单元测试只能证明
   我们发出去的 JSON 是我们以为的样子，证明不了上游认不认——这半边以前是空的，Kiro 不出字才会
-  藏到现在。和 Cursor 的 `live_matrix` 一样要 `NEXUS_GATEWAY_PROBE=1`，默认不碰 refresh token。
+  藏到现在。和 Cursor 的 `live_matrix` 一样要 `AETHERHUB_GATEWAY_PROBE=1`，默认不碰 refresh token。
 
 ## [0.8.0] — 2026-09-27
 
@@ -920,7 +954,7 @@ Cursor，下一次续期就会掉登录，而这类号没密码、接不了验�
 
 ### 修复
 
-- 非 macOS 平台上 `nexus-grokbot` 的未使用导入与常量过不了 `clippy -D warnings`。
+- 非 macOS 平台上 `aetherhub-grokbot` 的未使用导入与常量过不了 `clippy -D warnings`。
 - 视频测试里的锁作用域过宽。
 - Sand 的 Grok 认证 marker 与 Python 参考实现对齐；中继端到端测试只在 Unix 上跑。
 

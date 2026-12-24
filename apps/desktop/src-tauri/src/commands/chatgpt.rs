@@ -5,13 +5,13 @@
 
 use crate::commands::events;
 use crate::state::AppState;
-use nexus_chatgpt::{
-    ChatGptAccount, ChatGptBilling, ChatGptService, CodexDeviceIds, CodexPaths,
-    CodexSwitchOptions, CodexSwitchOutcome, CodexSwitchStatus, CodexUsage, ImportOutcome,
-    LoginHandle, LoginState, LocalTraffic, ManifestModel,
+use aetherhub_chatgpt::{
+    ChatGptAccount, ChatGptBilling, ChatGptService, CodexDeviceIds, CodexPaths, CodexSwitchOptions,
+    CodexSwitchOutcome, CodexSwitchStatus, CodexUsage, ImportOutcome, LocalTraffic, LoginHandle,
+    LoginState, ManifestModel,
 };
-use nexus_core::{AppError, ChatGptAccountId, ErrorCode, Result};
-use nexus_store::activity;
+use aetherhub_core::{AppError, ChatGptAccountId, ErrorCode, Result};
+use aetherhub_store::activity;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
@@ -84,13 +84,23 @@ pub async fn chatgpt_login_start(
     app: AppHandle,
     state: State<'_, AppState>,
     note: Option<String>,
+    proxy_node_id: Option<String>,
+    open_browser: Option<bool>,
 ) -> Result<LoginHandle> {
-    let handle = state.chatgpt.start_login(note).await?;
-    open_default_browser(&app, &handle.authorize_url)?;
+    let (resolved_node_id, proxy_url) =
+        super::accounts::resolve_login_proxy(&state, proxy_node_id, "发起 ChatGPT 授权")?;
+    let handle = state
+        .chatgpt
+        .start_login_with_proxy(note, proxy_url)
+        .await?;
+    if open_browser.unwrap_or(true) {
+        open_default_browser(&app, &handle.authorize_url)?;
+    }
     activity::info(&state.db, "chatgpt", None, "发起 ChatGPT 授权");
 
     if handle.callback_listening {
         let chatgpt = state.chatgpt.clone();
+        let gateway = state.gateway.clone();
         let db = state.db.clone();
         let emitter = app.clone();
         let session_id = handle.session_id.clone();
@@ -102,6 +112,15 @@ pub async fn chatgpt_login_start(
                 .await;
             match result {
                 Ok(up) => {
+                    if resolved_node_id.is_some() {
+                        let _ = gateway.apply_account_isolation(
+                            "chatgpt",
+                            up.account.id.as_str(),
+                            &up.account.label(),
+                            resolved_node_id.as_deref(),
+                            true,
+                        );
+                    }
                     activity::info(
                         &db,
                         "chatgpt",
@@ -133,8 +152,29 @@ pub async fn chatgpt_login_complete(
     state: State<'_, AppState>,
     session_id: String,
     callback: String,
+    proxy_node_id: Option<String>,
 ) -> Result<ChatGptAccount> {
-    let up = state.chatgpt.complete_login(&session_id, &callback).await?;
+    let (resolved_node_id, proxy_url) = if proxy_node_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        super::accounts::resolve_login_proxy(&state, proxy_node_id, "完成 ChatGPT 授权")?
+    } else {
+        (None, None)
+    };
+    let up = state
+        .chatgpt
+        .complete_login_with_proxy(&session_id, &callback, proxy_url.as_deref())
+        .await?;
+    if resolved_node_id.is_some() {
+        let _ = state.gateway.apply_account_isolation(
+            "chatgpt",
+            up.account.id.as_str(),
+            &up.account.label(),
+            resolved_node_id.as_deref(),
+            true,
+        );
+    }
     activity::info(
         &state.db,
         "chatgpt",
@@ -155,14 +195,105 @@ pub fn chatgpt_login_cancel(state: State<'_, AppState>, session_id: String) -> R
     Ok(())
 }
 
+/// 将多条目批量文本（JSON 数组、容器对象 `{accounts|items|contents|data:[...]}`、NDJSON 或多行文本）
+/// 拆分为独立条目字符串，便于 `"__auto__"` 逐条分配不同代理节点并立即绑定。
+fn split_multi_items(text: &str) -> Option<Vec<String>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
+            if arr.len() > 1 {
+                let items: Vec<String> = arr
+                    .into_iter()
+                    .filter_map(|v| serde_json::to_string(&v).ok())
+                    .collect();
+                if items.len() > 1 {
+                    return Some(items);
+                }
+            }
+        }
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(serde_json::Value::Object(ref map)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            for key in ["accounts", "items", "contents", "data"] {
+                if let Some(serde_json::Value::Array(arr)) = map.get(key) {
+                    if arr.len() > 1 {
+                        let items: Vec<String> = arr
+                            .iter()
+                            .filter_map(|v| serde_json::to_string(v).ok())
+                            .collect();
+                        if items.len() > 1 {
+                            return Some(items);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let values: Vec<serde_json::Value> = serde_json::Deserializer::from_str(trimmed)
+            .into_iter::<serde_json::Value>()
+            .filter_map(|r| r.ok())
+            .collect();
+        if values.len() > 1 {
+            let items: Vec<String> = values
+                .into_iter()
+                .filter_map(|v| serde_json::to_string(&v).ok())
+                .collect();
+            if items.len() > 1 {
+                return Some(items);
+            }
+        }
+        return None;
+    }
+    let lines: Vec<String> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    (lines.len() > 1).then_some(lines)
+}
+
 /// 从本机 Codex CLI 的登录态导入（`$CODEX_HOME/auth.json`，默认 `~/.codex/auth.json`）。
 #[tauri::command]
-pub async fn chatgpt_import_codex_cli(state: State<'_, AppState>) -> Result<ChatGptAccount> {
+pub async fn chatgpt_import_codex_cli(
+    state: State<'_, AppState>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
+) -> Result<ChatGptAccount> {
+    let raw_proxy_node = proxy_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let wants_proxy = raw_proxy_node.is_some();
+    let (resolved_node_id, proxy_url) = if wants_proxy {
+        super::accounts::resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 Codex CLI 账号")?
+    } else {
+        (None, None)
+    };
     let home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| state.home_dir.join(".codex"));
-    let up = state.chatgpt.import_codex_cli(&home).await?;
+    let up = state
+        .chatgpt
+        .import_codex_cli_with_proxy(&home, proxy_url.as_deref())
+        .await?;
+    if resolved_node_id.is_some() || wants_proxy || auto_pin_machine_id == Some(true) {
+        let _ = state.gateway.apply_account_isolation(
+            "chatgpt",
+            up.account.id.as_str(),
+            &up.account.label(),
+            resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+            auto_pin_machine_id.unwrap_or(true),
+        );
+    }
     activity::info(
         &state.db,
         "chatgpt",
@@ -181,8 +312,157 @@ pub async fn chatgpt_import_text(
     state: State<'_, AppState>,
     text: String,
     note: Option<String>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
 ) -> Result<ImportOutcome> {
-    let out = state.chatgpt.import_dump(&text, note.as_deref()).await?;
+    let raw_proxy_node = proxy_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let wants_proxy = raw_proxy_node.is_some();
+    let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+    let auto_pin = auto_pin_machine_id.unwrap_or(true);
+
+    let out = if raw_proxy_node.as_deref() == Some("__auto__") {
+        if let Some(items) = split_multi_items(&text) {
+            let mut combined = ImportOutcome::default();
+            for item in &items {
+                // 逐条解析 `"__auto__"` 代理并在入库后立即绑定，确保批量粘贴均匀分散到不同出口节点。
+                let (resolved_node_id, proxy_url) = super::accounts::resolve_login_proxy(
+                    &state,
+                    raw_proxy_node.clone(),
+                    "导入 ChatGPT 凭证",
+                )?;
+                match state
+                    .chatgpt
+                    .import_text_with_proxy(item, note.as_deref(), proxy_url.as_deref())
+                    .await
+                {
+                    Ok(up) => {
+                        if up.created {
+                            combined.created += 1;
+                        } else {
+                            combined.updated += 1;
+                        }
+                        if should_isolate || resolved_node_id.is_some() {
+                            let _ = state.gateway.apply_account_isolation(
+                                "chatgpt",
+                                up.account.id.as_str(),
+                                &up.account.label(),
+                                resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+                                auto_pin,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        combined.failed += 1;
+                        combined.errors.push(err.message);
+                    }
+                }
+            }
+            if combined.accepted() == 0 {
+                let detail = combined
+                    .errors
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "没有可用的凭证。".into());
+                return Err(AppError::invalid(format!("一个都没导进去。{detail}")).with_hint(
+                    "检查是不是 OAuth 的 auth.json / refresh token；Agent Identity 和 session cookie 进不来。",
+                ));
+            }
+            combined
+        } else {
+            let (resolved_node_id, proxy_url) = super::accounts::resolve_login_proxy(
+                &state,
+                raw_proxy_node.clone(),
+                "导入 ChatGPT 凭证",
+            )?;
+            let before: std::collections::HashMap<String, String> = state
+                .chatgpt
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a.id.as_str().to_string(), a.updated_at))
+                .collect();
+            let out = state
+                .chatgpt
+                .import_dump_with_proxy(&text, note.as_deref(), proxy_url.as_deref())
+                .await?;
+            if should_isolate && out.accepted() > 0 {
+                let node_for_isolation = if out.accepted() > 1 {
+                    Some("__auto__")
+                } else {
+                    resolved_node_id.as_deref()
+                };
+                if let Ok(after) = state.chatgpt.list() {
+                    for acct in after {
+                        let id_str = acct.id.as_str();
+                        let is_touched = match before.get(id_str) {
+                            None => true,
+                            Some(prev_updated) => prev_updated != &acct.updated_at,
+                        };
+                        if is_touched {
+                            let _ = state.gateway.apply_account_isolation(
+                                "chatgpt",
+                                id_str,
+                                &acct.label(),
+                                node_for_isolation,
+                                auto_pin,
+                            );
+                        }
+                    }
+                }
+            }
+            out
+        }
+    } else {
+        let (resolved_node_id, proxy_url) = if wants_proxy {
+            super::accounts::resolve_login_proxy(
+                &state,
+                raw_proxy_node.clone(),
+                "导入 ChatGPT 凭证",
+            )?
+        } else {
+            (None, None)
+        };
+        let before: std::collections::HashMap<String, String> = if should_isolate {
+            state
+                .chatgpt
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a.id.as_str().to_string(), a.updated_at))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+        let out = state
+            .chatgpt
+            .import_dump_with_proxy(&text, note.as_deref(), proxy_url.as_deref())
+            .await?;
+        if should_isolate && out.accepted() > 0 {
+            if let Ok(after) = state.chatgpt.list() {
+                for acct in after {
+                    let id_str = acct.id.as_str();
+                    let is_touched = match before.get(id_str) {
+                        None => true,
+                        Some(prev_updated) => prev_updated != &acct.updated_at,
+                    };
+                    if is_touched {
+                        let _ = state.gateway.apply_account_isolation(
+                            "chatgpt",
+                            id_str,
+                            &acct.label(),
+                            resolved_node_id.as_deref(),
+                            auto_pin,
+                        );
+                    }
+                }
+            }
+        }
+        out
+    };
     activity::info(
         &state.db,
         "chatgpt",
@@ -325,7 +605,11 @@ pub async fn chatgpt_codex_switch(
         format!(
             "已切换本机 Codex 账号（机器码 {}…{}）",
             &out.device_ids.installation_id[..8.min(out.device_ids.installation_id.len())],
-            if out.refreshed_token { "，已刷新 Token" } else { "" }
+            if out.refreshed_token {
+                "，已刷新 Token"
+            } else {
+                ""
+            }
         ),
     );
     Ok(out)
@@ -336,7 +620,12 @@ pub async fn chatgpt_codex_switch(
 pub async fn chatgpt_codex_restore(state: State<'_, AppState>) -> Result<CodexSwitchStatus> {
     let paths = codex_paths(&state)?;
     let st = state.chatgpt.restore_codex_original(&paths).await?;
-    activity::info(&state.db, "chatgpt", None, "已还原切号前的原始 Codex 登录态与机器码");
+    activity::info(
+        &state.db,
+        "chatgpt",
+        None,
+        "已还原切号前的原始 Codex 登录态与机器码",
+    );
     Ok(st)
 }
 

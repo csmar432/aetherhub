@@ -4,9 +4,11 @@
 //! 这里 —— 全在 `crates/nexus-*` 里，那样它们才能被单独测到。
 
 mod commands;
+#[path = "commands/providers.rs"]
+mod providers_commands;
 mod state;
 
-use nexus_store::activity;
+use aetherhub_store::activity;
 use state::AppState;
 use tauri::{Emitter, Manager, State};
 
@@ -153,14 +155,14 @@ fn register_macos_kiro_scheme() {
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
     let scheme = CFString::new("kiro");
-    let bundle_id = CFString::new("com.roviix.nexus");
+    let bundle_id = CFString::new("com.aetherhub.app");
     unsafe {
         let res = LSSetDefaultHandlerForURLScheme(
             scheme.as_concrete_TypeRef(),
             bundle_id.as_concrete_TypeRef(),
         );
         if res == 0 {
-            tracing::info!("已将 com.roviix.nexus 注册为 kiro:// 默认处理程序");
+            tracing::info!("已将 com.aetherhub.app 注册为 kiro:// 默认处理程序");
         } else {
             tracing::warn!(res, "注册 kiro:// 默认处理程序返回非零");
         }
@@ -182,7 +184,7 @@ pub fn run() {
                 .targets([
                     tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
                     tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
-                        file_name: Some("nexus".into()),
+                        file_name: Some("aetherhub".into()),
                     }),
                 ])
                 .build(),
@@ -203,12 +205,17 @@ pub fn run() {
             }
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
-            migrate_legacy_nexus_data(&data_dir);
-            // 备份与导出住在用户目录下的 `~/.roviix`，不在应用数据目录里：卸载应用、
-            // 换机器搬家时它得还在（ARCHITECTURE §1.1）。
-            let roviix_dir = app.path().home_dir()?.join(".roviix");
+            migrate_legacy_data(&data_dir);
+            // 备份与导出住在用户目录下的 `~/.aetherhub`，不在应用数据目录里：卸载应用、
+            // 换机器搬家时它得还在（同时无损兼容继承旧版 `~/.roviix`）。
+            let home_dir = app.path().home_dir()?;
+            let user_data_dir = home_dir.join(".aetherhub");
+            let legacy_roviix_dir = home_dir.join(".roviix");
+            if !user_data_dir.exists() && legacy_roviix_dir.exists() {
+                copy_dir_missing(&legacy_roviix_dir, &user_data_dir);
+            }
 
-            let state = AppState::build(&data_dir, &roviix_dir).map_err(|err| {
+            let state = AppState::build(&data_dir, &user_data_dir).map_err(|err| {
                 // 走到这里说明连本地库都开不起来，应用没法工作。把原因说清楚再退出，
                 // 比给一个空白窗口强。
                 tracing::error!(%err, "初始化失败");
@@ -219,19 +226,18 @@ pub fn run() {
             activity::info(&state.db, "app", None, "应用已启动");
 
             let initial_proxy = state.gateway.settings().proxy_url;
-            nexus_playground::set_outbound_proxy(initial_proxy.clone());
-            nexus_grokbot::set_outbound_proxy(initial_proxy);
+            aetherhub_playground::set_outbound_proxy(initial_proxy);
 
             // 网关默认关着；只有用户在设置里开了「随应用启动」才自动起。
             let gateway = state.gateway.clone();
+            let gateway_keepalive = state.gateway.clone();
             let autostart = gateway.settings().autostart;
-            // 隧道不是「可选的自动启动」，是**必须跟着应用起**：远程 bundle 里的端点改道是写进
-            // 文件的，隧道一断远程就只剩 ECONNREFUSED，而且那一侧看不出原因。见
-            // `RemoteSandHub::restore_tunnels`。
-            let sand_remote = state.sand_remote.clone();
-            let db = state.db.clone();
             let mesh = state.mesh.clone();
             app.manage(state);
+            // 启动全渠道后台保活守护（即使尚未开启 HTTP 网关也会守护已启用账号，临期才静默续期）
+            tauri::async_runtime::spawn(async move {
+                gateway_keepalive.start_keepalive_daemon();
+            });
             if autostart {
                 tauri::async_runtime::spawn(async move {
                     if let Err(err) = gateway.start().await {
@@ -242,11 +248,6 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 mesh.ensure_worker_started().await;
             });
-            tauri::async_runtime::spawn(async move {
-                for host in sand_remote.restore_tunnels().await {
-                    activity::info(&db, "sand", None, format!("已恢复到 {host} 的隧道"));
-                }
-            });
 
             #[cfg(target_os = "macos")]
             register_macos_kiro_scheme();
@@ -256,7 +257,8 @@ pub fn run() {
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
                     let raw = url.as_str();
-                    tracing::info!(%raw, "收到 DeepLink 回调");
+                    let safe_log = raw.split('?').next().unwrap_or(raw);
+                    tracing::info!(url = %safe_log, "收到 DeepLink 回调");
                     if raw.starts_with("kiro://")
                         && (raw.contains("code=") || raw.contains("authenticate-success"))
                     {
@@ -278,7 +280,7 @@ pub fn run() {
                                     );
                                     let _ = handle.emit(
                                         commands::events::KIRO_LOGIN,
-                                        nexus_kiro::LoginState::Succeeded {
+                                        aetherhub_kiro::LoginState::Succeeded {
                                             session_id: String::new(),
                                             account: Box::new(up.account.clone()),
                                             created: up.created,
@@ -289,7 +291,7 @@ pub fn run() {
                                     tracing::warn!(%err, "Kiro 深度链接换票失败");
                                     let _ = handle.emit(
                                         commands::events::KIRO_LOGIN,
-                                        nexus_kiro::LoginState::Failed {
+                                        aetherhub_kiro::LoginState::Failed {
                                             session_id: String::new(),
                                             message: err.message,
                                             hint: err.hint,
@@ -359,15 +361,7 @@ pub fn run() {
             commands::backup::backup_restore,
             commands::backup::backup_remove,
             commands::backup::backup_reveal,
-            // Sand 补丁
-            commands::sand::sand_release,
-            commands::sand::sand_status,
-            commands::sand::sand_install,
-            commands::sand::sand_uninstall,
-            commands::sand::sand_backups,
-            commands::sand::sand_remove_backup,
-            commands::sand::sand_restore_backup,
-            // CRSR 补丁（原生 Agent 面板走 crsr_ API Key；和 Sand 互斥）
+            // CRSR 补丁（原生 Agent 面板走 crsr_ API Key）
             commands::crsr::crsr_status,
             commands::crsr::crsr_install,
             commands::crsr::crsr_uninstall,
@@ -383,38 +377,12 @@ pub fn run() {
             commands::crsr::cursor_direct_launch,
             commands::crsr::cursor_direct_launch_remote,
             commands::crsr::cursor_direct_detach,
-            // Grok Bot 桥（Sand / 网关按需借额度；不是账号管理）
-            commands::grokbot::grokbot_status,
-            commands::grokbot::grokbot_launch,
-            commands::grokbot::grokbot_identify,
-            commands::grokbot::grokbot_import_active_account,
-            commands::grokbot::grokbot_relay_refresh,
-            commands::grokbot::grokbot_relay_clear,
-            commands::grokbot::grokbot_mint_direct,
-            commands::grokbot::grokbot_mint_for_account,
-            commands::grokbot::grokbot_switch_client,
-            commands::grokbot::grokbot_renew_direct,
-            commands::grokbot::grokbot_clear_direct,
-            commands::grokbot::grokbot_forget,
-            commands::grokbot::grokbot_cua_probe_get,
-            commands::grokbot::grokbot_cua_probe,
-            // 远程 Sand
-            commands::sand_remote::sand_remote_overview,
-            commands::sand_remote::sand_remote_hosts,
-            commands::sand_remote::sand_remote_add_host,
-            commands::sand_remote::sand_remote_remove_host,
-            commands::sand_remote::sand_remote_update_host,
-            commands::sand_remote::sand_remote_install,
-            commands::sand_remote::sand_remote_probe,
-            commands::sand_remote::sand_remote_uninstall,
-            commands::sand_remote::sand_remote_tunnel_start,
-            commands::sand_remote::sand_remote_tunnel_stop,
-            commands::sand_remote::sand_remote_tunnel_status,
             // 本地网关
             commands::gateway::gateway_status,
             commands::gateway::gateway_usage,
             commands::gateway::gateway_recent_usage,
             commands::gateway::gateway_models,
+            commands::gateway::gateway_refresh_all_catalogs,
             commands::gateway::gateway_try,
             commands::gateway::gateway_start,
             commands::gateway::gateway_stop,
@@ -426,7 +394,21 @@ pub fn run() {
             commands::gateway::gateway_model_routing_matrix,
             commands::gateway::pool_workbuddy_batch_import,
             commands::gateway::pool_doubao_batch_import,
+            commands::gateway::doubao_probe_local,
+            commands::gateway::doubao_qr_start,
+            commands::gateway::doubao_qr_poll,
+            commands::gateway::doubao_qr_cancel,
+            commands::gateway::doubao_sms_send,
+            commands::gateway::doubao_sms_login,
+            commands::gateway::gateway_account_auto_pin_machine_ids,
+            commands::gateway::gateway_apply_account_isolation,
+            commands::gateway::pool_builtin_batch_import,
+            commands::gateway::local_clients_scan,
+            commands::gateway::local_client_import,
             commands::gateway::pool_preset_batch_import,
+            commands::gateway::gateway_pool_overview,
+            commands::gateway::gateway_pool_set_members,
+            commands::gateway::gateway_pool_toggle_account,
             commands::gateway::gateway_probe_exit_ip,
             commands::gateway::gateway_enroll,
             commands::gateway::gateway_unenroll,
@@ -455,15 +437,37 @@ pub fn run() {
             commands::gateway::gateway_sub_key_statement,
             commands::gateway::gateway_mint_cursor_jwt,
             commands::gateway::gateway_local_ips,
+            commands::gateway::bundle_inspect,
             commands::gateway::bundle_import,
             commands::gateway::bundle_export,
+            commands::gateway::keepalive_status,
+            commands::gateway::keepalive_set_config,
+            commands::gateway::keepalive_set_channel_config,
+            commands::gateway::keepalive_reset_circuit,
+            commands::gateway::keepalive_run_now,
+            commands::daily_tasks::keepalive_run_daily_now,
+            commands::daily_tasks::keepalive_daily_ledger,
+            commands::daily_tasks::keepalive_set_daily_config,
             commands::gateway::gateway_proxy_nodes_list,
             commands::gateway::gateway_proxy_node_upsert,
             commands::gateway::gateway_proxy_node_delete,
             commands::gateway::gateway_account_proxy_bindings_list,
             commands::gateway::gateway_account_proxy_bind,
             commands::gateway::gateway_account_proxy_auto_assign,
-            // 订阅通道的账号（ChatGPT / Grok / Kiro）：号在各自的表，接力队在网关里按通道分
+            commands::clash_nodes::gateway_clash_verge_detect,
+            commands::clash_nodes::gateway_clash_verge_import_nodes,
+            commands::clash_nodes::gateway_clash_verge_apply_listeners,
+            commands::clash_nodes::gateway_clash_verge_rollback_listeners,
+            commands::clash_nodes::gateway_proxy_nodes_evaluate,
+            commands::clash_nodes::gateway_account_proxy_smart_assign,
+            commands::clash_nodes::gateway_account_priority_profiles,
+            commands::webview_login::webview_login_start,
+            commands::webview_login::webview_login_status,
+            commands::webview_login::webview_login_cancel,
+            commands::webview_login::kimicode_oauth_start,
+            commands::webview_login::kimicode_oauth_poll,
+            commands::webview_login::kimicode_oauth_cancel,
+            // 订阅通道的账号（ChatGPT / Kiro）：号在各自的表，接力队在网关里按通道分
             commands::chatgpt::chatgpt_list,
             commands::chatgpt::chatgpt_models,
             commands::chatgpt::chatgpt_refresh_models,
@@ -481,19 +485,6 @@ pub fn run() {
             commands::chatgpt::chatgpt_codex_device_ids,
             commands::chatgpt::chatgpt_codex_switch,
             commands::chatgpt::chatgpt_codex_restore,
-            commands::grok::grok_list,
-            commands::grok::grok_login_start,
-            commands::grok::grok_login_cancel,
-            commands::grok::grok_import_cli,
-            commands::grok::grok_import_text,
-            commands::grok::grok_add_api_key,
-            commands::grok::grok_remove,
-            commands::grok::grok_set_enabled,
-            commands::grok::grok_set_note,
-            commands::grok::grok_refresh_quota,
-            commands::grok::grok_set_media_override,
-            commands::grok::grok_models,
-            commands::grok::grok_refresh_models,
             commands::kiro::kiro_list,
             commands::kiro::kiro_login_start,
             commands::kiro::kiro_login_cancel,
@@ -515,6 +506,7 @@ pub fn run() {
             commands::zcode::zcode_remove,
             commands::zcode::zcode_set_enabled,
             commands::zcode::zcode_set_note,
+            commands::zcode::zcode_refresh_quota,
             commands::qoder::qoder_list,
             commands::qoder::qoder_import_text,
             commands::qoder::qoder_remove,
@@ -543,11 +535,6 @@ pub fn run() {
             commands::antigravity::antigravity_set_note,
             commands::antigravity::antigravity_active_client,
             commands::antigravity::antigravity_switch_to_client,
-            commands::gemini_web::gemini_web_list,
-            commands::gemini_web::gemini_web_import,
-            commands::gemini_web::gemini_web_remove,
-            commands::gemini_web::gemini_web_set_enabled,
-            commands::gemini_web::gemini_web_set_note,
             // 一键接入（改客户端配置文件）
             commands::connect::connect_inspect,
             commands::connect::connect_inspect_all,
@@ -560,7 +547,17 @@ pub fn run() {
             commands::key_providers::key_providers_delete,
             commands::key_providers::key_providers_reveal,
             commands::key_providers::key_providers_models,
+            commands::key_providers::key_providers_sync_models,
             commands::key_providers::key_providers_ping,
+            // 供应商出口形态切换与内置号池原生登录（WorkBuddy/Trae + Loomy + 商汤小浣熊）
+            providers_commands::provider_set_client_surface,
+            providers_commands::provider_client_surfaces,
+            providers_commands::loomy_sms_send,
+            providers_commands::loomy_sms_verify,
+            providers_commands::loomy_wechat_qr_start,
+            providers_commands::loomy_wechat_qr_poll,
+            providers_commands::raccoon_qr_start,
+            providers_commands::raccoon_qr_poll,
             // 权限预检
             commands::perms::perms_check,
             commands::perms::perms_request,
@@ -597,8 +594,8 @@ pub fn run() {
             commands::mesh::mesh_update_host_channel,
             commands::mesh::mesh_update_device_name,
         ])
-        // 游乐场生成的图片按 id 经这个协议给 WebView：`nexus-image://localhost/<id>`
-        // （Windows 上是 `http://nexus-image.localhost/<id>`，前端用 `convertFileSrc(id, "nexus-image")`
+        // 游乐场生成的图片按 id 经这个协议给 WebView：`aetherhub-image://localhost/<id>`
+        // （Windows 上是 `http://aetherhub-image.localhost/<id>`，前端用 `convertFileSrc(id, "aetherhub-image")`
         // 拼，两种形态路径都是 `/<id>`）。只认库里登记过的 id，不接受任何路径——前端从头到尾
         // 不知道文件在哪，也就没有「让 WebView 读任意文件」这条口子。
         //
@@ -606,7 +603,7 @@ pub fn run() {
         // 协议处理器（`webView:startURLSchemeTask:`），同步版本就地跑闭包，等于让每张图的
         // 查库 + 整文件读盘都发生在 UI 线程上；碰上别的线程正握着库锁，界面会跟着一起等。
         // 这里只在主线程上收请求，活儿交给阻塞线程池，读完再 respond（ARCHITECTURE §3.3）。
-        .register_asynchronous_uri_scheme_protocol("nexus-image", |ctx, request, responder| {
+        .register_asynchronous_uri_scheme_protocol("aetherhub-image", |ctx, request, responder| {
             let id = percent_decode(request.uri().path().trim_start_matches('/'));
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -634,28 +631,54 @@ pub fn run() {
                 responder.respond(response);
             });
         })
-        .build(tauri::generate_context!())
-        .expect("启动 AetherHub 失败")
-        .run(|app, event| {
-            // 隧道是我们唯一会留在系统里的子进程；应用退出时显式收掉，别让一条 ssh 挂在那儿
-            // 占着远程端口。`kill_on_drop` 是兜底，不是主路径。
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                if let Some(state) = app.try_state::<AppState>() {
-                    let hub = state.sand_remote.clone();
-                    tauri::async_runtime::block_on(hub.shutdown());
-                }
-            }
-        });
+        .run(tauri::generate_context!())
+        .expect("启动 AetherHub 失败");
 }
 
-/// 从旧版 Nexus（`com.roviix.nexus`）无损迁移账号库与凭证至 AetherHub（`com.aetherhub.app`）。
+/// 无损复制目录树中尚不存在的文件（用于旧目录平滑继承）。
+fn copy_dir_missing(src: &std::path::Path, dst: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_missing(&from, &to);
+        } else if from.is_file() && !to.exists() {
+            let _ = std::fs::copy(&from, &to);
+        }
+    }
+}
+
+/// 从旧版（`com.roviix.nexus/nexus.db` 或当前目录旧名 `nexus.db`）无损迁移账号库至 `aetherhub.db`。
 ///
-/// 仅在目标目录尚无 `nexus.db` 且旧目录存在 `nexus.db` 时执行只读复制，
-/// 原 `com.roviix.nexus` 目录保持原封不动，确保 100% 零丢失且随时可回退。
-fn migrate_legacy_nexus_data(target_dir: &std::path::Path) {
-    if target_dir.join("nexus.db").exists() {
+/// 仅在目标目录尚无 `aetherhub.db` 时执行只读复制，旧库原封不动留存作安全备份，100% 零丢失。
+fn migrate_legacy_data(target_dir: &std::path::Path) {
+    let target_db = target_dir.join("aetherhub.db");
+    if target_db.exists() {
         return;
     }
+    // 1. 当前 com.aetherhub.app 目录已有旧名 nexus.db -> 平滑复制为 aetherhub.db（含 -wal/-shm）
+    let local_legacy = target_dir.join("nexus.db");
+    if local_legacy.exists() {
+        tracing::info!(
+            from = %local_legacy.display(),
+            to = %target_db.display(),
+            "检测到旧名 nexus.db，正在无损迁移为 aetherhub.db"
+        );
+        let _ = std::fs::copy(&local_legacy, &target_db);
+        for suffix in ["-wal", "-shm"] {
+            let src_side = target_dir.join(format!("nexus.db{suffix}"));
+            let dst_side = target_dir.join(format!("aetherhub.db{suffix}"));
+            if src_side.exists() && !dst_side.exists() {
+                let _ = std::fs::copy(&src_side, &dst_side);
+            }
+        }
+        return;
+    }
+    // 2. 否则回退检查旧包名 com.roviix.nexus
     let Some(parent) = target_dir.parent() else {
         return;
     };
@@ -663,27 +686,23 @@ fn migrate_legacy_nexus_data(target_dir: &std::path::Path) {
     if legacy_dir == target_dir || !legacy_dir.join("nexus.db").exists() {
         return;
     }
-    fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
-        let Ok(entries) = std::fs::read_dir(src) else {
-            return;
-        };
-        let _ = std::fs::create_dir_all(dst);
-        for entry in entries.flatten() {
-            let from = entry.path();
-            let to = dst.join(entry.file_name());
-            if from.is_dir() {
-                copy_tree(&from, &to);
-            } else if from.is_file() && !to.exists() {
-                let _ = std::fs::copy(&from, &to);
-            }
-        }
-    }
     tracing::info!(
         from = %legacy_dir.display(),
         to = %target_dir.display(),
-        "检测到旧版 Nexus 数据目录，正在无损继承账号库与网关配置至 AetherHub"
+        "检测到旧版数据目录，正在无损继承账号库与网关配置至 AetherHub"
     );
-    copy_tree(&legacy_dir, target_dir);
+    copy_dir_missing(&legacy_dir, target_dir);
+    let copied_legacy = target_dir.join("nexus.db");
+    if copied_legacy.exists() && !target_db.exists() {
+        let _ = std::fs::copy(&copied_legacy, &target_db);
+        for suffix in ["-wal", "-shm"] {
+            let src_side = target_dir.join(format!("nexus.db{suffix}"));
+            let dst_side = target_dir.join(format!("aetherhub.db{suffix}"));
+            if src_side.exists() && !dst_side.exists() {
+                let _ = std::fs::copy(&src_side, &dst_side);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

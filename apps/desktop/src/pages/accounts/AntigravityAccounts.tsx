@@ -33,8 +33,8 @@ export function AntigravityAccounts(_props: { tabs: ReactNode; onGo: (r: Route) 
   });
   const [activeClient, setActiveClient] = useState<AntigravityActiveInfo | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  /** 添加弹窗。`reauth`：从卡上 / 抽屉里的「授权」打开的。 */
-  const [adding, setAdding] = useState<{ reauth: boolean } | null>(null);
+  /** 添加弹窗。`reauth`：从卡上 / 抽屉里的「授权」打开的；`reauthAccount` 用于预填已绑定代理节点。 */
+  const [adding, setAdding] = useState<{ reauth: boolean; reauthAccount?: DeviceAccount | null } | null>(null);
 
   const reloadClient = useCallback(async () => {
     try {
@@ -60,7 +60,8 @@ export function AntigravityAccounts(_props: { tabs: ReactNode; onGo: (r: Route) 
   );
 
   const selected = page.all.find((a) => a.id === selectedId) ?? null;
-  const openAdd = (reauth: boolean) => setAdding({ reauth });
+  const openAdd = (reauth: boolean, reauthAccount?: DeviceAccount | null) =>
+    setAdding({ reauth, reauthAccount: reauthAccount ?? null });
 
   return (
     <>
@@ -81,7 +82,7 @@ export function AntigravityAccounts(_props: { tabs: ReactNode; onGo: (r: Route) 
               void reloadClient();
             }}
             onRefresh={() => void page.refreshOne(a)}
-            onRelogin={() => openAdd(true)}
+            onRelogin={() => openAdd(true, a)}
           />
         )}
       </DeviceList>
@@ -93,8 +94,9 @@ export function AntigravityAccounts(_props: { tabs: ReactNode; onGo: (r: Route) 
             prefix: ANTIGRAVITY.labelPrefix,
             onClose: () => setSelectedId(null),
             onRelogin: () => {
+              const target = selected;
               setSelectedId(null);
-              openAdd(true);
+              openAdd(true, target);
             },
           })}
           clientActive={isClientActive(selected)}
@@ -106,10 +108,12 @@ export function AntigravityAccounts(_props: { tabs: ReactNode; onGo: (r: Route) 
 
       {adding ? (
         <AddModal
+          key={adding.reauthAccount?.id ?? (adding.reauth ? "reauth" : "add")}
           spec={ANTIGRAVITY}
           status={page.status}
           known={page.all.map((a) => a.id)}
           reauth={adding.reauth}
+          reauthAccount={adding.reauthAccount ?? null}
           onClose={() => setAdding(null)}
           onAdded={async (result) => {
             setAdding(null);

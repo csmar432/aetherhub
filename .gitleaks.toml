@@ -19,7 +19,7 @@ useDefault = true
 # 长度卡在 24：真的那种是 `crsr_` 加一长串随机；夹具用的 `crsr_abc123DEF` 只有 9 位，
 # 落在这条规则之外，不需要靠 allowlist 去救。
 [[rules]]
-id = "nexus-crsr-user-api-key"
+id = "aetherhub-crsr-user-api-key"
 description = "Cursor User API Key（crsr_）"
 regex = '''crsr_[A-Za-z0-9]{24,}'''
 keywords = ["crsr_"]

@@ -441,8 +441,9 @@ describe("accountProblem", () => {
     });
     expect(accountProblem({ availability: "logged_out" })).toEqual({ tone: "warn", label: "掉登录" });
     expect(accountProblem({ availability: "api_key" })).toEqual({ tone: "warn", label: "仅 API Key" });
-    // 仅会话此刻能用，不算问题；到期那件事抽屉里另有一行。
-    expect(accountProblem({ availability: "session" })).toBeNull();
+    // IDE 会话与网页会话此刻均可用，不算问题；到期那件事抽屉里另有一行。
+    expect(accountProblem({ availability: "ide_session" })).toBeNull();
+    expect(accountProblem({ availability: "web_session" })).toBeNull();
   });
 
   it("surfaces a blocked or exhausted Bot channel", () => {

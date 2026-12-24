@@ -26,7 +26,7 @@ Nexus 在 `127.0.0.1` 上起一个网关，用用户**自己的** Cursor / ChatG
 
 ### 1.2 边界：不做什么
 
-- **不改 Cursor 的字节**——除了 `nexus-sand` 与 `nexus-crsr`。网关、切号、账号池对 Cursor 本体
+- **不改 Cursor 的字节**——除了 `aetherhub-sand` 与 `aetherhub-crsr`。网关、切号、账号池对 Cursor 本体
   只读不写，Cursor 升级它们照样能用。这两条补丁通道是这条规则仅有的、有意的例外，它们改的是
   Cursor 的**代码**而不是**数据**，所以必须追着 Cursor 版本跑（见 §7.3 / §7.4 与
   [SAND.md](./SAND.md) / [CRSR.md](./CRSR.md)）。
@@ -36,8 +36,8 @@ Nexus 在 `127.0.0.1` 上起一个网关，用用户**自己的** Cursor / ChatG
 - **不做 Linux**。不是不能，是 Tauri 在 Linux 上绑 WebKitGTK，双平台 CI 已经够重了。
   CI 里的 Linux job 只跑 lint 与测试，不出包。
 
-`nexus-gateway` 与 `nexus-sand` 都是对更早一版「不做本地网关 / 不做 sand 补丁」的**有意反转**，
-两个 crate 的模块注释里各写了一遍理由；`nexus-crsr` 沿用 Sand 那次反转的结论。反转的前提是
+`aetherhub-gateway` 与 `aetherhub-sand` 都是对更早一版「不做本地网关 / 不做 sand 补丁」的**有意反转**，
+两个 crate 的模块注释里各写了一遍理由；`aetherhub-crsr` 沿用 Sand 那次反转的结论。反转的前提是
 它们能被整体拆卸（§3.4）。
 
 ---
@@ -94,7 +94,7 @@ Rust 侧只要一个 `reqwest`。
 
 ### R1 · 切号与账号池互不依赖
 
-`nexus-switcher` 不 `use nexus_accounts`，反之亦然。**这条约束由 Cargo 依赖图强制执行**，
+`aetherhub-switcher` 不 `use aetherhub_accounts`，反之亦然。**这条约束由 Cargo 依赖图强制执行**，
 不是靠自觉——两个 crate 的 `Cargo.toml` 里各写了一行注释说明这件事。
 
 理由是产品层面的：切号本是「我要登进 IDE 的那几个号」，账号池是「我托管了凭证的所有号」，
@@ -118,35 +118,35 @@ Rust 侧只要一个 `reqwest`。
 │          │          │   zcode  │          │           │           │
 │          │          │          │sand crsr │           │           │
 ├──────────┴────┬─────┴──────────┴──────────┴──────────┴───────────┤
-│ nexus-cursor  │  nexus-store（SQLite：数据 + 秘密 + 迁移）         │  基础能力
+│ aetherhub-cursor  │  aetherhub-store（SQLite：数据 + 秘密 + 迁移）         │  基础能力
 ├───────────────┴──────────────────────────────────────────────────┤
-│  nexus-core   领域类型 / 错误 / id / 时间 / 机器码（无 IO）         │
+│  aetherhub-core   领域类型 / 错误 / id / 时间 / 机器码（无 IO）         │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
 **依赖只能向下。** 业务 crate 之间原则上零依赖；例外都是显式的、单向的，且写在 `Cargo.toml` 的
-注释里（比如 `nexus-gateway` 要从 `nexus-accounts` / `nexus-chatgpt` 取号，`nexus-playground`
-借 `nexus_gateway::playground` 解 SSE 而不是写第二份解析器）。
+注释里（比如 `aetherhub-gateway` 要从 `aetherhub-accounts` / `aetherhub-chatgpt` 取号，`aetherhub-playground`
+借 `aetherhub_gateway::playground` 解 SSE 而不是写第二份解析器）。
 
 ### 3.2 crate 职责
 
 | crate | 管什么 |
 |---|---|
-| `nexus-core` | `Email`、`AccountId`、`MachineProfile`、`AppError`、`Clock`、`Secret`。纯类型，无 IO。 |
-| `nexus-store` | SQLite 连接池、迁移、`SecretStore`、活动日志、设置、整库备份。 |
-| `nexus-cursor` | 定位 Cursor 安装、读写 `state.vscdb` 与 `storage.json`、退出与启动进程。 |
-| `nexus-switcher` | 切号本、auth 备份、切号编排（热切 / 冷切）。 |
-| `nexus-accounts` | Cursor 账号池：OAuth、刷 token、拉用量、导入导出。 |
-| `nexus-chatgpt` | ChatGPT 订阅号：登录、刷 token、Codex 后端协议。 |
-| `nexus-grok` / `nexus-kiro` | 对应平台的账号、OAuth、协议、额度。 |
-| `nexus-zcode` | ZCode（智谱 GLM 编码套餐）账号。没有 OAuth 也没有刷新——凭证从官方客户端的加密 JSON 导入，失效就重新导。 |
-| `nexus-qoder` | Qoder 账号与聊天协议：PAT 换短命 job token，COSY 签名直连国际版 / 国内版网关，不经过 `qodercli`。 |
-| `nexus-grokbot` | Grok Bot 额度凭证的获取与维护。 |
-| `nexus-gateway` | 本地网关：方言口、通道注册表、额度接力、供应商通道、按客户端路由、账本与最近请求。 |
-| `nexus-playground` | 游乐场的线程 / 消息 / 图片 / 视频存储与编排。 |
-| `nexus-connect` | 一键接入：改 Claude Code / Codex / OpenCode / Grok CLI 的配置文件。 |
-| `nexus-sand` | Sand 补丁引擎（本机 + 远程 SSH）。 |
-| `nexus-crsr` | CRSR 补丁：原生 Agent 面板改用 `crsr_` API Key 兑的票据。复用 sand 的安装器骨架。 |
+| `aetherhub-core` | `Email`、`AccountId`、`MachineProfile`、`AppError`、`Clock`、`Secret`。纯类型，无 IO。 |
+| `aetherhub-store` | SQLite 连接池、迁移、`SecretStore`、活动日志、设置、整库备份。 |
+| `aetherhub-cursor` | 定位 Cursor 安装、读写 `state.vscdb` 与 `storage.json`、退出与启动进程。 |
+| `aetherhub-switcher` | 切号本、auth 备份、切号编排（热切 / 冷切）。 |
+| `aetherhub-accounts` | Cursor 账号池：OAuth、刷 token、拉用量、导入导出。 |
+| `aetherhub-chatgpt` | ChatGPT 订阅号：登录、刷 token、Codex 后端协议。 |
+| `aetherhub-kiro` | Kiro（AWS）平台的账号、OAuth、协议与额度。 |
+| `aetherhub-zcode` | ZCode（智谱 GLM 编码套餐）账号。没有 OAuth 也没有刷新——凭证从官方客户端的加密 JSON 导入，失效就重新导。 |
+| `aetherhub-qoder` | Qoder 账号与聊天协议：PAT 换短命 job token，COSY 签名直连国际版 / 国内版网关，不经过 `qodercli`。 |
+| `aetherhub-grokbot` | Grok Bot 额度凭证的获取与维护。 |
+| `aetherhub-gateway` | 本地网关：方言口、通道注册表、额度接力、供应商通道、按客户端路由、账本与最近请求。 |
+| `aetherhub-playground` | 游乐场的线程 / 消息 / 图片 / 视频存储与编排。 |
+| `aetherhub-connect` | 一键接入：改 Claude Code / Codex / OpenCode / Grok CLI 的配置文件。 |
+| `aetherhub-sand` | Sand 补丁引擎（本机 + 远程 SSH）。 |
+| `aetherhub-crsr` | CRSR 补丁：原生 Agent 面板改用 `crsr_` API Key 兑的票据。复用 sand 的安装器骨架。 |
 
 ### 3.3 IPC 约定
 
@@ -163,10 +163,10 @@ Rust 侧只要一个 `reqwest`。
 
 ### 3.4 可拆卸的边界
 
-`nexus-gateway`、`nexus-sand` 与 `nexus-crsr` 是要跟着第三方协议 / bundle 变化的模块，也就是
+`aetherhub-gateway`、`aetherhub-sand` 与 `aetherhub-crsr` 是要跟着第三方协议 / bundle 变化的模块，也就是
 **会定期坏掉**的那几个。它们因此被要求：
 
-1. 只向下依赖，不改任何现有 crate（`nexus-crsr` → `nexus-sand` 是一条显式的单向复用）；
+1. 只向下依赖，不改任何现有 crate（`aetherhub-crsr` → `aetherhub-sand` 是一条显式的单向复用）；
 2. 默认关闭，用户不开就完全不起作用；
 3. 坏了只影响自己——网关挂了，切号与账号池照常；补丁失配了，拒装而不是装坏。
 
@@ -203,7 +203,7 @@ Rust 侧只要一个 `reqwest`。
 - **热切之后要补写展示键。** 深链那条路只写 token 和订阅档，**不碰** `cachedEmail` /
   `cachedSignUpType` / `cachedScopedProfile`；而 Cursor 读邮箱的函数是「缓存有就直接返回、
   不问服务端」，这几把键只在 logout 时才清。结果是 token 已经换了号、菜单里还是旧号的名字，
-  **而且不会自愈**。修法：确认 token 落盘后，按目标号把 `nexus_cursor::DISPLAY_KEYS` 写一遍，
+  **而且不会自愈**。修法：确认 token 落盘后，按目标号把 `aetherhub_cursor::DISPLAY_KEYS` 写一遍，
   目标号没有的键要**删掉**（Cursor 命中 miss 会自己重拉）。Cursor 在跑时写这几把键是安全的，
   它内存里没有副本。
 - **清旧与写新在同一个事务里**（冷切）。任何时刻进程被杀，库要么是切换前、要么是切换后，
@@ -308,7 +308,7 @@ Cursor 续过一次的正常号。
 用量从各平台自己的接口拉。Cursor 这边是 dashboard 系列接口，四个桶（Bot / 总量 / Auto / API）
 加两个重置时间（Bot 周额与月账期），两个都显示。
 
-**自动配置：入库之后那五步**（`nexus_accounts::provision`）。日常是「邮箱 + 一把 access token」
+**自动配置：入库之后那五步**（`aetherhub_accounts::provision`）。日常是「邮箱 + 一把 access token」
 批量粘进来，而那样的号刚进库还不能派出去——token 是 `type=web`（切号会掉登录）、没有保命的
 `crsr_`、按需没开、数据保留没同意、用量是空的。这几件事过去每个号手点一遍，现在是一条流水线：
 
@@ -525,7 +525,7 @@ Cursor 是这套规则里有意保留的**墓碑通道**：`cursor/…`、保存
 
 对外部标准客户端（`/v1/chat/completions`、`/v1/messages`、`/v1/responses`），`cursor/*` 文字推理通道保持平台级 503 停用——官方 `InferenceService/Stream` 退役后，不再把 Cursor 账号裸反代为通用 OpenAI/Anthropic Chat API（仅保留 `AgentService/RunGenerateImage` 图片生成接口），彻底规避第三方客户端系统提示词指纹与风控封号。
 
-而对 **Cursor IDE 原生客户端**，网关通过官方命令行参数 `--test-backend-url` 零字节补丁接管 Connect-RPC 控制面与数据面（`crates/nexus-gateway/src/cursor/`）：
+而对 **Cursor IDE 原生客户端**，网关通过官方命令行参数 `--test-backend-url` 零字节补丁接管 Connect-RPC 控制面与数据面（`crates/aetherhub-gateway/src/cursor/`）：
 
 1. **控制面重写（`control_plane`）**：拦截 `GetServerConfig` 将 `agent_url_config` 钉回本地或云端网关地址，拦截 `BootstrapStatsig` 关闭 `agent_use_local_loop` 保证双端协议一致。
 2. **Target 1 · Cursor → Cursor 原生直通（`native_relay`）**：官方模型及 `@Codebase` 索引、`⌘K`、FastApply、Tab 补全等辅助 RPC 自动从本地 `RelayLane` 号池（或远端 Noise E2EE Mesh 节点）取号，统一归一化 `x-cursor-checksum`、`x-client-key`、`x-session-id` 及客户端 OS/时区环境指纹，支持会话粘性与首帧前自动故障切换。
@@ -627,7 +627,7 @@ Claude Code 能「改了就生效」靠的是四档别名：配置里写的是�
 ### 7.1 一键接入
 
 接入页原来只给「复制」，让用户把一段 JSON / TOML 抄回自己的配置文件。应用明明就在这台机器上、
-拿得到那些文件，让人手抄是把最容易错的一步留给了人。`nexus-connect` 替他改，规矩是：
+拿得到那些文件，让人手抄是把最容易错的一步留给了人。`aetherhub-connect` 替他改，规矩是：
 
 - **只动我们那几个键**，其余一字不改；文件本来就坏的（不是合法 JSON / TOML）**拒绝改**，
   让人自己去看；
@@ -658,7 +658,7 @@ Claude Code 能「改了就生效」靠的是四档别名：配置里写的是�
 应用内的多轮对话 + 生图 / 生视频工作台，打的是**和客户端完全相同的地址、钥匙与链路**。
 它的用处不是「再做一个聊天界面」，是验证这条链路此刻通不通、这个号还能不能用、这个模型输出什么样。
 
-会话、消息、图片、视频都落本地。视频和图共用一张表与 `nexus-image://` 协议口，靠 MIME 区分。
+会话、消息、图片、视频都落本地。视频和图共用一张表与 `aetherhub-image://` 协议口，靠 MIME 区分。
 
 ### 7.3 Sand 补丁
 
@@ -669,7 +669,7 @@ Claude Code 能「改了就生效」靠的是四档别名：配置里写的是�
 Agent 面板由谁付账，一个问题三个答案。盘上装着哪一档一眼可见，选哪一档只看那一档。
 
 这里只说结构上的一点：补丁改的是 Cursor 的**代码**，切号写的是 Cursor 的**数据**。前者追着版本跑，
-后者升级不失效——性质不同，所以是两个 crate、互不依赖，只共享 `nexus-cursor` 那层「定位 / 退出 /
+后者升级不失效——性质不同，所以是两个 crate、互不依赖，只共享 `aetherhub-cursor` 那层「定位 / 退出 /
 启动」。锚点是压缩后的精确字符串，**版本不等一律拒装，不做模糊匹配**：拒装的代价是用不了，
 模糊匹配的代价是装坏。
 
@@ -681,7 +681,7 @@ Agent 面板由谁付账，一个问题三个答案。盘上装着哪一档一�
 
 它和 Sand **占同一个挂点，安装器互相拒绝同时装**，备份目录也分开（`crsr/backups` 与
 `sand/backups`）——两条补丁的还原点混在一起，用户还原时就无从判断会回到哪个状态。
-`nexus-crsr` 复用 `nexus-sand` 的 `layout` / `backup` / `commit` / `integrity`，自己只写注入体
+`aetherhub-crsr` 复用 `aetherhub-sand` 的 `layout` / `backup` / `commit` / `integrity`，自己只写注入体
 和凭证，这是业务 crate 之间少数几条显式单向依赖之一。
 
 票据续期在**注入块里自己做**，不在 Nexus 进程里：否则用户关掉 Nexus 之后 IDE 会在某个时刻突然
@@ -753,7 +753,7 @@ CRSR 通道的凭证是个例外，它**不在库里**：补丁自己要读它�
 | 凭证展示 | 默认打码；「显示明文」是显式动作且记活动日志 |
 | IPC | 最小命令集；capabilities 白名单；主窗口不加载远程内容 |
 | 切号 | 备份先行、白名单键、单事务、原始机器码永不覆盖 |
-| 日志 | 邮箱走 `nexus_core::Email::masked()`，token 只打前后几位 |
+| 日志 | 邮箱走 `aetherhub_core::Email::masked()`，token 只打前后几位 |
 | 供应链 | CI 里跑 `cargo audit`；锁 Tauri 与插件版本 |
 | 更新 | updater minisign 签名校验；清单只走 HTTPS |
 | 分发 | macOS Developer ID + 公证；Windows 代码签名（§10） |

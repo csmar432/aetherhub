@@ -1,32 +1,31 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/nexus-core",
-    "crates/nexus-store",
-    "crates/nexus-cursor",
-    "crates/nexus-switcher",
-    "crates/nexus-accounts",
-    "crates/nexus-chatgpt",
-    "crates/nexus-grok",
-    "crates/nexus-kiro",
-    "crates/nexus-zcode",
-    "crates/nexus-qoder",
-    "crates/nexus-claude",
-    "crates/nexus-antigravity",
-    "crates/nexus-gemini-web",
-    "crates/nexus-sand",
-    "crates/nexus-crsr",
-    "crates/nexus-grokbot",
-    "crates/nexus-gateway",
-    "crates/nexus-playground",
-    "crates/nexus-connect",
-    "crates/nexus-mesh",
-    "crates/nexus-server",
+    "crates/aetherhub-core",
+    "crates/aetherhub-store",
+    "crates/aetherhub-cursor",
+    "crates/aetherhub-switcher",
+    "crates/aetherhub-accounts",
+    "crates/aetherhub-chatgpt",
+    "crates/aetherhub-kiro",
+    "crates/aetherhub-zcode",
+    "crates/aetherhub-qoder",
+    "crates/aetherhub-claude",
+    "crates/aetherhub-antigravity",
+    "crates/aetherhub-gemini-web",
+    "crates/aetherhub-sand",
+    "crates/aetherhub-crsr",
+    "crates/aetherhub-grokbot",
+    "crates/aetherhub-gateway",
+    "crates/aetherhub-playground",
+    "crates/aetherhub-connect",
+    "crates/aetherhub-mesh",
+    "crates/aetherhub-server",
     "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "0.11.2"
+version = "0.12.0"
 edition = "2021"
 # Claude 通道直接用 boring2（BoringSSL）写 HTTP/1.1。wreq 0.15 写不出头的大小写。
 rust-version = "1.85"
@@ -34,26 +33,25 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-nexus-core = { path = "crates/nexus-core" }
-nexus-store = { path = "crates/nexus-store" }
-nexus-cursor = { path = "crates/nexus-cursor" }
-nexus-switcher = { path = "crates/nexus-switcher" }
-nexus-accounts = { path = "crates/nexus-accounts" }
-nexus-chatgpt = { path = "crates/nexus-chatgpt" }
-nexus-grok = { path = "crates/nexus-grok" }
-nexus-kiro = { path = "crates/nexus-kiro" }
-nexus-zcode = { path = "crates/nexus-zcode" }
-nexus-qoder = { path = "crates/nexus-qoder" }
-nexus-claude = { path = "crates/nexus-claude" }
-nexus-antigravity = { path = "crates/nexus-antigravity" }
-nexus-gemini-web = { path = "crates/nexus-gemini-web" }
-nexus-sand = { path = "crates/nexus-sand" }
-nexus-crsr = { path = "crates/nexus-crsr" }
-nexus-grokbot = { path = "crates/nexus-grokbot" }
-nexus-gateway = { path = "crates/nexus-gateway" }
-nexus-playground = { path = "crates/nexus-playground" }
-nexus-connect = { path = "crates/nexus-connect" }
-nexus-mesh = { path = "crates/nexus-mesh" }
+aetherhub-core = { path = "crates/aetherhub-core" }
+aetherhub-store = { path = "crates/aetherhub-store" }
+aetherhub-cursor = { path = "crates/aetherhub-cursor" }
+aetherhub-switcher = { path = "crates/aetherhub-switcher" }
+aetherhub-accounts = { path = "crates/aetherhub-accounts" }
+aetherhub-chatgpt = { path = "crates/aetherhub-chatgpt" }
+aetherhub-kiro = { path = "crates/aetherhub-kiro" }
+aetherhub-zcode = { path = "crates/aetherhub-zcode" }
+aetherhub-qoder = { path = "crates/aetherhub-qoder" }
+aetherhub-claude = { path = "crates/aetherhub-claude" }
+aetherhub-antigravity = { path = "crates/aetherhub-antigravity" }
+aetherhub-gemini-web = { path = "crates/aetherhub-gemini-web" }
+aetherhub-sand = { path = "crates/aetherhub-sand" }
+aetherhub-crsr = { path = "crates/aetherhub-crsr" }
+aetherhub-grokbot = { path = "crates/aetherhub-grokbot" }
+aetherhub-gateway = { path = "crates/aetherhub-gateway" }
+aetherhub-playground = { path = "crates/aetherhub-playground" }
+aetherhub-connect = { path = "crates/aetherhub-connect" }
+aetherhub-mesh = { path = "crates/aetherhub-mesh" }
 bytes = "1"
 
 serde = { version = "1", features = ["derive"] }

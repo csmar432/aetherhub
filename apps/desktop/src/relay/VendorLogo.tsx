@@ -35,7 +35,7 @@ const PATHS: Record<string, string> = {
   qoder: "M12 3a9 9 0 0 0-9 9c0 4.2 2.9 7.7 6.9 8.7l-.4 1.8 2.2-.6.7-1.9c.5.1 1.1.1 1.6.1 5 0 9-4 9-9s-4-9-9-9zm0 15c-3.3 0-6-2.7-6-6s2.7-6 6-6 6 2.7 6 6-2.7 6-6 6z",
 };
 
-const MESH = new Set<string>(["mesh", "nexus-mesh"]);
+const MESH = new Set<string>(["mesh", "aetherhub-mesh"]);
 
 const BRAND: Record<string, string> = {
   anthropic: "#D97757",

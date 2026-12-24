@@ -22,17 +22,18 @@ import {
 import type { LocalChannel } from "../../gateway/channels";
 import { errorText, gateway as gatewayApi } from "../../ipc/api";
 import type { GatewayStatus, PlatformAccountView } from "../../ipc/types";
+import { channelMeta } from "../../registry/channels";
 import { ChannelLogo } from "../../relay/ChannelPicker";
 import { ACCOUNT_PLATFORMS, go, type AccountPlatform, type Route } from "../../shell/nav";
 import { confirm } from "../../ui/confirm";
 import { Icon, Modal } from "../../ui/primitives";
+import { shownEmail, useEmailMask } from "../../ui/privacy";
 
 /** 能建通道的平台：账号页的页签去掉 Cursor（它的对话中转已经停用，号池另说）。 */
 export const CHANNEL_PLATFORMS = ACCOUNT_PLATFORMS.filter((p) => p.id !== "cursor");
 
 export function platformLabel(id: string): string {
-  if (id === "gemini-web") return "Gemini Web";
-  return ACCOUNT_PLATFORMS.find((p) => p.id === id)?.label ?? id;
+  return ACCOUNT_PLATFORMS.find((p) => p.id === id)?.label ?? channelMeta(id)?.label ?? id;
 }
 
 export type EditorTarget = { mode: "create"; platform?: string | null } | { mode: "edit"; channel: LocalChannel };
@@ -93,6 +94,7 @@ export function ChannelEditor({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [masked] = useEmailMask();
 
   // 拉这个平台的号。新建时勾上默认的那几个（能用、还没进任何通道的）；编辑时照通道现有的成员。
   useEffect(() => {
@@ -417,8 +419,8 @@ export function ChannelEditor({
                           <li key={a.id}>
                             <label className="chn-pick">
                               <input type="checkbox" checked={picked.has(a.id)} onChange={(e) => toggle(a.id, e.target.checked)} />
-                              <span className="chn-pick-name truncate" title={a.label}>
-                                {a.label}
+                              <span className="chn-pick-name truncate" title={shownEmail(a.label, masked)}>
+                                {shownEmail(a.label, masked)}
                               </span>
                               {elsewhere.length > 0 ? (
                                 <span className="chn-pick-also truncate" title={`也在 ${elsewhere.join("、")}`}>
@@ -437,8 +439,8 @@ export function ChannelEditor({
                         <li key={m.id}>
                           <label className="chn-pick">
                             <input type="checkbox" checked={picked.has(m.id)} onChange={(e) => toggle(m.id, e.target.checked)} />
-                            <span className="chn-pick-name truncate" title={m.label}>
-                              {m.label}
+                            <span className="chn-pick-name truncate" title={shownEmail(m.label, masked)}>
+                              {shownEmail(m.label, masked)}
                             </span>
                             <span className="chn-pick-state">
                               <i className="chn-dot is-bad" aria-hidden />

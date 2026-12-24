@@ -7,7 +7,7 @@
  */
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { channelOfModel, localChannels, peerPrefix, type LocalChannel } from "../gateway/channels";
-import { meshGetStatus } from "../ipc/api";
+import { gateway, meshGetStatus } from "../ipc/api";
 import type { LocalModel, Modality } from "../ipc/models";
 import type { MeshPeer, MeshStatus } from "../ipc/types";
 import { routeBlockReason } from "../relay/ChannelPicker";
@@ -30,6 +30,7 @@ import {
 import { Icon } from "../ui/primitives";
 import { Segmented, type ChoiceItem } from "../ui/Segmented";
 import { Select, type SelectOption } from "../ui/Select";
+import { toast } from "../ui/toast";
 import { TryDrawer, type TryLane } from "./models/TryDrawer";
 import "./models/models.css";
 
@@ -118,7 +119,7 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
         key,
         p.remote_models.map((m) => ({
           id: `${key}/${m}`,
-          vendor: "nexus-mesh",
+          vendor: "aetherhub-mesh",
           vendorLabel: p.device_name,
           modality: "chat" as const,
           series: `${key}/${m}`,
@@ -198,7 +199,11 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
   async function refresh() {
     setRefreshing(true);
     try {
+      const out = await gateway.refreshAllCatalogs().catch(() => null);
       await Promise.all([reload(), loadMesh().catch(() => {})]);
+      if (out && out.refreshedPools > 0) {
+        toast.ok(`已同步 ${out.refreshedPools} 个活跃渠道的最新模型目录`);
+      }
     } finally {
       setRefreshing(false);
     }

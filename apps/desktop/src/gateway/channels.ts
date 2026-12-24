@@ -23,7 +23,7 @@ export type ChannelPlatformId = AccountPlatform | "mesh" | (string & {});
 export interface LocalChannel {
   id: LocalChannelId;
   label: string;
-  /** `/v1/models` 的 owned_by：cursor / openai / xai / aws / zhipu / nexus-mesh。 */
+  /** `/v1/models` 的 owned_by：cursor / openai / xai / aws / zhipu / aetherhub-mesh。 */
   vendor: string;
   /** 号和后端来自哪个平台。图标、账号页签都按它，不按 id。 */
   platform: ChannelPlatformId;
@@ -52,7 +52,28 @@ export interface LocalChannel {
 }
 
 /** 网关内置、不由用户建的 id，再加上能建通道的平台 id。没有通道列表时拿它认前缀。 */
-const KNOWN_IDS: readonly string[] = ["cursor", "mesh", "chatgpt", "grok", "kiro", "zcode", "qoder", "claude", "antigravity", "gemini-web", "provider"];
+const KNOWN_IDS: readonly string[] = [
+  "cursor",
+  "grokbot",
+  "mesh",
+  "chatgpt",
+  "kiro",
+  "zcode",
+  "qoder",
+  "claude",
+  "antigravity",
+  "provider",
+  "workbuddy",
+  "doubao",
+  "amazon-quick",
+  "trae",
+  "loomy",
+  "quwork",
+  "raccoon",
+  "codearts",
+  "kimicode",
+  "catpaw",
+];
 
 /**
  * 平台自己的前缀与别名 → 平台 id。只在没有通道列表时用来切 `{前缀}/{模型}`；
@@ -60,11 +81,11 @@ const KNOWN_IDS: readonly string[] = ["cursor", "mesh", "chatgpt", "grok", "kiro
  */
 const PREFIX_ALIASES: Record<string, LocalChannelId> = {
   cursor: "cursor",
+  grokbot: "grokbot",
+  gb: "grokbot",
   chatgpt: "chatgpt",
   codex: "chatgpt",
   "openai-oauth": "chatgpt",
-  grok: "grok",
-  xai: "grok",
   kiro: "kiro",
   zcode: "zcode",
   glm: "zcode",
@@ -74,9 +95,30 @@ const PREFIX_ALIASES: Record<string, LocalChannelId> = {
   antigravity: "antigravity",
   agy: "antigravity",
   google: "antigravity",
-  "gemini-web": "gemini-web",
-  gweb: "gemini-web",
   provider: "provider",
+  workbuddy: "workbuddy",
+  wb: "workbuddy",
+  doubao: "doubao",
+  db: "doubao",
+  "amazon-quick": "amazon-quick",
+  quick: "amazon-quick",
+  quickwork: "amazon-quick",
+  "aws-quick": "amazon-quick",
+  trae: "trae",
+  "trae-cn": "trae",
+  "trae-sg": "trae",
+  loomy: "loomy",
+  xunfei: "loomy",
+  quwork: "quwork",
+  qurwork: "quwork",
+  raccoon: "raccoon",
+  xhx: "raccoon",
+  codearts: "codearts",
+  madao: "codearts",
+  kimicode: "kimicode",
+  "kimi-code": "kimicode",
+  catpaw: "catpaw",
+  catdesk: "catpaw",
   mesh: "mesh",
   p2p: "mesh",
 };
@@ -223,7 +265,7 @@ export function localChannels(
       extras.push({
         id: pid,
         label: p.device_name,
-        vendor: "nexus-mesh",
+        vendor: "aetherhub-mesh",
         platform: "mesh",
         members: [],
         isDefault: false,

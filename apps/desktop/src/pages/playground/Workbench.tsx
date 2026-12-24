@@ -273,7 +273,7 @@ export function Workbench({
   const busy = Boolean(run && !run.done);
   const ids = modelIds(cat, kind);
 
-  // 本地网关能不能出图 / 出视频，看它的目录里有没有那一类模型（Cursor 生图协议、Grok 通道接上后就有），不写死。
+  // 本地网关能不能出图 / 出视频，看它的目录里有没有那一类模型，不写死。
   const localCanDo = kind === "chat" || ids.length > 0;
   const ready = Boolean(relay.gateway?.running) && localCanDo;
 
@@ -297,7 +297,7 @@ export function Workbench({
     if (relay.loading && !relay.gateway) return null;
     if (!localCanDo && !relay.loading) {
       return kind === "video"
-        ? { text: "暂不能生成视频", hint: "需要在「账号 → Grok Build」添加付费订阅号或 xAI API Key", fixLabel: "去添加", fix: () => onGo(go("accounts", { platform: "grok" })) }
+        ? { text: "暂不能生成视频", hint: "当前没有可用的视频模型通道，请先在账号页添加支持视频生成的通道", fixLabel: "去添加", fix: () => onGo(go("accounts")) }
         : { text: "暂不能出图", hint: "需要接入可出图的账号：Cursor 或 ChatGPT", fixLabel: "去添加", fix: () => onGo(go("accounts")) };
     }
     if (!relay.gateway?.running) return { text: "本地网关未开启", fixLabel: T.gatewayStartNow, fix: startGateway };

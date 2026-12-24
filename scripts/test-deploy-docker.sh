@@ -66,8 +66,8 @@ case "$cmd" in
         ;;
       *)
         case "$img" in
-          *old*) echo '{"status":"ok","service":"nexus-broker","version":"1.0.0","zero_knowledge":true}' ;;
-          *) echo '{"status":"ok","service":"nexus-broker","protocol":2,"tunnel_upgrade":true,"tunnel_tls":false}' ;;
+          *old*) echo '{"status":"ok","service":"aetherhub-broker","version":"1.0.0","zero_knowledge":true}' ;;
+          *) echo '{"status":"ok","service":"aetherhub-broker","protocol":2,"tunnel_upgrade":true,"tunnel_tls":false}' ;;
         esac
         ;;
     esac
@@ -96,10 +96,10 @@ shasum -a 256 "$@"
 FAKE
 chmod +x "$SB/bin/"*
 reset() {
-  rm -rf "$FAKE_ST" "$SB/stage"; mkdir -p "$FAKE_ST/containers/nexus-broker" "$SB/stage"
-  echo "sha256:old-v1" > "$FAKE_ST/containers/nexus-broker/image"
-  echo running > "$FAKE_ST/containers/nexus-broker/status"
-  echo fake-binary > "$SB/stage/nexus-broker"; cp deploy/Dockerfile "$SB/stage/"
+  rm -rf "$FAKE_ST" "$SB/stage"; mkdir -p "$FAKE_ST/containers/aetherhub-broker" "$SB/stage"
+  echo "sha256:old-v1" > "$FAKE_ST/containers/aetherhub-broker/image"
+  echo running > "$FAKE_ST/containers/aetherhub-broker/status"
+  echo fake-binary > "$SB/stage/aetherhub-broker"; cp deploy/Dockerfile "$SB/stage/"
   unset FAKE_BUILD_FAIL FAKE_RUN_FAIL FAKE_CADDY_BAD FAKE_CADDY_NOUPGRADE
 }
 run_install() {  # $1 = 镜像标签
@@ -113,19 +113,19 @@ called() { [ -f "$FAKE_ST/log" ] && grep -q -- "$1" "$FAKE_ST/log"; }
 echo "== 1. 正常切换"
 reset
 run_install v2-good > "$SB/o1.log" 2>&1 || { cat "$SB/o1.log" >&2; fail "应当成功"; }
-[ "$(state nexus-broker image)" = "nexus-broker:v2-good" ] || fail "新容器应当用新镜像"
-[ "$(state nexus-broker status)" = running ] || fail "新容器应当在跑"
-[ "$(state nexus-broker-prev image)" = "sha256:old-v1" ] || fail "旧容器应当保留为 -prev"
-[ "$(state nexus-broker-prev status)" = stopped ] || fail "旧容器应当是停着的"
+[ "$(state aetherhub-broker image)" = "aetherhub-broker:v2-good" ] || fail "新容器应当用新镜像"
+[ "$(state aetherhub-broker status)" = running ] || fail "新容器应当在跑"
+[ "$(state aetherhub-broker-prev image)" = "sha256:old-v1" ] || fail "旧容器应当保留为 -prev"
+[ "$(state aetherhub-broker-prev status)" = stopped ] || fail "旧容器应当是停着的"
 ARGS="$(cat "$FAKE_ST/run-args")"
 for want in "--network production_default" "-p 127.0.0.1:8790:8790" \
             "--read-only" "--cap-drop ALL" "no-new-privileges" "--restart unless-stopped"; do
   case "$ARGS" in *"$want"*) ;; *) fail "docker run 缺少参数: $want" ;; esac
 done
-for unwanted in "8791" "/tls" "NEXUS_TLS_CERT" "NEXUS_TLS_KEY" "NEXUS_PORT_TUNNEL"; do
+for unwanted in "8791" "/tls" "NEXUS_TLS_CERT" "NEXUS_TLS_KEY" "AETHERHUB_PORT_TUNNEL"; do
   case "$ARGS" in *"$unwanted"*) fail "docker run 不该带有: $unwanted（隧道走 HTTP 升级，不需要证书和第二个端口）" ;; esac
 done
-called "tag nexus-broker:v2-good nexus-broker:latest" || fail "成功后应当把 latest 指到新镜像"
+called "tag aetherhub-broker:v2-good aetherhub-broker:latest" || fail "成功后应当把 latest 指到新镜像"
 grep -q "经反向代理的隧道升级正常" "$SB/o1.log" || fail "应当验证过经反向代理的隧道升级"
 # 顺序:先构建,后动旧容器。
 B=$(grep -n "^docker build" "$FAKE_ST/log" | head -1 | cut -d: -f1); S=$(grep -n "^docker stop" "$FAKE_ST/log" | head -1 | cut -d: -f1)
@@ -136,9 +136,9 @@ for img in v2-bad v2-old; do
   reset
   if run_install "$img" > "$SB/o2.log" 2>&1; then fail "$img 不该部署成功"; fi
   grep -q "回滚" "$SB/o2.log" || fail "$img: 应当提示回滚"
-  [ "$(state nexus-broker image)" = "sha256:old-v1" ] || fail "$img: 应当恢复旧容器"
-  [ "$(state nexus-broker status)" = running ] || fail "$img: 旧容器应当重新在跑"
-  [ ! -d "$FAKE_ST/containers/nexus-broker-prev" ] || fail "$img: 回滚后不该留下 -prev"
+  [ "$(state aetherhub-broker image)" = "sha256:old-v1" ] || fail "$img: 应当恢复旧容器"
+  [ "$(state aetherhub-broker status)" = running ] || fail "$img: 旧容器应当重新在跑"
+  [ ! -d "$FAKE_ST/containers/aetherhub-broker-prev" ] || fail "$img: 回滚后不该留下 -prev"
   ok "$img → 删掉新容器、旧容器改回原名并启动"
 done
 echo "== 3. 镜像构建失败 → 旧容器没动"
@@ -146,21 +146,21 @@ reset; export FAKE_BUILD_FAIL=1
 set +e; run_install v2-good > "$SB/o3.log" 2>&1; code=$?; set -e
 [ "$code" = 3 ] || fail "构建失败应当以 3 退出(实际 $code)"
 called "^docker stop" && fail "构建失败时不该碰旧容器" || true
-[ "$(state nexus-broker status)" = running ] || fail "旧容器应当一直在跑"
+[ "$(state aetherhub-broker status)" = running ] || fail "旧容器应当一直在跑"
 ok "构建失败 → 退出码 3,旧容器全程没被停过"
 echo "== 4. 其它失败也回滚"
 for scenario in FAKE_RUN_FAIL FAKE_CADDY_BAD FAKE_CADDY_NOUPGRADE; do
   reset; export "$scenario=1"
   if run_install v2-good > "$SB/o4.log" 2>&1; then fail "$scenario 时不该成功"; fi
-  [ "$(state nexus-broker image)" = "sha256:old-v1" ] || fail "$scenario: 应当恢复旧容器"
-  [ "$(state nexus-broker status)" = running ] || fail "$scenario: 旧容器应当重新在跑"
+  [ "$(state aetherhub-broker image)" = "sha256:old-v1" ] || fail "$scenario: 应当恢复旧容器"
+  [ "$(state aetherhub-broker status)" = running ] || fail "$scenario: 旧容器应当重新在跑"
   ok "$scenario → 已回滚"
 done
 # 容器里根本没有升级入口(路由不存在)：也不能算部署成功。
 reset
 if run_install v2-noupgrade > "$SB/o4.log" 2>&1; then fail "没有升级入口的版本不该部署成功"; fi
 grep -q "没有回 101" "$SB/o4.log" || fail "应当说明升级入口没回 101"
-[ "$(state nexus-broker image)" = "sha256:old-v1" ] || fail "容器里没有升级入口: 应当恢复旧容器"
+[ "$(state aetherhub-broker image)" = "sha256:old-v1" ] || fail "容器里没有升级入口: 应当恢复旧容器"
 ok "容器里没有升级入口 → 已回滚"
 echo "== 5. 暂存目录缺文件 → 什么都不改"
 reset; rm -f "$SB/stage/Dockerfile"

@@ -14,8 +14,8 @@
 
 ## 约定（改脚本时请守住）
 
-- **不碰真实配置。** 客户端跑在隔离的 HOME 里，配置由产品自己的 `nexus_connect::apply` 写进去
-  （`crates/nexus-connect/examples/apply_isolated.rs`），不写 `~/.claude`、`~/.codex`……
+- **不碰真实配置。** 客户端跑在隔离的 HOME 里，配置由产品自己的 `aetherhub_connect::apply` 写进去
+  （`crates/aetherhub-connect/examples/apply_isolated.rs`），不写 `~/.claude`、`~/.codex`……
 - **网关口令只从文件读**（`NEXUS_E2E_KEY_FILE`，默认 `/tmp/nx-e2e/gw.key`，权限 600），不进命令行参数，输出一律打码。
   口令在应用的 `secrets` 表里（`gateway/api_key`），自己复制出来。
 - **既看客户端的结果，也看网关账本。** 账本只读（`sqlite3 mode=ro`）。防止「客户端自己说成功了，请求其实落到了别的通道」。
@@ -33,7 +33,7 @@ node scripts/e2e/clients.mjs --client claude       # claude | codex | pi | dsh�
 `clients.mjs` 的准备（一次性）：
 
 ```sh
-cargo build -p nexus-connect --example apply_isolated
+cargo build -p aetherhub-connect --example apply_isolated
 # Pi 和 DeepSeek Harness 装在 $NEXUS_E2E_TOOLS（默认 /tmp/nx-e2e/tools）下，各一个目录，--ignore-scripts：
 mkdir -p /tmp/nx-e2e/tools/pi /tmp/nx-e2e/tools/dsh
 (cd /tmp/nx-e2e/tools/pi  && npm init -y >/dev/null && npm install --ignore-scripts @earendil-works/pi-coding-agent@1.4.0)
@@ -49,28 +49,28 @@ mkdir -p /tmp/nx-e2e/tools/pi /tmp/nx-e2e/tools/dsh
 ## Mesh：mesh.mjs
 
 使用方是另一台机器（比如一台云服务器）上的 `mesh_node`——一个只当使用方的最小 Mesh 节点
-（`crates/nexus-mesh/examples/mesh_node.rs`，用的就是产品的 `MeshService`）。脚本在本机通过 ssh 驱动它。
+（`crates/aetherhub-mesh/examples/mesh_node.rs`，用的就是产品的 `MeshService`）。脚本在本机通过 ssh 驱动它。
 
 ### 准备
 
 1. 交叉编译并放到那台机器上（目录权限 700）：
 
    ```sh
-   cargo zigbuild --release -p nexus-mesh --example mesh_node --target x86_64-unknown-linux-musl
-   scp target/x86_64-unknown-linux-musl/release/examples/mesh_node  USER@HOST:nexus-mesh-test/
+   cargo zigbuild --release -p aetherhub-mesh --example mesh_node --target x86_64-unknown-linux-musl
+   scp target/x86_64-unknown-linux-musl/release/examples/mesh_node  USER@HOST:aetherhub-mesh-test/
    ```
 
 2. 出借方（本机应用）：打开 Mesh、角色选出借方、给 kiro 通道点「出借」，点「生成配对码」。
 3. **配对，并核对指纹**（配对码只管一次，用完即废）：
 
    ```sh
-   ssh USER@HOST 'cd nexus-mesh-test && ./mesh_node --state node.json pair NX-XXXX-XXXX-XXXX-XXXX'
+   ssh USER@HOST 'cd aetherhub-mesh-test && ./mesh_node --state node.json pair NX-XXXX-XXXX-XXXX-XXXX'
    ```
 
    配对成功会打印出借方的指纹。**不要只信那台机器上打印的东西**：用出借方的公钥在本机独立算一遍，和应用里显示的比：
 
    ```sh
-   cargo run -q -p nexus-mesh --example mesh_node -- --state /tmp/fp.json fingerprint <出借方公钥的十六进制>
+   cargo run -q -p aetherhub-mesh --example mesh_node -- --state /tmp/fp.json fingerprint <出借方公钥的十六进制>
    ```
 
    三处（使用方打印的、本机算的、出借方应用里显示的）一致才算数。
@@ -86,7 +86,7 @@ node scripts/e2e/mesh.mjs --only revoked     # 出借方在应用里点了「撤
 node scripts/e2e/mesh.mjs --cleanup          # 删掉本脚本在那台机器上建的临时身份
 ```
 
-只会在那台机器的 `~/nexus-mesh-test/`（`NEXUS_E2E_MESH_DIR` 可改）里读写：`mesh_node`、`node.json`，以及
+只会在那台机器的 `~/aetherhub-mesh-test/`（`NEXUS_E2E_MESH_DIR` 可改）里读写：`mesh_node`、`node.json`，以及
 `security` 场景临时建的 `stranger.json`（没被授权的陌生身份）和 `ghost.json`（指向不存在的出借方）。
 `NEXUS_E2E_MESH_USED_CODE` 可选：给一个已经用过的配对码，「配对码」场景会多验一次「用过的码配不上」。
 
@@ -106,5 +106,5 @@ node scripts/e2e/mesh.mjs --cleanup          # 删掉本脚本在那台机器上
 | revoked | 撤销授权后再调用必须被拒 |
 
 没有在线上验的：重放（`REPLAY`）、时钟偏差（`CLOCK_SKEW`）、密文被改动 / 截断。这些在
-`crates/nexus-mesh` 的单元测试里用可控的时钟和被篡改的密文覆盖（`a_captured_request_cannot_be_replayed` 等），
+`crates/aetherhub-mesh` 的单元测试里用可控的时钟和被篡改的密文覆盖（`a_captured_request_cannot_be_replayed` 等），
 在真实网络上伪造它们要么需要改系统时钟，要么需要站在协调服务器的位置上。

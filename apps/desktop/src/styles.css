@@ -1,6 +1,6 @@
 /* ============================================================
    Nexus 桌面端样式。
-   配色变量来自 @nexus/design-tokens（与 shop 共享），组件样式各自实现。
+   配色变量来自 @aetherhub/design-tokens（与 shop 共享），组件样式各自实现。
 
    改样式先对齐这几条（与 shop 同一套判断）：
    - 层级只有三种底：页面 --color-paper、卡片 --color-surface、
@@ -16,7 +16,12 @@
      一个 `#1a2024` 在亮色里就是一块黑斑。要什么色，去 tokens.css 找或加一个按语义命名的变量；
      品牌色的淡底一律 `color-mix(in srgb, var(--accent) N%, transparent)`，别写 rgba。
    ============================================================ */
-@import "@nexus/design-tokens/tokens.css";
+@import "@aetherhub/design-tokens/tokens.css";
+
+:root {
+  --brand-qoder: #e11d48;
+  --brand-google: #4285f4;
+}
 
 *,
 *::before,
@@ -349,21 +354,58 @@ button {
   height: 36px;
 }
 
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 6px 8px 10px;
+  margin-bottom: 4px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast, 120ms) ease;
+}
+
+.sidebar-brand:hover {
+  background: var(--ti-wash);
+}
+
 .wordmark {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
+}
+
+.wordmark-stack {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
 }
 
 .wordmark-text {
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
   color: var(--color-ink);
 }
 
-/* 导航项：选中态与内页一致收敛为纯净钛白键帽（--ti-face + --ti-raise），颜色严格留给状态点。 */
+.wordmark-sub {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  color: var(--color-muted);
+  background: var(--wash-2);
+  border: 1px solid var(--color-line);
+  line-height: 1.45;
+}
+
+/* 导航项：灵枢专属星轨选中态（钛金键帽 + 左侧星轨青→琥珀金微光指示条） */
 .nav-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -403,12 +445,27 @@ button {
   box-shadow: var(--ti-raise);
 }
 
+.nav-item[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
 .nav-icon {
   flex: none;
   width: 15px;
   height: 15px;
   opacity: 0.78;
-  transition: opacity var(--dur-fast, 120ms) ease;
+  transition: opacity var(--dur-fast, 120ms) ease, color var(--dur-fast, 120ms) ease;
+}
+
+.nav-item[aria-current="page"] .nav-icon {
+  color: var(--accent);
 }
 
 .nav-item:hover .nav-icon,
@@ -1669,8 +1726,8 @@ kbd {
 }
 
 .kiro-avatar.is-qoder {
-  background: color-mix(in srgb, #e11d48 14%, var(--color-canvas));
-  color: #e11d48;
+  background: color-mix(in srgb, var(--brand-qoder) 14%, var(--color-canvas));
+  color: var(--brand-qoder);
 }
 
 .qoder-stats {
@@ -1886,10 +1943,10 @@ kbd {
 }
 
 .agy-card.is-current {
-  border-color: color-mix(in srgb, #4285F4 60%, var(--color-line));
+  border-color: color-mix(in srgb, var(--brand-google) 60%, var(--color-line));
   box-shadow:
     inset 0 1px 0 var(--hi),
-    0 0 0 1px color-mix(in srgb, #4285F4 25%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--brand-google) 25%, transparent),
     var(--lift-1);
 }
 
@@ -1907,8 +1964,8 @@ kbd {
   border-radius: 8px;
   display: grid;
   place-items: center;
-  background: color-mix(in srgb, #4285F4 12%, var(--color-canvas));
-  border: 1px solid color-mix(in srgb, #4285F4 20%, transparent);
+  background: color-mix(in srgb, var(--brand-google) 12%, var(--color-canvas));
+  border: 1px solid color-mix(in srgb, var(--brand-google) 20%, transparent);
 }
 
 .agy-id {
@@ -3841,7 +3898,8 @@ kbd {
   flex-shrink: 0;
 }
 .status-dot.is-long_lived { background: var(--accent); }
-.status-dot.is-session { background: var(--info); }
+.status-dot.is-ide_session { background: var(--info); }
+.status-dot.is-web_session { background: var(--plan-max, #a78bfa); }
 /* 只有 crsr_ 钥匙的号：查得到逐条花费、查不到额度百分比，算不上「可用」也没坏 —— 用灰的。 */
 .status-dot.is-api_key { background: var(--color-muted); }
 .status-dot.is-logged_out { background: var(--warn); }

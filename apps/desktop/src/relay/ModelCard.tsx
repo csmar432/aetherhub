@@ -52,7 +52,7 @@ export function ModelCard({
   // 「通道/模型」拆成两行：模型名是主角，通道前缀退到下面一行。
   // Mesh 设备的前缀是小写过的设备名，下面那行改写它本来的名字。
   const slash = g.title.indexOf("/");
-  const source = g.vendor === "nexus-mesh" && g.vendorLabel ? g.vendorLabel : slash > 0 ? g.title.slice(0, slash) : g.vendorLabel;
+  const source = g.vendor === "aetherhub-mesh" && g.vendorLabel ? g.vendorLabel : slash > 0 ? g.title.slice(0, slash) : g.vendorLabel;
   const name = slash > 0 ? g.title.slice(slash + 1) : g.title;
   const primaryCopied = copied === primary;
   const unitTitle = g.modality === "image" ? "美元 / 张" : g.modality === "video" ? "美元 / 秒" : "美元 / 百万 Tokens";

@@ -31,20 +31,20 @@ import {
   meshUpdateHostChannel,
 } from "../ipc/api";
 import type { AuthorizedPeerInfo, HostChannel, MeshPeer, MeshStatus, PairingCodeInfo } from "../ipc/types";
+import { channelMeta, FORMAT_POOL_IDS, routeForChannel } from "../registry/channels";
 import { ChannelLogo } from "../relay/ChannelPicker";
 import { gatewayChanged } from "../relay/gatewayBus";
 import { useRelay } from "../relay/useRelay";
-import { go, type AccountPlatform, type Route } from "../shell/nav";
+import { go, type Route } from "../shell/nav";
 import { confirm } from "../ui/confirm";
 import { Banner, Icon, Modal } from "../ui/primitives";
-import { Segmented, Tabs } from "../ui/Segmented";
+import { Segmented } from "../ui/Segmented";
 import { toast } from "../ui/toast";
 import { ChannelEditor, platformLabel, type EditorTarget } from "./channels/ChannelEditor";
-import { FusionPoolsPanel, NetworkRiskPanel, RoutingPriorityPanel } from "./channels/RoutingPriorityPanel";
 import { SubKeysSection, useSubKeysCount } from "./channels/SubKeysSection";
 import "./channels/channels.css";
 
-type ChannelTab = "routes" | "priority" | "pools" | "risk" | "subkeys";
+type AdvancedSub = "routes" | "subkeys";
 type Filter = "all" | "local" | "remote" | "shared";
 
 let cachedMeshStatus: MeshStatus | null = null;
@@ -52,29 +52,29 @@ let cachedMeshStatus: MeshStatus | null = null;
 export function ChannelsPage({
   route,
   onGo,
+  embedded = false,
 }: {
   route: Route;
   onGo: (r: Route) => void;
+  embedded?: boolean;
 }) {
   useEffect(() => {
-    // 「号池」以前就是某个平台的账号页；现在通道是用户建的，号在通道里挑——Cursor 的号池仍在账号页，
-    // 别的打开这条通道的编辑框（见 ChannelsMainView 里对 `sub=pool` / `sub=edit` 的处理）。
-    if (route.sub === "pool" && (!route.channel || route.channel === "cursor")) {
-      onGo(go("accounts", { platform: "cursor" }));
-    } else if (route.sub === "models") {
+    if (route.sub === "models") {
       onGo(go("models", { channel: route.channel || "cursor" }));
     }
   }, [route.sub, route.channel, onGo]);
 
-  return <ChannelsMainView route={route} onGo={onGo} />;
+  return <ChannelsMainView route={route} onGo={onGo} embedded={embedded} />;
 }
 
 function ChannelsMainView({
   route,
   onGo,
+  embedded = false,
 }: {
   route: Route;
   onGo: (r: Route) => void;
+  embedded?: boolean;
 }) {
   const relay = useRelay({ catalogs: true });
   const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(() => cachedMeshStatus);
@@ -83,7 +83,7 @@ function ChannelsMainView({
   /** 用户手动点了刷新、还没回来。后台每 6 秒的轮询不碰它：刷新键不该自己转圈、变灰。 */
   const [refreshing, setRefreshing] = useState(false);
   const meshFailing = useRef(false);
-  const [tab, setTab] = useState<ChannelTab>(() => (route.sub === "subkeys" ? "subkeys" : "routes"));
+  const [advSub, setAdvSub] = useState<AdvancedSub>(() => (route.sub === "subkeys" ? "subkeys" : "routes"));
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState<string>(route.sub ? "" : route.channel ?? "");
   const [subKeyCreateSignal, setSubKeyCreateSignal] = useState(0);
@@ -92,9 +92,9 @@ function ChannelsMainView({
 
   useEffect(() => {
     if (route.sub === "subkeys") {
-      setTab("subkeys");
-    } else if (route.sub === "new" || route.sub === "edit" || route.sub === "pool" || route.channel) {
-      setTab("routes");
+      setAdvSub("subkeys");
+    } else if (route.sub === "routes" || route.sub === "new" || route.sub === "edit" || route.sub === "pool" || route.channel) {
+      setAdvSub("routes");
     }
   }, [route.sub, route.channel]);
 
@@ -144,7 +144,11 @@ function ChannelsMainView({
   async function refresh() {
     setRefreshing(true);
     try {
+      const out = await gatewayApi.refreshAllCatalogs().catch(() => null);
       await Promise.all([relay.reload(), loadMesh(true)]);
+      if (out && out.refreshedPools > 0) {
+        toast.ok(`已同步 ${out.refreshedPools} 个活跃渠道的最新模型目录`);
+      }
     } finally {
       setRefreshing(false);
     }
@@ -167,8 +171,16 @@ function ChannelsMainView({
   /** 关掉编辑框；是从别的页面带着 `?sub=…` 打开的，顺手把地址收回来，刷新页面不会再弹。 */
   function closeEditor() {
     setEditor(null);
-    if (route.sub === "new" || route.sub === "edit" || route.sub === "pool") onGo(go("channels"));
+    if (route.sub === "new" || route.sub === "edit" || route.sub === "pool") {
+      onGo(go("connect", { connectTab: "channels" }));
+    }
   }
+
+  const isBuiltinPool = (ch: Pick<LocalChannel, "id" | "platform">) =>
+    channelMeta(ch.platform)?.group === "pools" ||
+    channelMeta(ch.id)?.group === "pools" ||
+    FORMAT_POOL_IDS.has(ch.platform) ||
+    FORMAT_POOL_IDS.has(ch.id);
 
   // 从别的页面带着 `?sub=new&channel=<平台>` / `?sub=edit&channel=<通道>` 过来：直接打开编辑框。
   useEffect(() => {
@@ -176,9 +188,14 @@ function ChannelsMainView({
     if (route.sub === "new") {
       setEditor({ mode: "create", platform: route.channel ?? null });
     } else if ((route.sub === "edit" || route.sub === "pool") && route.channel) {
-      const ch = locals.find((c) => c.id === route.channel && c.kind !== "mesh" && c.id !== "cursor");
-      if (ch) setEditor({ mode: "edit", channel: ch });
-      else if (route.sub === "pool") onGo(go("accounts", { platform: route.channel as AccountPlatform }));
+      const ch = locals.find((c) => c.id === route.channel && c.kind !== "mesh");
+      if (ch && isBuiltinPool(ch)) {
+        onGo(routeForChannel(ch.platform, ch.id));
+      } else if (ch && ch.id !== "cursor") {
+        setEditor({ mode: "edit", channel: ch });
+      } else if (route.sub === "pool") {
+        onGo(routeForChannel(route.channel));
+      }
     }
     // 只在地址变了时打开一次；之后关不关归用户。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -389,86 +406,78 @@ function ChannelsMainView({
     setConnectModalOpen(true);
   };
 
-  function switchTab(next: ChannelTab) {
-    setTab(next);
-    onGo(go("channels", next === "subkeys" ? { sub: "subkeys" } : {}));
+  function switchAdvSub(next: AdvancedSub) {
+    setAdvSub(next);
+    onGo(go("connect", { connectTab: "channels", sub: next === "subkeys" ? "subkeys" : "routes" }));
   }
 
   const totalChannels = actualLocals.length + peers.length;
   const showFilterBar = totalChannels > 0 || Boolean(query) || filter !== "all";
+  void embedded;
+
+  const advancedActions =
+    advSub === "routes" ? (
+      <>
+        <button type="button" className="ti-key" onClick={openConnect}>
+          <Icon name="mesh" size={14} />
+          接入 Mesh
+        </button>
+        <button type="button" className="ti-key is-ink" onClick={openCreate}>
+          <Icon name="plus" size={14} />
+          新建通道
+        </button>
+        <button
+          type="button"
+          className="ti-key is-icon tip-end"
+          disabled={refreshing}
+          onClick={() => void refresh()}
+          aria-label="刷新"
+          data-tip="刷新"
+        >
+          <Icon name="refresh" size={14} className={refreshing ? "is-spinning" : undefined} />
+        </button>
+      </>
+    ) : (
+      <>
+        <button type="button" className="ti-key is-ink" onClick={() => setSubKeyCreateSignal((n) => n + 1)}>
+          <Icon name="plus" size={14} />
+          新建子密钥
+        </button>
+        <button
+          type="button"
+          className="ti-key is-icon tip-end"
+          onClick={() => setSubKeyReloadSignal((n) => n + 1)}
+          aria-label="刷新"
+          data-tip="刷新"
+        >
+          <Icon name="refresh" size={14} />
+        </button>
+      </>
+    );
 
   return (
     <div className="chn">
-      {/* 顶栏：左侧一级模块切换（路由通道 / 分发密钥），右侧对应当前视图的主次操作，窄窗也不挤成两截。 */}
-      <div className="chn-top">
-        <Tabs<ChannelTab>
-          label="通道与密钥"
-          value={tab}
-          onChange={switchTab}
+      <div className="chn-adv-seg">
+        <Segmented<AdvancedSub>
+          label="多通道或分发子密钥"
+          value={advSub}
+          onChange={switchAdvSub}
           items={[
-            { value: "routes", label: "路由通道", count: settled ? totalChannels : null },
-            { value: "priority", label: "模型优先级", count: null },
-            { value: "pools", label: "融合号池", count: null },
-            { value: "risk", label: "线路与风控", count: null },
-            { value: "subkeys", label: "分发密钥", count: subKeysCount && subKeysCount > 0 ? subKeysCount : null },
+            { value: "routes", label: "自定义通道 & Mesh", count: settled ? totalChannels : null },
+            { value: "subkeys", label: "分发子密钥", count: subKeysCount && subKeysCount > 0 ? subKeysCount : null },
           ]}
         />
-        <div className="chn-actions">
-          {tab === "routes" ? (
-            <>
-              <button type="button" className="ti-key" onClick={openConnect}>
-                <Icon name="mesh" size={14} />
-                接入 Mesh
-              </button>
-              <button type="button" className="ti-key is-ink" onClick={openCreate}>
-                <Icon name="plus" size={14} />
-                新建通道
-              </button>
-              <button
-                type="button"
-                className="ti-key is-icon tip-end"
-                disabled={refreshing}
-                onClick={() => void refresh()}
-                aria-label="刷新"
-                data-tip="刷新"
-              >
-                <Icon name="refresh" size={14} className={refreshing ? "is-spinning" : undefined} />
-              </button>
-            </>
-          ) : (
-            <>
-              <button type="button" className="ti-key is-ink" onClick={() => setSubKeyCreateSignal((n) => n + 1)}>
-                <Icon name="plus" size={14} />
-                新建子密钥
-              </button>
-              <button
-                type="button"
-                className="ti-key is-icon tip-end"
-                onClick={() => setSubKeyReloadSignal((n) => n + 1)}
-                aria-label="刷新"
-                data-tip="刷新"
-              >
-                <Icon name="refresh" size={14} />
-              </button>
-            </>
-          )}
-        </div>
+        <div className="chn-actions">{advancedActions}</div>
       </div>
 
-      {tab === "subkeys" ? (
-        <SubKeysSection
-          publicUrl={relay.gateway?.settings.publicUrl}
-          createSignal={subKeyCreateSignal}
-          reloadSignal={subKeyReloadSignal}
-        />
-      ) : tab === "priority" ? (
-        <RoutingPriorityPanel />
-      ) : tab === "pools" ? (
-        <FusionPoolsPanel />
-      ) : tab === "risk" ? (
-        <NetworkRiskPanel />
-      ) : (
-        <>
+      {advSub === "subkeys" ? (
+            <SubKeysSection
+              publicUrl={relay.gateway?.settings.publicUrl}
+              createSignal={subKeyCreateSignal}
+              reloadSignal={subKeyReloadSignal}
+            />
+          ) : (
+            <>
           {showFilterBar ? (
             <div className="chn-bar">
               <Segmented<Filter>
@@ -651,10 +660,11 @@ function ChannelsMainView({
           );
         })}
 
-        {/* 本地通道：用户建的（某个平台 + 挑进来的号），以及 Cursor。 */}
+        {/* 本地通道：用户建的（某个平台 + 挑进来的号），以及 Cursor 和内置号池。 */}
         {filteredLocals.map((ch) => {
           const isDefault = ch.id === defaultId;
           const isCursor = ch.id === "cursor";
+          const isPool = isBuiltinPool(ch);
           const allModels = modelsOf(ch);
           const isShared = sharedHostChannels.some((h) => h.channel_id === ch.id);
           const prefix = ch.prefixes[0]?.replace(/\/$/, "") || ch.id;
@@ -666,6 +676,11 @@ function ChannelsMainView({
           const unit = ch.platform === "provider" ? "家" : "个";
           const platformName = platformLabel(ch.platform);
           const openEditor = () => setEditor({ mode: "edit", channel: ch });
+          const onManageAccounts = isCursor
+            ? () => onGo(go("accounts", { platform: "cursor" }))
+            : isPool
+              ? () => onGo(routeForChannel(ch.platform, ch.id))
+              : openEditor;
           return (
             <article key={ch.id} className={`chn-card${isDefault ? " is-default" : ""}`}>
               <header className="chn-card-head">
@@ -693,7 +708,7 @@ function ChannelsMainView({
                       设为默认
                     </button>
                   ) : null}
-                  {!isCursor ? (
+                  {!isCursor && !isPool ? (
                     <button type="button" className="chn-card-edit" onClick={openEditor} aria-label={`编辑 ${ch.label}`} data-tip="编辑">
                       <Icon name="pencil" size={12} />
                     </button>
@@ -704,13 +719,19 @@ function ChannelsMainView({
                 <button
                   type="button"
                   className="chn-stat is-link"
-                  onClick={isCursor ? () => onGo(go("accounts", { platform: "cursor" })) : openEditor}
-                  title={total > 0 ? `${total} ${unit}${ch.platform === "provider" ? "供应商" : "号"}，${ready} ${unit}可用` : "还没挑号进来"}
+                  onClick={onManageAccounts}
+                  title={
+                    total > 0
+                      ? `${total} ${unit}${ch.platform === "provider" ? "供应商" : "号"}，${ready} ${unit}可用`
+                      : isCursor || isPool
+                        ? "去账号页管理号池"
+                        : "还没挑号进来"
+                  }
                 >
                   <span className="chn-stat-k">{ch.platform === "provider" ? "供应商" : "账号"}</span>
                   <span className="chn-stat-v">
                     <span className={`chn-dot ${tone}`} aria-hidden />
-                    {total > 0 ? `${total} ${unit}` : isCursor ? "未添加" : "未挑号"}
+                    {total > 0 ? `${total} ${unit}` : isCursor || isPool ? "未添加" : "未挑号"}
                     {total > 0 && ready < total ? <span className="chn-stat-warn">{ready} {unit}可用</span> : null}
                     <Icon name="chevron" size={11} className="chn-stat-go" />
                   </span>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chatgptTier, claudeTier, googleTier, grokTier, kiroTier, qoderTier, tierClass } from "./tier";
+import { chatgptTier, claudeTier, googleTier, kiroTier, qoderTier, tierClass } from "./tier";
 
 describe("subscription tiers", () => {
   it("ranks each platform's plans by where they sit in that platform, not by the word", () => {
@@ -15,11 +15,6 @@ describe("subscription tiers", () => {
     expect(googleTier("g1-ultra-tier")).toBe("ultra");
     expect(googleTier("free-tier")).toBe("free");
     expect(googleTier("something-new")).toBeNull();
-
-    expect(grokTier("SuperGrok Heavy")).toBe("ultra");
-    expect(grokTier("SuperGrok")).toBe("max");
-    expect(grokTier("X Premium+")).toBe("max");
-    expect(grokTier("X Premium")).toBe("pro");
 
     expect(claudeTier("Max 20x")).toBe("ultra");
     expect(claudeTier("Max")).toBe("max");

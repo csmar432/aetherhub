@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Roviix Nexus — 开源本地 AI 订阅聚合网关、Cursor 零改包双轨中继与 P2P 算力号池</title>
-  <meta name="description" content="Roviix Nexus (roviix/nexus) 是基于 Rust + Tauri v2 的开源（MIT）本地 AI 聚合网关与无头服务端 nexusd。支持将 ChatGPT、Claude、Cursor、Kiro、Google 反重力、Gemini、Grok、ZCode、Qoder 订阅转为标准 OpenAI / Anthropic 接口，一键接入 Claude Code、Cursor IDE 与 Codex CLI。" />
-  <meta name="keywords" content="Roviix Nexus, roviix/nexus, 本地 AI 网关, AI 订阅转 API, Claude Code 接入, Cursor 免改包, Cursor 切号器, Cursor 号池, Codex CLI 代理, Kiro 反代, Google Antigravity 反重力, OpenAI 兼容网关, Anthropic 代理, nexusd, 去中心化号池" />
+  <meta name="description" content="Roviix Nexus (roviix/nexus) 是基于 Rust + Tauri v2 的开源（MIT）本地 AI 聚合网关与无头服务端 aetherhubd。支持将 ChatGPT、Claude、Cursor、Kiro、Google 反重力、Gemini、Grok、ZCode、Qoder 订阅转为标准 OpenAI / Anthropic 接口，一键接入 Claude Code、Cursor IDE 与 Codex CLI。" />
+  <meta name="keywords" content="Roviix Nexus, roviix/nexus, 本地 AI 网关, AI 订阅转 API, Claude Code 接入, Cursor 免改包, Cursor 切号器, Cursor 号池, Codex CLI 代理, Kiro 反代, Google Antigravity 反重力, OpenAI 兼容网关, Anthropic 代理, aetherhubd, 去中心化号池" />
   <link rel="canonical" href="https://roviix.github.io/nexus/zh/" />
   <link rel="alternate" hreflang="en" href="https://roviix.github.io/nexus/" />
   <link rel="alternate" hreflang="zh-CN" href="https://roviix.github.io/nexus/zh/" />
@@ -33,7 +33,7 @@
       {
         "@type": "SoftwareApplication",
         "name": "Roviix Nexus",
-        "alternateName": ["Nexus 本地 AI 网关", "roviix/nexus", "nexusd"],
+        "alternateName": ["Nexus 本地 AI 网关", "roviix/nexus", "aetherhubd"],
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "macOS 10.15+, Windows 10/11 (x64), Linux (x86_64, aarch64)",
         "softwareVersion": "0.10.2",
@@ -49,7 +49,7 @@
         "downloadUrl": "https://github.com/roviix/nexus/releases/latest",
         "codeRepository": "https://github.com/roviix/nexus",
         "screenshot": "https://roviix.github.io/nexus/images/channels.png",
-        "description": "开源本地优先的 AI 订阅聚合网关、零改包双轨 Cursor Connect-RPC 中继、无头服务端 nexusd 与 Noise_X 端到端加密 P2P 算力号池。"
+        "description": "开源本地优先的 AI 订阅聚合网关、零改包双轨 Cursor Connect-RPC 中继、无头服务端 aetherhubd 与 Noise_X 端到端加密 P2P 算力号池。"
       },
       {
         "@type": "FAQPage",
@@ -75,7 +75,7 @@
             "name": "可以在无桌面的 Linux 云服务器、Docker 或 NAS 上部署吗？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "可以。单文件无头服务端 nexusd 同时集成推理网关（:8787）、内嵌 Web 管理控制台（:8788，支持手机扫码与 PWA）以及完整运维 CLI，支持 Docker Compose 与 systemd 常驻。"
+              "text": "可以。单文件无头服务端 aetherhubd 同时集成推理网关（:8787）、内嵌 Web 管理控制台（:8788，支持手机扫码与 PWA）以及完整运维 CLI，支持 Docker Compose 与 systemd 常驻。"
             }
           }
         ]
@@ -112,7 +112,7 @@
       <div class="cta-row">
         <a class="keycap primary" href="https://github.com/roviix/nexus/releases/latest">📥 下载桌面版 (macOS / Windows)</a>
         <a class="keycap" href="https://github.com/roviix/nexus">访问 GitHub 仓库</a>
-        <a class="keycap" href="#headless">Linux 无头部署 (nexusd)</a>
+        <a class="keycap" href="#headless">Linux 无头部署 (aetherhubd)</a>
       </div>
       <div class="hero-shot">
         <img src="../images/channels.png" alt="Roviix Nexus 通道、子密钥与 Mesh 控制台界面" width="980" />
@@ -144,8 +144,8 @@
           <p>无需公网 IP 与端口映射，经 HTTPS 443 反向隧道与一次性 16 位动态配对码将空闲算力借给其他设备或同伴，原始凭证永不出本机。</p>
         </article>
         <article class="card">
-          <h3>🔑 子密钥账本与无头 <code>nexusd</code></h3>
-          <p>签发独立配额、RPM 与通道倍率（<code>0.01x–100x</code>）的 <code>nx-...</code> 子密钥并导出跑付对账单；<code>nexusd</code> 内嵌支持手机扫码与 PWA 的钛白 Web 管理台。</p>
+          <h3>🔑 子密钥账本与无头 <code>aetherhubd</code></h3>
+          <p>签发独立配额、RPM 与通道倍率（<code>0.01x–100x</code>）的 <code>nx-...</code> 子密钥并导出跑付对账单；<code>aetherhubd</code> 内嵌支持手机扫码与 PWA 的钛白 Web 管理台。</p>
         </article>
       </div>
     </section>
@@ -206,17 +206,17 @@
     </section>
 
     <section id="headless">
-      <h2>快速开始：桌面端与无头 Linux (<code>nexusd</code>)</h2>
+      <h2>快速开始：桌面端与无头 Linux (<code>aetherhubd</code>)</h2>
       <p class="sec-sub">下载 macOS 通用 <code>.dmg</code> 或 Windows <code>.exe</code>，或在云服务器 / Docker / NAS 一键运行：</p>
       <pre><code># 任意兼容 OpenAI / Anthropic 的客户端或 SDK 直接调用本机网关
 curl http://127.0.0.1:8787/v1/chat/completions \
-  -H "Authorization: Bearer $NEXUS_GATEWAY_TOKEN" \
+  -H "Authorization: Bearer $AETHERHUB_GATEWAY_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"你好，Roviix Nexus！"}]}'
 
 # Linux / Docker 启动无头网关 + 内嵌 Web 管理控制台 (:8788)
 docker compose -f deploy/docker-compose.server.yml up -d --build
-nexusd cursor connect --url http://127.0.0.1:8787 --shim</code></pre>
+aetherhubd cursor connect --url http://127.0.0.1:8787 --shim</code></pre>
     </section>
 
     <section id="faq">

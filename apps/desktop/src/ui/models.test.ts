@@ -99,7 +99,7 @@ describe("sourceRail", () => {
       ],
     ],
     ["chatgpt", [local({ id: "chatgpt/gpt-5.4", vendor: "openai" }), local({ id: "chatgpt/gpt-5.5", vendor: "openai" })]],
-    ["studio", [local({ id: "studio/claude-sonnet-5", vendor: "nexus-mesh" })]],
+    ["studio", [local({ id: "studio/claude-sonnet-5", vendor: "aetherhub-mesh" })]],
   ]);
   const CURSOR: SourceInput = { id: "cursor", label: "Cursor" };
   const CHATGPT: SourceInput = { id: "chatgpt", label: "ChatGPT" };

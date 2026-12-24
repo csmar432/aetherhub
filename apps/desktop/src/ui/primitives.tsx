@@ -736,6 +736,14 @@ const PATHS: Record<string, ReactNode> = {
       <path d="M11.5 12H21M18 12v3M15 12v2.2" />
     </>
   ),
+  qr: (
+    <>
+      <rect x="3.5" y="3.5" width="6.2" height="6.2" rx="1.2" />
+      <rect x="14.3" y="3.5" width="6.2" height="6.2" rx="1.2" />
+      <rect x="3.5" y="14.3" width="6.2" height="6.2" rx="1.2" />
+      <path d="M14.3 14.3h2.4v2.4h-2.4zM18.1 14.3h2.4M14.3 18.1h2.4M18.1 18.1h2.4v2.4" />
+    </>
+  ),
   mail: (
     <>
       <rect x="3" y="5.5" width="18" height="13" rx="2.4" />

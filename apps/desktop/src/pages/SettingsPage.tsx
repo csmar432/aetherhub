@@ -559,7 +559,6 @@ const SCOPE_LABEL: Record<string, string> = {
   gateway: "网关",
   switcher: "切号",
   accounts: "账号",
-  sand: "Sand",
   crsr: "CRSR",
 };
 

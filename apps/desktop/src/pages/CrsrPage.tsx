@@ -2,13 +2,16 @@
  * CRSR 页 —— 给本机 Cursor 打独立鉴权补丁。
  *
  * 装补丁是一次性的机制；用哪个号在账号抽屉里点「用作 CRSR 通道」，不必重装。
- * 装 / 卸 / 还原都会退出 Cursor，所以动手前先确认；进度框和结束提示与 Sand 那一档共用一套。
+ * 装 / 卸 / 还原都会退出 Cursor，所以动手前先确认。
  */
 import { useCallback, useEffect, useState } from "react";
 import { accounts as accountsApi, crsr, onCrsrProgress } from "../ipc/api";
 import type { Account, CrsrBackup, CrsrOutcome, CrsrProgress, CrsrStatus } from "../ipc/types";
+import { gatewayChanged } from "../relay/gatewayBus";
 import { go, type Route } from "../shell/nav";
 import { Banner, Empty, ErrorNote, Icon, Modal, Spinner, Switch } from "../ui/primitives";
+import { shownEmail, useEmailMask } from "../ui/privacy";
+import { Select } from "../ui/Select";
 import { confirm } from "../ui/confirm";
 import { toast } from "../ui/toast";
 import { timeAgo, timeUntil } from "../ui/format";
@@ -21,7 +24,7 @@ import {
   patchToastTitle,
   type PatchOp,
   type PatchRun,
-} from "./SandPage";
+} from "./patchUi";
 
 export const STEP_LABEL: Record<CrsrProgress["step"], string> = {
   preflight: "预检版本与锚点",
@@ -50,7 +53,16 @@ export function crsrOutcomeText(o: CrsrOutcome, needsAccount: boolean): string {
 /**
  * `embedded`：作为「计费补丁」页的一档渲染时，标题降一级——页头由外层给。
  */
-export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void; embedded?: boolean }) {
+export function CrsrPage({
+  onGo,
+  embedded = false,
+  onStatusChange,
+}: {
+  onGo: (r: Route) => void;
+  embedded?: boolean;
+  onStatusChange?: () => void;
+}) {
+  const [masked] = useEmailMask();
   const [status, setStatus] = useState<CrsrStatus | null>(null);
   const [backups, setBackups] = useState<CrsrBackup[]>([]);
   const [accountList, setAccountList] = useState<Account[]>([]);
@@ -95,6 +107,7 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
       await crsr.mintForAccount(selectedAcctId);
       toast.ok("CRSR 通道账号已切换（下一条请求直接生效，无需重打补丁）");
       await reload();
+      onStatusChange?.();
     } catch (e) {
       toast.error("切换 CRSR 账号失败", { detail: e });
       setError(e);
@@ -109,7 +122,9 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
     try {
       await crsr.clearCredential();
       toast.ok("已清除本地 CRSR 凭证");
+      gatewayChanged();
       await reload();
+      onStatusChange?.();
     } catch (e) {
       toast.error("清除凭证失败", { detail: e });
       setError(e);
@@ -141,7 +156,9 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
       const pending = o.status.complete && !o.status.credential;
       setTask({ op, phase: "ok", summary: crsrOutcomeText(o, pending) });
       toast.ok(patchToastTitle("CRSR 补丁", op, o.wrote));
+      if (op === "uninstall" || op === "restore") gatewayChanged();
       crsr.backups().then(setBackups, setError);
+      onStatusChange?.();
     } catch (e) {
       setTask({ op, phase: "failed", error: e });
       toast.error(`CRSR 补丁${PATCH_OP_VERB[op]}失败`, { detail: e });
@@ -230,7 +247,7 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
                 hint={
                   isGrokBuildRewrittenAgentsVersion(status.cursorVersion)
                     ? "3.32 起官方重写了独立 Agents Window，补丁锚点需重新核验，当前应用不会被改动；如需零补丁走本机网关，可直接使用网关的直连接管（--test-backend-url）。"
-                    : "等待适配即可，Cursor 不会被改动。版本与 Sand 通道绑在同一份 Cursor 发行上。"
+                    : "等待适配即可，Cursor 不会被改动。"
                 }
               />
             </div>
@@ -241,12 +258,7 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
               <Banner
                 tone="bad"
                 title={status.sandConflict}
-                hint="两条补丁改的是同一段 applyAuthorization，不能同时装。"
-                action={
-                  <button type="button" className="btn btn-sm" onClick={() => onGo(go("panel", { mode: "sand" }))}>
-                    去 Sand 那一档
-                  </button>
-                }
+                hint="盘上检测到旧版补丁残留，请先清理或重新安装原版 Cursor 后再安装 CRSR 补丁。"
               />
             </div>
           ) : null}
@@ -275,19 +287,22 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
             <div className="panel" style={{ marginTop: 12, padding: "12px 14px" }}>
               <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                 <span className="muted" style={{ fontSize: 12 }}>快速切换 API Key / 账号：</span>
-                <select
-                  className="input"
-                  style={{ flex: 1, minWidth: 220 }}
-                  value={selectedAcctId}
-                  onChange={(e) => setSelectedAcctId(e.target.value)}
-                  disabled={switchingAcct || busy}
-                >
-                  {accountList.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.email} ({a.membership ?? "free"}){a.hasApiKey ? " · crsr_ Key" : " · session"}
-                    </option>
-                  ))}
-                </select>
+                <div style={{ flex: "1 1 240px", minWidth: 0 }}>
+                  <Select<string>
+                    value={selectedAcctId}
+                    onChange={setSelectedAcctId}
+                    label="选择 CRSR 通道账号"
+                    size="sm"
+                    searchable
+                    disabled={switchingAcct || busy}
+                    options={accountList.map((a) => ({
+                      value: a.id,
+                      label: shownEmail(a.email, masked),
+                      text: `${a.email} ${a.membership ?? "free"}`,
+                      meta: `${a.membership ?? "free"} · ${a.hasApiKey ? "crsr_ Key" : "session"}`,
+                    }))}
+                  />
+                </div>
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
@@ -344,7 +359,7 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
                 !status.versionSupported
                   ? "版本未适配"
                   : status.sandConflict
-                    ? "先卸载 Sand"
+                    ? "盘上存在旧补丁冲突"
                     : status.complete
                       ? "已是目标状态，点一下会重启 Cursor"
                       : "会退出 Cursor，改动前自动备份"
@@ -429,7 +444,7 @@ function StatusCard({ status }: { status: CrsrStatus }) {
         <span className={`sand-dot ${dot}`} />
         <strong className="sandcard-state">{state}</strong>
         <span className="grow" />
-        {/* 已打上补丁的锚点 / 应打的锚点。和 Sand 那一档同一种写法：「n / m 处匹配」。 */}
+        {/* 已打上补丁的锚点 / 应打的锚点：「n / m 处匹配」。 */}
         <span className="sandcard-n">
           <b>{status.hits}</b>
           <span className="faint"> / {status.expectedHits}</span> 处匹配
@@ -450,6 +465,7 @@ function StatusCard({ status }: { status: CrsrStatus }) {
 }
 
 function CurrentAccount({ status, onGoAccounts }: { status: CrsrStatus; onGoAccounts: () => void }) {
+  const [masked] = useEmailMask();
   const cred = status.credential;
   return (
     <div className="cx-kv-row" style={{ marginTop: 8 }}>
@@ -457,7 +473,7 @@ function CurrentAccount({ status, onGoAccounts }: { status: CrsrStatus; onGoAcco
       <span className={`cx-kv-v${cred ? "" : " is-off"}`}>
         {cred ? (
           <>
-            <span className="mono">{cred.accountEmail ?? "未知"}</span>
+            <span className="mono">{cred.accountEmail ? shownEmail(cred.accountEmail, masked) : "未知"}</span>
             {cred.expired ? " · 下一发自动续" : ` · ${timeUntil(cred.expiresAtMs)}续`}
           </>
         ) : (

@@ -2,22 +2,33 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_ROUTE, go, NAV_GROUPS, navOwns, parseRoute, routeHash, SECTIONS, SETTINGS_TABS } from "./nav";
 
 describe("route ⇄ hash", () => {
-  it("round-trips every section", () => {
+  it("round-trips every primary section", () => {
     for (const s of SECTIONS) {
       const r = go(s.id);
       expect(parseRoute(routeHash(r))).toEqual(r);
     }
   });
 
-  it("carries channel and model for connect / models", () => {
+  it("carries connect tabs, client, channel and model", () => {
     const r = go("connect", { channel: "chatgpt", model: "gpt-5.6-sol" });
     expect(routeHash(r)).toBe("#connect?channel=chatgpt&model=gpt-5.6-sol");
     expect(parseRoute(routeHash(r))).toEqual(r);
-    expect(parseRoute("#models?channel=grok")).toEqual({ section: "models", channel: "grok" });
+    expect(parseRoute("#models?channel=kiro")).toEqual({ section: "models", channel: "kiro" });
     expect(parseRoute("#connect?model=gpt-5.6-sol")).toEqual({ section: "connect", model: "gpt-5.6-sol" });
-    // 上一版把号源写在子路径里：`#connect/local` 落回接入页。
     expect(parseRoute("#connect/local")).toEqual({ section: "connect" });
     expect(parseRoute("#models/local")).toEqual({ section: "models" });
+
+    const rRouting = go("connect", { connectTab: "routing" });
+    expect(routeHash(rRouting)).toBe("#connect?tab=routing");
+    expect(parseRoute(routeHash(rRouting))).toEqual(rRouting);
+
+    const rPool = go("connect", { connectTab: "pool" });
+    expect(routeHash(rPool)).toBe("#connect?tab=pool");
+    expect(parseRoute(routeHash(rPool))).toEqual(rPool);
+
+    const rCh = go("connect", { connectTab: "channels", sub: "subkeys" });
+    expect(routeHash(rCh)).toBe("#connect?tab=channels&sub=subkeys");
+    expect(parseRoute(routeHash(rCh))).toEqual(rCh);
   });
 
   it("puts the playground's view in the path and its model in the query", () => {
@@ -26,24 +37,35 @@ describe("route ⇄ hash", () => {
       expect(routeHash(r)).toBe(`#playground/${view}`);
       expect(parseRoute(routeHash(r))).toEqual(r);
     }
-    // 模型广场「试一下」把模型带进来：子项 + 模型都要能往返。
     const r = go("playground", { view: "image", model: "gpt-image-1" });
     expect(routeHash(r)).toBe("#playground/image?model=gpt-image-1");
     expect(parseRoute(routeHash(r))).toEqual(r);
     expect(parseRoute("#playground")).toEqual({ section: "playground" });
     expect(parseRoute("#playground/nope?source=mars")).toEqual({ section: "playground" });
     expect(parseRoute("#playground?model=a/b c")).toEqual({ section: "playground", model: "a/b c" });
-    // 别的页不认 view。
     expect(go("connect", { view: "assets" })).toEqual({ section: "connect" });
-    // 模型 id 里的字符要能安全往返。
     const odd = go("connect", { model: "a/b c&d" });
     expect(parseRoute(routeHash(odd))).toEqual(odd);
   });
 
-  it("carries an email for the switcher", () => {
-    const r = go("switcher", { email: "a+b@example.com" });
-    expect(routeHash(r)).toBe("#switcher?email=a%2Bb%40example.com");
-    expect(parseRoute(routeHash(r))).toEqual(r);
+  it("redirects switcher & panel routes into accounts/cursor sub-tabs", () => {
+    const sw = go("switcher", { email: "a+b@example.com" });
+    expect(sw).toEqual({ section: "accounts", platform: "cursor", accountTab: "switcher", email: "a+b@example.com" });
+    expect(routeHash(sw)).toBe("#accounts/cursor?tab=switcher&email=a%2Bb%40example.com");
+    expect(parseRoute(routeHash(sw))).toEqual(sw);
+    expect(parseRoute("#switcher?email=a%2Bb%40example.com")).toEqual(sw);
+
+    const pnl = go("panel", { mode: "crsr" });
+    expect(pnl).toEqual({ section: "accounts", platform: "cursor", accountTab: "panel", mode: "crsr" });
+    expect(routeHash(pnl)).toBe("#accounts/cursor?tab=panel&mode=crsr");
+    expect(parseRoute(routeHash(pnl))).toEqual(pnl);
+    expect(parseRoute("#panel/crsr")).toEqual(pnl);
+    expect(parseRoute("#crsr")).toEqual(pnl);
+    expect(parseRoute("#sand")).toEqual({ section: "accounts", platform: "cursor", accountTab: "panel" });
+    expect(parseRoute("#use/sand")).toEqual({ section: "accounts", platform: "cursor", accountTab: "panel" });
+    expect(parseRoute("#panel/sand")).toEqual({ section: "accounts", platform: "cursor", accountTab: "panel" });
+    expect(parseRoute("#panel/whatever")).toEqual({ section: "accounts", platform: "cursor", accountTab: "panel" });
+    expect(parseRoute("#use")).toEqual({ section: "accounts", platform: "cursor", accountTab: "switcher" });
   });
 
   it("puts the settings tab in the path so other pages can land on it", () => {
@@ -54,40 +76,28 @@ describe("route ⇄ hash", () => {
     }
     expect(parseRoute("#settings")).toEqual({ section: "settings" });
     expect(parseRoute("#settings/nope")).toEqual({ section: "settings" });
-    // 别的页不认 tab。
-    expect(go("channels", { tab: "advanced" })).toEqual({ section: "channels" });
+    expect(go("connect", { tab: "advanced" })).toEqual({ section: "connect" });
   });
 
-  it("maps legacy gateway routes onto overview", () => {
+  it("maps legacy gateway and channels routes onto overview / connect", () => {
     expect(parseRoute("#gateway")).toEqual({ section: "overview" });
     expect(parseRoute("#use/gateway")).toEqual({ section: "overview" });
     expect(parseRoute("#gateway/pool")).toEqual({ section: "overview" });
-    // 别的页不认 sub。
     expect(go("accounts", { sub: "pool" })).toEqual({ section: "accounts" });
-  });
 
-  it("handles channels pool and models sub-paths via query", () => {
-    const rPool = go("channels", { channel: "chatgpt", sub: "pool" });
-    expect(routeHash(rPool)).toBe("#channels?channel=chatgpt&sub=pool");
-    expect(parseRoute(routeHash(rPool))).toEqual({
-      section: "channels",
+    expect(parseRoute("#channels")).toEqual({ section: "connect", connectTab: "channels" });
+    expect(parseRoute("#channels?sub=priority")).toEqual({ section: "connect", connectTab: "routing" });
+    expect(parseRoute("#channels?sub=pool")).toEqual({ section: "connect", connectTab: "pool" });
+    expect(parseRoute("#channels?sub=subkeys")).toEqual({ section: "connect", connectTab: "channels", sub: "subkeys" });
+    expect(parseRoute("#channels?channel=chatgpt&sub=pool")).toEqual({
+      section: "connect",
+      connectTab: "channels",
       channel: "chatgpt",
       sub: "pool",
     });
-
-    const rModels = go("channels", { channel: "cursor", sub: "models" });
-    expect(routeHash(rModels)).toBe("#channels?channel=cursor&sub=models");
-    expect(parseRoute(routeHash(rModels))).toEqual({
-      section: "channels",
+    expect(parseRoute("#channels?channel=cursor&sub=models")).toEqual({
+      section: "models",
       channel: "cursor",
-      sub: "models",
-    });
-
-    const rSubKeys = go("channels", { sub: "subkeys" });
-    expect(routeHash(rSubKeys)).toBe("#channels?sub=subkeys");
-    expect(parseRoute(routeHash(rSubKeys))).toEqual({
-      section: "channels",
-      sub: "subkeys",
     });
   });
 
@@ -108,33 +118,34 @@ describe("route ⇄ hash", () => {
   });
 
   it("carries the account platform as a sub-path, defaulting to Cursor", () => {
-    expect(go("accounts", { platform: "chatgpt" })).toEqual({ section: "accounts", platform: "chatgpt" });
-    expect(routeHash(go("accounts", { platform: "chatgpt" }))).toBe("#accounts/chatgpt");
-    expect(parseRoute("#accounts/chatgpt")).toEqual({ section: "accounts", platform: "chatgpt" });
-    expect(routeHash(go("accounts", { platform: "grok" }))).toBe("#accounts/grok");
-    expect(parseRoute("#accounts/grok")).toEqual({ section: "accounts", platform: "grok" });
-    expect(routeHash(go("accounts", { platform: "kiro" }))).toBe("#accounts/kiro");
-    expect(parseRoute("#accounts/kiro")).toEqual({ section: "accounts", platform: "kiro" });
-    expect(routeHash(go("accounts", { platform: "zcode" }))).toBe("#accounts/zcode");
-    expect(parseRoute("#accounts/zcode")).toEqual({ section: "accounts", platform: "zcode" });
-    expect(routeHash(go("accounts", { platform: "provider" }))).toBe("#accounts/provider");
-    expect(parseRoute("#accounts/provider")).toEqual({ section: "accounts", platform: "provider" });
-    expect(routeHash(go("accounts", { platform: "qoder" }))).toBe("#accounts/qoder");
-    expect(parseRoute("#accounts/qoder")).toEqual({ section: "accounts", platform: "qoder" });
-    expect(routeHash(go("accounts", { platform: "claude" }))).toBe("#accounts/claude");
-    expect(parseRoute("#accounts/claude")).toEqual({ section: "accounts", platform: "claude" });
-    expect(routeHash(go("accounts", { platform: "antigravity" }))).toBe("#accounts/antigravity");
-    expect(parseRoute("#accounts/antigravity")).toEqual({ section: "accounts", platform: "antigravity" });
-    // 接入页带客户端；上一版的 `?provider=` 落到供应商通道。
+    for (const p of ["chatgpt", "kiro", "zcode", "qoder", "claude", "antigravity", "provider"] as const) {
+      expect(go("accounts", { platform: p })).toEqual({ section: "accounts", platform: p });
+      expect(routeHash(go("accounts", { platform: p }))).toBe(`#accounts/${p}`);
+      expect(parseRoute(`#accounts/${p}`)).toEqual({ section: "accounts", platform: p });
+    }
+    for (const cat of [
+      "amazon-quick",
+      "trae",
+      "loomy",
+      "quwork",
+      "raccoon",
+      "codearts",
+      "kimicode",
+      "catpaw",
+      "workbuddy",
+      "doubao",
+      "presets",
+    ] as const) {
+      expect(routeHash(go("accounts", { platform: "provider", category: cat }))).toBe(`#accounts/provider?cat=${cat}`);
+      expect(parseRoute(`#accounts/provider?cat=${cat}`)).toEqual({ section: "accounts", platform: "provider", category: cat });
+    }
     expect(routeHash(go("connect", { client: "codex", channel: "chatgpt" }))).toBe("#connect?client=codex&channel=chatgpt");
     expect(parseRoute("#connect?client=codex&channel=chatgpt")).toEqual({ section: "connect", client: "codex", channel: "chatgpt" });
     expect(parseRoute("#connect?client=nope")).toEqual({ section: "connect" });
     expect(parseRoute("#connect?provider=abc")).toEqual({ section: "connect", channel: "provider" });
     expect(go("models", { client: "claude" })).toEqual({ section: "models" });
-    // 没写平台 = Cursor（页面自己取默认），地址保持最短。
     expect(routeHash(go("accounts"))).toBe("#accounts");
     expect(parseRoute("#accounts/nope")).toEqual({ section: "accounts" });
-    // 别的页不认平台。
     expect(go("overview", { platform: "chatgpt" })).toEqual({ section: "overview" });
   });
 
@@ -144,48 +155,28 @@ describe("route ⇄ hash", () => {
     expect(parseRoute("#connect/whatever")).toEqual({ section: "connect" });
     expect(parseRoute("#/models")).toEqual({ section: "models" });
   });
-
-  it("maps last version's hashes onto the new pages", () => {
-    expect(parseRoute("#use/gateway")).toEqual({ section: "overview" });
-    expect(parseRoute("#use/switcher")).toEqual({ section: "switcher" });
-    expect(parseRoute("#use/sand")).toEqual({ section: "panel", mode: "sand" });
-    expect(parseRoute("#sand")).toEqual({ section: "panel", mode: "sand" });
-    expect(parseRoute("#crsr")).toEqual({ section: "panel", mode: "crsr" });
-    // 新地址自己也带档位，认不出的档位就回缺省（页面按盘上决定）。
-    expect(parseRoute("#panel/crsr")).toEqual({ section: "panel", mode: "crsr" });
-    expect(parseRoute("#panel/whatever")).toEqual({ section: "panel" });
-    expect(routeHash(go("panel", { mode: "sand" }))).toBe("#panel/sand");
-    expect(parseRoute("#use")).toEqual({ section: "switcher" });
-  });
 });
 
 describe("sidebar groups", () => {
-  it("organizes into three clear groups following mental flow (overview → supply → use)", () => {
+  it("organizes into 5 primary items across 3 clear groups (overview → sources/gateway → use)", () => {
     const placed = NAV_GROUPS.flatMap((g) => g.items);
     expect(new Set(placed).size).toBe(placed.length);
-    expect(placed).toEqual([
-      "overview",
-      "accounts",
-      "channels",
-      "connect",
-      "panel",
-      "models",
-      "playground",
-    ]);
+    expect(placed).toEqual(["overview", "accounts", "connect", "models", "playground"]);
   });
 
-  it("Cursor 专属准备下线：侧栏不摆它，两页地址照旧认", () => {
+  it("keeps accounts/connect owning legacy sub-sections", () => {
     expect(NAV_GROUPS.flatMap((g) => g.items)).not.toContain("switcher");
-    expect(navOwns("accounts", "panel")).toBe(false);
-    expect(navOwns("accounts", "switcher")).toBe(false);
-    expect(parseRoute("#switcher")).toEqual({ section: "switcher" });
-    expect(parseRoute("#panel/sand")).toEqual({ section: "panel", mode: "sand" });
+    expect(NAV_GROUPS.flatMap((g) => g.items)).not.toContain("panel");
+    expect(NAV_GROUPS.flatMap((g) => g.items)).not.toContain("channels");
+    expect(navOwns("accounts", "panel")).toBe(true);
+    expect(navOwns("accounts", "switcher")).toBe(true);
+    expect(navOwns("connect", "channels")).toBe(true);
   });
 
-  it("organizes sources group", () => {
+  it("organizes sources group as 号源与网关", () => {
     const sources = NAV_GROUPS.find((g) => g.id === "sources")!;
-    expect(sources.label).toBe("号源与通道");
-    expect(sources.items).toEqual(["accounts", "channels"]);
+    expect(sources.label).toBe("号源与网关");
+    expect(sources.items).toEqual(["accounts", "connect"]);
   });
 
   it("organizes home group for overview", () => {
@@ -196,8 +187,7 @@ describe("sidebar groups", () => {
 
   it("organizes use group", () => {
     const use = NAV_GROUPS.find((g) => g.id === "use")!;
-    expect(use.label).toBe("接入与使用");
-    expect(use.items).toEqual(["connect", "panel", "models", "playground"]);
+    expect(use.label).toBe("使用");
+    expect(use.items).toEqual(["models", "playground"]);
   });
 });
-

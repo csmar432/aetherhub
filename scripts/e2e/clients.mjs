@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // 四个真实的编码客户端（Claude Code / Codex / Pi / DeepSeek Harness）经本机网关打到 Kiro 的端到端测试。
 //
-// 客户端的配置由产品自己的 `nexus_connect::apply` 写进隔离的 HOME（见
-// crates/nexus-connect/examples/apply_isolated.rs），不碰真实的 ~/.claude、~/.codex……
+// 客户端的配置由产品自己的 `aetherhub_connect::apply` 写进隔离的 HOME（见
+// crates/aetherhub-connect/examples/apply_isolated.rs），不碰真实的 ~/.claude、~/.codex……
 // 每个场景既看客户端的结果（尽量用落盘的文件内容，不依赖模型的措辞），也看网关账本
 // （通道是 kiro、状态 200）。串行执行，低并发：网关是共享的。
 //
@@ -12,7 +12,7 @@
 //   node scripts/e2e/clients.mjs --model kiro/kiro-claude-sonnet-4.5
 //
 // 准备（一次性）：
-//   cargo build -p nexus-connect --example apply_isolated
+//   cargo build -p aetherhub-connect --example apply_isolated
 //   Pi / DSH 装在 $NEXUS_E2E_TOOLS 下（npm install --ignore-scripts，见 README 里的说明）。
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
@@ -299,7 +299,7 @@ const available = {
 };
 
 if (!existsSync(APPLY)) {
-  console.error(`缺 ${APPLY}：先 cargo build -p nexus-connect --example apply_isolated`);
+  console.error(`缺 ${APPLY}：先 cargo build -p aetherhub-connect --example apply_isolated`);
   process.exit(2);
 }
 for (const client of ["claude", "codex", "pi", "dsh"]) {

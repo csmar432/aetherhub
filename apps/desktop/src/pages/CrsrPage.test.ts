@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { crsrOutcomeText, STEP_LABEL } from "./CrsrPage";
-import { isGrokBuildRewrittenAgentsVersion, patchRunTitle } from "./SandPage";
+import { isGrokBuildRewrittenAgentsVersion, patchRunTitle } from "./patchUi";
 import type { CrsrOutcome, CrsrStatus } from "../ipc/types";
 
 const outcome = (over: Partial<CrsrOutcome> = {}): CrsrOutcome => ({

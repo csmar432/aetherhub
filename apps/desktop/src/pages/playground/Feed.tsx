@@ -365,7 +365,7 @@ function useElapsed(since: number): number {
  */
 function isSilentThinkModel(model: string | null | undefined): boolean {
   const k = (model || "").toLowerCase();
-  return k.includes("grok-4.7") || k.includes("grok-4-7") || k.includes("4-7-0910") || k.includes("sand-cua");
+  return k.includes("grok-4.7") || k.includes("grok-4-7");
 }
 
 /** 只有「先想完再吐字」的模型才值得多说一句：那种空等一般人会当成卡死。 */

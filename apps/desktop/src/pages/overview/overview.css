@@ -141,6 +141,110 @@
   padding-right: 24px;
 }
 
+/* ── 实时通道健康条 ─────────────────────────────────────────────────────── */
+
+.ovw-channels-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 18px 14px;
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+  background: var(--color-surface);
+}
+
+.ovw-channels-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ovw-channels-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-muted);
+}
+
+.ovw-channels-fraction {
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+.ovw-channels-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.ovw-ch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.ovw-ch-pill:hover {
+  background: var(--ti-wash);
+  border-color: var(--color-line);
+}
+
+.ovw-ch-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.ovw-ch-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--dot-off);
+}
+
+.ovw-ch-dot.is-ok {
+  background: var(--ok);
+}
+
+.ovw-ch-dot.is-warn {
+  background: var(--warn);
+}
+
+.ovw-ch-dot.is-bad {
+  background: var(--bad);
+}
+
+.ovw-ch-name {
+  font-weight: 500;
+  color: var(--color-ink);
+}
+
+.ovw-ch-count {
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.ovw-ch-pill.is-warn .ovw-ch-count {
+  color: var(--warn);
+}
+
+.ovw-ch-pill.is-bad .ovw-ch-count {
+  color: var(--bad);
+}
+
 /* ── 卡片 ───────────────────────────────────────────────────────────────── */
 
 .ovw-card {

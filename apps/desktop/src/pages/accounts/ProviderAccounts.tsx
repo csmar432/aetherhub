@@ -1,18 +1,40 @@
 /**
- * 账号页的「供应商」：用户自己的 API Key 供应商，网关通道里的一个个「号」。
+ * 账号页的品牌化号源视图：承载 10 大内置协议号池（Amazon Quick / Trae IDE / Loomy / QuWork /
+ * 商汤小浣熊 / 华为 CodeArts / Kimi Code / 美团 CatPaw / WorkBuddy / 豆包）与 API 渠道（15 预设）。
  *
- * 和别的平台同一副骨架：工具栏（状态胶囊、搜索名称 / 地址 / 模型、接口格式筛子，「更多」里是
- * 全部测连通和重置接力状态）、卡片网格（末行左边是它在哪几条通道里，右边一枚测连通）、
- * 点卡片滑出详情抽屉（连通结果、模型清单、地址与 Key；页脚暂停 / 删除）。
- * 添加 / 编辑走 `KeyProviderModal`；新建时底部「同时放入通道」，加完就能在接入里选它。
+ * - 每个内置号池顶部提供能力驱动的标准化引导条（一键同步本机客户端 / 豆包内置扫码 / 折叠批量粘贴）；
+ * - 实时按对应通道读取网关接力状态（冷却 / 当前主用 / 耗尽）；
+ * - 每张号卡页脚内联展示专属代理线路与固定机器码风控标签（含强隔离未绑线路拦截预警）。
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { laneOf } from "../../gateway/channels";
-import { errorText, gateway, keyProviders } from "../../ipc/api";
-import type { ApiFormat, GatewayCandidateState, GatewayStatus, KeyProvider } from "../../ipc/types";
+import { accounts as accountsApi, errorText, gateway, keyProviders, providers as providerApi } from "../../ipc/api";
+import type {
+  ApiFormat,
+  DailyActionLedgerEntry,
+  DailyTaskSweepReport,
+  DoubaoLocalProbe,
+  DoubaoQrStart,
+  GatewayCandidateState,
+  GatewayStatus,
+  KeyProvider,
+  KimiCodeDeviceStart,
+  LoomyWechatQrStart,
+  RaccoonQrStart,
+  WebviewLoginStatusView,
+} from "../../ipc/types";
+import {
+  BATCH_API_PRESETS,
+  BUILTIN_POOL_API_FORMAT,
+  channelMeta,
+  type BuiltinPoolCategory,
+} from "../../registry/channels";
+import { ChannelLogo } from "../../relay/ChannelPicker";
 import { gatewayChanged, onGatewayChanged } from "../../relay/gatewayBus";
-import { go, type Route } from "../../shell/nav";
-import { Empty, ErrorNote, Icon } from "../../ui/primitives";
+import { go, type ProviderCategory, type Route } from "../../shell/nav";
+import { CopyButton, Empty, ErrorNote, Icon, Spinner } from "../../ui/primitives";
+import { QrCodeSvg } from "../../ui/QrCode";
+import { Segmented } from "../../ui/Segmented";
 import { Select } from "../../ui/Select";
 import { toast } from "../../ui/toast";
 import { fmtMs } from "../../ui/traffic";
@@ -23,6 +45,7 @@ import { eachLimit, SkeletonCards } from "./ChatGptProviderParts";
 import { GatewayCard } from "./GatewayCard";
 import { KeyProviderModal } from "./KeyProviderModal";
 import {
+  builtinPoolCategoryOf,
   FORMAT_ORDER,
   formatLabel,
   hostOf,
@@ -35,32 +58,415 @@ import {
 } from "./keyModel";
 import { accountsChanged } from "./platformCounts";
 import { ProviderDrawer } from "./ProviderDrawer";
+import {
+  AccountRiskBadges,
+  applyIsolationBatch,
+  DEFAULT_RISK_PRESELECT,
+  RiskPreselectRow,
+  useAccountRiskMap,
+  type RiskPreselectValue,
+} from "./RiskPreselectRow";
+import { WebviewLoginPanel } from "./WebviewLoginPanel";
 import "./acct-chatgpt-provider.css";
 
 type View = "all" | ProviderBucket;
 type FormatFilter = "all" | ApiFormat;
+type DoubaoLoginTab = "webview" | "qr" | "sms";
+type LoomyLoginTab = "wechat_qr" | "sms" | "webview";
+type RaccoonLoginTab = "webview" | "wechat_qr";
+
+/** 支持「官方隔离窗口登录」直捕入池的内置号池（豆包已有专属三模登录面板，Kimi Code 走原生设备码授权）。 */
+const WEBVIEW_POOL_CATEGORIES = new Set<BuiltinPoolCategory>([
+  "catpaw",
+  "raccoon",
+  "loomy",
+  "quwork",
+  "workbuddy",
+  "trae",
+  "codearts",
+  "amazon-quick",
+]);
+
+/** 支持每日签到与积分/额度同步的内置号池。 */
+const DAILY_CAPABLE_POOLS = new Set<BuiltinPoolCategory>([
+  "workbuddy",
+  "trae",
+  "loomy",
+  "quwork",
+  "raccoon",
+  "doubao",
+  "codearts",
+  "kimicode",
+]);
+
+function clientSurfaceBadge(
+  apiFormat: ApiFormat,
+  rawSurface?: string | null,
+): { label: string; title: string } | null {
+  const norm = (rawSurface ?? "").trim().toLowerCase();
+  if (apiFormat === "workbuddy") {
+    switch (norm) {
+      case "workbuddy":
+        return {
+          label: "WorkBuddy 出口",
+          title: "当前协议出口身份：WorkBuddy 桌面端（可在详情抽屉切换）",
+        };
+      case "codebuddy-ide":
+        return {
+          label: "IDE 出口",
+          title: "当前协议出口身份：CodeBuddy IDE（可在详情抽屉切换）",
+        };
+      case "codebuddy-cli":
+      case "":
+      default:
+        return {
+          label: "CLI 出口",
+          title: "当前协议出口身份：CodeBuddy CLI（推荐默认，可在详情抽屉切换）",
+        };
+    }
+  }
+  if (apiFormat === "trae") {
+    switch (norm) {
+      case "trae-solo":
+        return {
+          label: "SOLO 出口",
+          title: "当前协议出口身份：Trae SOLO（可在详情抽屉切换）",
+        };
+      case "trae-ide":
+      case "":
+      default:
+        return {
+          label: "IDE 出口",
+          title: "当前协议出口身份：Trae IDE（可在详情抽屉切换）",
+        };
+    }
+  }
+  return null;
+}
+
+function QrVisual({ url, alt }: { url: string; alt: string }) {
+  if (url.trim().startsWith("data:")) {
+    return <img src={url} alt={alt} className="prov-doubao-qr-img" />;
+  }
+  return <QrCodeSvg text={url} size={136} className="prov-doubao-qr-img" />;
+}
+
+function entryBalanceOf(entry: DailyActionLedgerEntry): string | null {
+  const ext = entry as DailyActionLedgerEntry & { creditsAfter?: string | number | null };
+  if (ext.creditsAfter != null && String(ext.creditsAfter).trim()) {
+    return String(ext.creditsAfter).trim();
+  }
+  return entry.balanceText?.trim() || null;
+}
+
+function todayLocalDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+interface BrandPasteMeta {
+  subtitle: string;
+  pastePlaceholder: string;
+  pasteHint: string;
+}
+
+const BRAND_PASTE_META: Record<BuiltinPoolCategory, BrandPasteMeta> = {
+  "amazon-quick": {
+    subtitle: "推荐优先使用「一键同步本机」同步本机 Amazon Quick / Outpost 客户端登录态，亦支持官方隔离窗口或批量粘贴会话凭证接入号池。",
+    pastePlaceholder: 'quick-1----{"accessToken":"..."}\n或直接粘贴会话凭证 JSON / 单行 Token',
+    pasteHint:
+      "推荐优先点击上方「一键同步本机」自动导入本机 Amazon Quick / Outpost 客户端登录态；手动粘贴支持每行一条（备注----凭证）或会话凭证 JSON。",
+  },
+  trae: {
+    subtitle: "支持字节 Trae 官方回环 OAuth 登录（Trae IDE / Trae SOLO 出口自由切换）、本机一键同步与国内外多号池轮询。",
+    pastePlaceholder: "trae-1----eyJhbGciOi...\neyJhbGciOi...",
+    pasteHint:
+      "推荐使用上方「官方隔离窗口登录」（官方 OAuth 回环）或「一键同步本机」；手动提取可读取客户端 User/globalStorage/storage.json 中的 iCubeAuthInfo。",
+  },
+  loomy: {
+    subtitle: "支持原生微信扫码登录与手机验证码登录（支持代理隔离与机码锁定），亦支持一键同步本机 Loomy 客户端或批量粘贴入池。",
+    pastePlaceholder: "loomy-1----token...\ntoken...",
+    pasteHint:
+      "推荐直接使用上方「微信扫码 / 短信登录」或「一键同步本机」；手动粘贴支持每行一条（备注----凭证）或整段 JSON。",
+  },
+  quwork: {
+    subtitle: "推荐优先使用「一键同步本机」同步本机微服 QuWork / Outpost 客户端会话，亦支持官方隔离窗口或粘贴多号凭证纳入聚合号池。",
+    pastePlaceholder: "quwork-1----token...\ntoken...",
+    pasteHint:
+      "推荐优先点击上方「一键同步本机」直接读取本机 QuWork / Outpost 客户端会话；手动粘贴支持每行一条（备注----凭证）或整段 JSON。",
+  },
+  raccoon: {
+    subtitle: "支持商汤小浣熊官方桌面回环授权窗口与原生微信扫码登录，亦支持一键同步本机客户端或批量导入多号轮询。",
+    pastePlaceholder: "raccoon-1----token...\ntoken...",
+    pasteHint:
+      "推荐直接使用上方「授权窗口 / 微信扫码登录」或「一键同步本机」；手动粘贴支持每行一条（备注----凭证）或整段 JSON。",
+  },
+  codearts: {
+    subtitle: "支持华为云 CodeArts 官方 OAuth 隔离窗口直连授权（免手抄密钥）、一键同步本机客户端或批量粘贴凭证。",
+    pastePlaceholder: "codearts-1----ak:sk[:security_token[:auth_token]]\n或直接粘贴凭证 JSON",
+    pasteHint:
+      "推荐直接使用上方「官方隔离窗口登录」（官方 OAuth 授权自动入池）或「一键同步本机」；手动粘贴兼容 AK:SK / Auth Token / 凭证 JSON。",
+  },
+  kimicode: {
+    subtitle: "支持免装 CLI 直接设备码授权（隔离窗口 / 无痕浏览器）、实时额度同步与一键同步本机凭证，兼容国内站 (.com) 与国际站 (.ai)。",
+    pastePlaceholder: "kimi-1----eyJhbGciOi...\neyJhbGciOi...",
+    pasteHint:
+      "提取路径：推荐直接用上方「设备码登录（免装 CLI）」；也可运行 kimi login 后读取 ~/.kimi/credentials.json，支持 备注----Token 或整段 JSON。",
+  },
+  catpaw: {
+    subtitle: "支持一键同步本机美团 CatPaw 客户端登录态，或批量导入多号凭证参与网关接力。",
+    pastePlaceholder: "catpaw-1----token...\ntoken...",
+    pasteHint:
+      "提取路径：本机美团 CatPaw 客户端缓存或请求头 X-Passport-Token（SSO 票据）；每行一条（支持 备注----凭证）或整段 JSON。",
+  },
+  workbuddy: {
+    subtitle: "支持官方 OAuth / 桌面回环授权与多出口身份切换（默认推荐 CodeBuddy CLI，兼容 WorkBuddy 桌面端 / CodeBuddy IDE）及本机一键同步。",
+    pastePlaceholder: "wb-1----eyJhbGciOi...::uid123\neyJhbGciOi...",
+    pasteHint:
+      "推荐使用上方「官方隔离窗口登录」或「一键同步本机」；手动提取支持 accessToken、token::uid 或 备注----token::uid。",
+  },
+  doubao: {
+    subtitle: "推荐用官方隔离窗口登录（独立代理与无痕 Cookie，支持扫码/短信/滑块防 2046），亦支持本机同步与批量 Cookie 导入。",
+    pastePlaceholder: "豆包号-1----sessionid=...; ttwid=...\nsessionid=...; ttwid=...",
+    pasteHint:
+      "提取路径：推荐直接用上方「隔离窗口 / 扫码登录」或「一键同步本机」；手动提取可在 doubao.com 开发者工具 Network 复制含 sessionid 与 ttwid 的 Cookie。",
+  },
+};
+
+function categoryOf(p: KeyProvider): ProviderCategory {
+  return builtinPoolCategoryOf(p.apiFormat);
+}
+
+function brandTitleOf(cat: ProviderCategory): string {
+  if (cat === "presets") return "API 渠道";
+  return channelMeta(cat)?.label ?? cat;
+}
+
+function isBuiltinPoolCategory(cat: ProviderCategory): cat is BuiltinPoolCategory {
+  return cat !== "presets" && cat in BUILTIN_POOL_API_FORMAT;
+}
 
 /** 一张供应商卡的高度（量过：没有提示行时 166）。骨架照它画，加载完不跳。 */
 const CARD_HEIGHT = 166;
 
 let cachedProviders: KeyProvider[] | null = null;
 let cachedProviderStatus: GatewayStatus | null = null;
+let cachedClientSurfaces: Record<string, string> = {};
 
-export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
+export function ProviderAccounts({
+  initialCategory,
+  onGo,
+}: {
+  tabs?: ReactNode;
+  initialCategory?: ProviderCategory;
+  onGo: (r: Route) => void;
+}) {
   const [list, setList] = useState<KeyProvider[] | null>(() => cachedProviders);
   const [status, setStatus] = useState<GatewayStatus | null>(() => cachedProviderStatus);
+  const [clientSurfaces, setClientSurfaces] = useState<Record<string, string>>(() => cachedClientSurfaces);
   const [error, setError] = useState<unknown>(null);
+  const category: ProviderCategory = initialCategory ?? "presets";
+  const isBuiltinPool = isBuiltinPoolCategory(category);
+  const metaEntry = isBuiltinPool ? channelMeta(category) : undefined;
+  const brandPasteMeta: BrandPasteMeta | null = isBuiltinPool ? BRAND_PASTE_META[category] : null;
+  const regionOptions = metaEntry?.regionOptions;
+  const canLocalHarvest = Boolean(metaEntry?.capabilities.localHarvest);
+  const hasQr = Boolean(metaEntry?.capabilities.qrLogin);
+  const hasWebviewPool = isBuiltinPool && WEBVIEW_POOL_CATEGORIES.has(category);
+  const isDailyCapable = isBuiltinPool && DAILY_CAPABLE_POOLS.has(category);
+  const isKimiCode = category === "kimicode";
+
   const [view, setView] = useState<View>("all");
   const [query, setQuery] = useState("");
   const [format, setFormat] = useState<FormatFilter>("all");
   const [modal, setModal] = useState<KeyProvider | null | "closed">("closed");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [pinging, setPinging] = useState<Set<string>>(() => new Set());
+  const [syncingModels, setSyncingModels] = useState<Set<string>>(() => new Set());
   const [pings, setPings] = useState<Record<string, ProviderPingResult>>({});
   const [bulkPing, setBulkPing] = useState(false);
+  const [dailyLedger, setDailyLedger] = useState<DailyActionLedgerEntry[]>([]);
+  const [syncingBrandQuota, setSyncingBrandQuota] = useState(false);
+  const [runningBrandCheckin, setRunningBrandCheckin] = useState(false);
+  const [syncingCardQuota, setSyncingCardQuota] = useState<Set<string>>(() => new Set());
+
+  // 风控元数据：节点池、绑定关系、强隔离与机器码锁定
+  const riskMap = useAccountRiskMap();
+  const { proxyNodes, strictIsolation, reload: reloadRiskMeta } = riskMap;
+
+  // 标准化品牌引导条 & 批量导入状态
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [regionKey, setRegionKey] = useState<string>("cn");
+  const [presetId, setPresetId] = useState<string>("deepseek");
+  const [quickLines, setQuickLines] = useState("");
+  const [quickBusy, setQuickBusy] = useState(false);
+  const [syncingLocal, setSyncingLocal] = useState(false);
+  const [poolRisk, setPoolRisk] = useState<RiskPreselectValue>(DEFAULT_RISK_PRESELECT);
+
+  // 豆包探测与内置三模登录（官方隔离窗口 + 直连扫码 + 手机验证码）状态
+  const [doubaoProbe, setDoubaoProbe] = useState<DoubaoLocalProbe | null>(null);
+  const [probingDoubao, setProbingDoubao] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
+  const [doubaoTab, setDoubaoTab] = useState<DoubaoLoginTab>("webview");
+  const [doubaoAutoLaunchNonce, setDoubaoAutoLaunchNonce] = useState(0);
+  const [qrName, setQrName] = useState("");
+  const [qrBusy, setQrBusy] = useState(false);
+  const [qrSession, setQrSession] = useState<DoubaoQrStart | null>(null);
+  const [qrStatus, setQrStatus] = useState<string>("idle");
+  const [qrMessage, setQrMessage] = useState<string>("");
+  const qrSessionRef = useRef<DoubaoQrStart | null>(null);
+  qrSessionRef.current = qrSession;
+
+  // 其余内置协议号池：官方隔离窗口 / 原生扫码 / 短信登录抽屉状态
+  const [webviewOpen, setWebviewOpen] = useState(false);
+
+  // Loomy 原生微信扫码 + 手机验证码登录状态
+  const [loomyTab, setLoomyTab] = useState<LoomyLoginTab>("wechat_qr");
+  const [loomyName, setLoomyName] = useState("");
+  const [loomyQrBusy, setLoomyQrBusy] = useState(false);
+  const [loomyQrSession, setLoomyQrSession] = useState<LoomyWechatQrStart | null>(null);
+  const [loomyQrStatus, setLoomyQrStatus] = useState<string>("idle");
+  const [loomyQrMessage, setLoomyQrMessage] = useState("");
+  const loomyLastErrcodeRef = useRef<number | null>(null);
+  const [loomyPhone, setLoomyPhone] = useState("");
+  const [loomyCode, setLoomyCode] = useState("");
+  const [loomyMsgId, setLoomyMsgId] = useState<string | null>(null);
+  const [loomySmsSending, setLoomySmsSending] = useState(false);
+  const [loomySmsVerifying, setLoomySmsVerifying] = useState(false);
+  const [loomySmsCooldown, setLoomySmsCooldown] = useState(0);
+  const [loomySmsMessage, setLoomySmsMessage] = useState("");
+
+  // 商汤小浣熊：官方桌面回环授权窗口 + 原生微信扫码登录状态
+  const [raccoonTab, setRaccoonTab] = useState<RaccoonLoginTab>("webview");
+  const [raccoonName, setRaccoonName] = useState("");
+  const [raccoonQrBusy, setRaccoonQrBusy] = useState(false);
+  const [raccoonQrSession, setRaccoonQrSession] = useState<RaccoonQrStart | null>(null);
+  const [raccoonQrStatus, setRaccoonQrStatus] = useState<string>("idle");
+  const [raccoonQrMessage, setRaccoonQrMessage] = useState("");
+
+  // Kimi Code 原生设备码 OAuth 状态（免装 CLI）
+  const [kimiOpen, setKimiOpen] = useState(false);
+  const [kimiName, setKimiName] = useState("");
+  const [kimiBusy, setKimiBusy] = useState(false);
+  const [kimiSession, setKimiSession] = useState<KimiCodeDeviceStart | null>(null);
+  const [kimiStatus, setKimiStatus] = useState<string>("idle");
+  const [kimiMessage, setKimiMessage] = useState("");
+  const [kimiInterval, setKimiInterval] = useState<number>(5);
+  const kimiSessionRef = useRef<KimiCodeDeviceStart | null>(null);
+  kimiSessionRef.current = kimiSession;
+  const kimiWvSessionRef = useRef<string | null>(null);
+
+  // 豆包手机验证码登录状态
+  const [smsCountryCode, setSmsCountryCode] = useState("+86");
+  const [smsPhone, setSmsPhone] = useState("");
+  const [smsCode, setSmsCode] = useState("");
+  const [smsSessionId, setSmsSessionId] = useState<string | null>(null);
+  const [smsSending, setSmsSending] = useState(false);
+  const [smsLoggingIn, setSmsLoggingIn] = useState(false);
+  const [smsCooldown, setSmsCooldown] = useState(0);
+  const [smsMessage, setSmsMessage] = useState("");
+  const [smsCaptchaWarn, setSmsCaptchaWarn] = useState(false);
+
+  const cancelActiveQr = useCallback(() => {
+    const active = qrSessionRef.current;
+    if (active?.sessionId) {
+      qrSessionRef.current = null;
+      void gateway.cancelDoubaoQrLogin(active.sessionId).catch(() => {});
+    }
+    setQrSession(null);
+    setQrStatus("idle");
+  }, []);
+
+  const cancelActiveKimi = useCallback(() => {
+    const active = kimiSessionRef.current;
+    if (active?.sessionId) {
+      kimiSessionRef.current = null;
+      void gateway.kimicodeOauthCancel(active.sessionId).catch(() => {});
+    }
+    if (kimiWvSessionRef.current) {
+      const wvId = kimiWvSessionRef.current;
+      kimiWvSessionRef.current = null;
+      void gateway.webviewLoginCancel(wvId).catch(() => {});
+    }
+    setKimiSession(null);
+    setKimiStatus("idle");
+  }, []);
+
+  // 组件卸载时确保清理残留的豆包扫码与 Kimi Code 设备码会话
+  useEffect(() => () => {
+    const active = qrSessionRef.current;
+    if (active?.sessionId) {
+      void gateway.cancelDoubaoQrLogin(active.sessionId).catch(() => {});
+    }
+    const kimiActive = kimiSessionRef.current;
+    if (kimiActive?.sessionId) {
+      void gateway.kimicodeOauthCancel(kimiActive.sessionId).catch(() => {});
+    }
+    if (kimiWvSessionRef.current) {
+      void gateway.webviewLoginCancel(kimiWvSessionRef.current).catch(() => {});
+    }
+  }, []);
+
+  // 短信验证码重发倒计时（豆包 / Loomy）
+  useEffect(() => {
+    if (smsCooldown <= 0) return;
+    const t = window.setInterval(() => {
+      setSmsCooldown((s) => (s <= 1 ? 0 : s - 1));
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [smsCooldown]);
+
+  useEffect(() => {
+    if (loomySmsCooldown <= 0) return;
+    const t = window.setInterval(() => {
+      setLoomySmsCooldown((s) => (s <= 1 ? 0 : s - 1));
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [loomySmsCooldown]);
+
+  // 切换品牌时重置筛子与引导面板状态，并清理活跃登录会话
+  useEffect(() => {
+    setFormat("all");
+    setView("all");
+    setQuery("");
+    setQuickOpen(false);
+    setQuickLines("");
+    setWebviewOpen(false);
+    setRegionKey(channelMeta(category)?.regionOptions?.[0]?.value ?? "cn");
+    cancelActiveQr();
+    cancelActiveKimi();
+    setQrOpen(false);
+    setDoubaoTab("webview");
+    setQrMessage("");
+    setKimiOpen(false);
+    setKimiName("");
+    setKimiMessage("");
+    setSmsSessionId(null);
+    setSmsCode("");
+    setSmsMessage("");
+    setSmsCaptchaWarn(false);
+    setLoomyTab("wechat_qr");
+    setLoomyName("");
+    setLoomyQrSession(null);
+    setLoomyQrStatus("idle");
+    setLoomyQrMessage("");
+    loomyLastErrcodeRef.current = null;
+    setLoomyPhone("");
+    setLoomyCode("");
+    setLoomyMsgId(null);
+    setLoomySmsCooldown(0);
+    setLoomySmsMessage("");
+    setRaccoonTab("webview");
+    setRaccoonName("");
+    setRaccoonQrSession(null);
+    setRaccoonQrStatus("idle");
+    setRaccoonQrMessage("");
+  }, [category, cancelActiveQr, cancelActiveKimi]);
 
   const reloadStatus = useCallback(async () => {
-    // 网关状态只为拿通道和接力位置；读不到不该把供应商列表一起拖倒。
     try {
       const next = await gateway.status();
       cachedProviderStatus = next;
@@ -70,8 +476,39 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
     }
   }, []);
 
+  const reloadDailyLedger = useCallback(async () => {
+    if (!isDailyCapable) {
+      setDailyLedger([]);
+      return;
+    }
+    try {
+      const entries = await gateway.keepaliveDailyLedger(category);
+      setDailyLedger(entries);
+    } catch {
+      // 读取今日账本失败不影响主列表
+    }
+  }, [isDailyCapable, category]);
+
+  const reloadClientSurfaces = useCallback(async () => {
+    try {
+      const surfaces = await providerApi.clientSurfaces();
+      if (surfaces && typeof surfaces === "object") {
+        cachedClientSurfaces = surfaces;
+        setClientSurfaces(surfaces);
+      }
+    } catch {
+      // 旧后端或不支持时静默忽略，不影响主列表渲染
+    }
+  }, []);
+
   const load = useCallback(async () => {
-    const [p] = await Promise.allSettled([keyProviders.list(), reloadStatus()]);
+    const [p] = await Promise.allSettled([
+      keyProviders.list(),
+      reloadClientSurfaces(),
+      reloadStatus(),
+      reloadRiskMeta(),
+      reloadDailyLedger(),
+    ]);
     if (p.status === "fulfilled") {
       const next = [...p.value];
       cachedProviders = next;
@@ -81,40 +518,96 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
       setError(p.reason);
       setList((prev) => prev ?? []);
     }
-  }, [reloadStatus]);
+  }, [reloadClientSurfaces, reloadStatus, reloadRiskMeta, reloadDailyLedger]);
+
+  const triggerProviderModelSync = useCallback((providerId: string) => {
+    void keyProviders
+      .syncModels(providerId)
+      .then((res) => {
+        setList((prev) => {
+          if (!prev) return prev;
+          const next = prev.map((item) => (item.id === res.provider.id ? res.provider : item));
+          cachedProviders = next;
+          return next;
+        });
+        gatewayChanged();
+      })
+      .catch(() => {});
+  }, []);
+
+  const triggerCatalogRefresh = useCallback(() => {
+    void gateway
+      .refreshAllCatalogs()
+      .then(() => {
+        void load();
+        gatewayChanged();
+      })
+      .catch(() => {});
+  }, [load]);
+
+  const triggerSilentQuotaSync = useCallback(
+    (platform: string, accountId?: string | null) => {
+      if (!DAILY_CAPABLE_POOLS.has(platform as BuiltinPoolCategory)) return;
+      void gateway
+        .keepaliveRunDailyNow(platform, "credits_sync", accountId ?? null)
+        .then(() => {
+          void reloadDailyLedger();
+          gatewayChanged();
+        })
+        .catch(() => {});
+    },
+    [reloadDailyLedger],
+  );
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  // 别处动了网关（抽屉里放进 / 拿出通道、侧栏开关网关），卡上的通道小标跟着变。
-  useEffect(() => onGatewayChanged(() => void reloadStatus()), [reloadStatus]);
+  useEffect(
+    () =>
+      onGatewayChanged(() => {
+        void reloadStatus();
+        void reloadRiskMeta();
+        void reloadDailyLedger();
+        void reloadClientSurfaces();
+      }),
+    [reloadStatus, reloadRiskMeta, reloadDailyLedger, reloadClientSurfaces],
+  );
 
-  // 网关开着时状态会随请求变（冷却、接力）：隔一会儿跟一次。
   useEffect(() => {
     if (!status?.running) return;
     const t = window.setInterval(() => void reloadStatus(), 5000);
     return () => window.clearInterval(t);
   }, [status?.running, reloadStatus]);
 
-  // 供应商可以分几条通道建：并成一份看每一家的状态。
-  const lane = useMemo(() => laneOf(status, "provider"), [status]);
+  // Bug Fix #1：按当前内置号池真实通道 ID 读取接力状态（不再全部硬编码 "provider"）
+  const laneChannelId = category === "presets" ? "provider" : category;
+  const lane = useMemo(() => laneOf(status, laneChannelId), [status, laneChannelId]);
   const stateOf = useCallback(
     (p: KeyProvider): GatewayCandidateState | null =>
       lane.candidates.find((c) => c.label.toLowerCase() === p.name.toLowerCase())?.state ?? null,
     [lane],
   );
-  const bucketOf = useCallback((p: KeyProvider) => providerBucket(p, stateOf(p), pings[p.id]), [stateOf, pings]);
+  const bucketOf = useCallback(
+    (p: KeyProvider) => providerBucket(p, stateOf(p), pings[p.id]),
+    [stateOf, pings],
+  );
 
   const providers = useMemo(() => list ?? [], [list]);
+  const inCategory = useMemo(
+    () => providers.filter((p) => categoryOf(p) === category),
+    [providers, category],
+  );
 
-  // 每个筛子上的数都是「点下去会剩几个」：别的筛子照旧下着，只跳过自己那一维。
-  const searched = useMemo(() => providers.filter((p) => providerMatches(p, query)), [providers, query]);
+  const searched = useMemo(() => inCategory.filter((p) => providerMatches(p, query)), [inCategory, query]);
   const formatted = useMemo(
     () => (format === "all" ? searched : searched.filter((p) => p.apiFormat === format)),
     [searched, format],
   );
-  const shown = useMemo(() => (view === "all" ? formatted : formatted.filter((p) => bucketOf(p) === view)), [formatted, view, bucketOf]);
+  const shown = useMemo(
+    () => (view === "all" ? formatted : formatted.filter((p) => bucketOf(p) === view)),
+    [formatted, view, bucketOf],
+  );
 
   const statusItems = useMemo(() => {
     const by: Record<ProviderBucket, number> = { ok: 0, attention: 0, paused: 0 };
@@ -131,25 +624,972 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
       });
     }
     if (by.paused || view === "paused") {
-      items.push({ value: "paused", label: "已暂停", count: by.paused, icon: "power", title: "暂停的供应商留在通道里，但不接请求" });
+      items.push({
+        value: "paused",
+        label: "已暂停",
+        count: by.paused,
+        icon: "power",
+        title: "暂停的号源留在库里，但不接请求",
+      });
     }
     return items;
   }, [formatted, view, bucketOf]);
 
-  // 接口格式筛子：只有一种格式时没意义，不摆。
-  const formats = useMemo(() => FORMAT_ORDER.filter((f) => providers.some((p) => p.apiFormat === f)), [providers]);
+  const formats = useMemo(
+    () => FORMAT_ORDER.filter((f) => inCategory.some((p) => p.apiFormat === f)),
+    [inCategory],
+  );
   const formatOptions = useMemo(() => {
     const pool = view === "all" ? searched : searched.filter((p) => bucketOf(p) === view);
-    // 正选着的那种格式即使此刻一家都没有也留在下拉里，不然键上会突然改口。
     const shownFormats = format === "all" || formats.includes(format) ? formats : [...formats, format];
     return [
       { value: "all" as FormatFilter, label: "全部格式", meta: pool.length },
-      ...shownFormats.map((f) => ({ value: f as FormatFilter, label: formatLabel(f), meta: pool.filter((p) => p.apiFormat === f).length })),
+      ...shownFormats.map((f) => ({
+        value: f as FormatFilter,
+        label: formatLabel(f),
+        meta: pool.filter((p) => p.apiFormat === f).length,
+      })),
     ];
   }, [searched, view, bucketOf, formats, format]);
 
   const selected = useMemo(() => providers.find((p) => p.id === selectedId) ?? null, [providers, selectedId]);
+  const dailyFor = useCallback(
+    (
+      p: KeyProvider,
+    ): {
+      todayEntries: DailyActionLedgerEntry[];
+      recentEntries: DailyActionLedgerEntry[];
+      latestBalance: string | null;
+      latestSummary: string | null;
+    } => {
+      if (!isDailyCapable || dailyLedger.length === 0) {
+        return { todayEntries: [], recentEntries: [], latestBalance: null, latestSummary: null };
+      }
+      const pid = p.id.trim().toLowerCase();
+      const pname = p.name.trim().toLowerCase();
+      const today = todayLocalDate();
+      const matched = dailyLedger.filter((e) => {
+        const eid = e.accountId.trim().toLowerCase();
+        const elabel = e.accountLabel.trim().toLowerCase();
+        return eid === pid || eid === pname || elabel === pname;
+      });
+      const todayEntries = matched.filter((e) => e.lastDate === today);
+      const recentEntries = todayEntries.length > 0 ? todayEntries : matched.slice(0, 4);
+      const latestBalance =
+        todayEntries.map(entryBalanceOf).find((v): v is string => Boolean(v)) ??
+        matched.map(entryBalanceOf).find((v): v is string => Boolean(v)) ??
+        null;
+      const latestSummary =
+        todayEntries.find((e) => e.summary?.trim())?.summary?.trim() ??
+        matched.find((e) => e.summary?.trim())?.summary?.trim() ??
+        null;
+      return { todayEntries, recentEntries, latestBalance, latestSummary };
+    },
+    [isDailyCapable, dailyLedger],
+  );
+  const selectedDaily = useMemo(
+    () =>
+      selected
+        ? dailyFor(selected)
+        : { todayEntries: [], recentEntries: [], latestBalance: null, latestSummary: null },
+    [selected, dailyFor],
+  );
+  const enabledInCategoryCount = useMemo(
+    () => inCategory.filter((p) => p.enabled).length,
+    [inCategory],
+  );
   const pingTargets = useMemo(() => shown.filter((p) => p.enabled), [shown]);
+  const currentPreset = useMemo(
+    () => BATCH_API_PRESETS.find((p) => p.id === presetId) ?? BATCH_API_PRESETS[0]!,
+    [presetId],
+  );
+  const currentPresetLabel = currentPreset.batch.label ?? currentPreset.label;
+
+  const refreshDoubaoProbe = useCallback(async () => {
+    setProbingDoubao(true);
+    try {
+      const res = await gateway.probeLocalDoubao();
+      setDoubaoProbe(res);
+    } catch (err) {
+      setDoubaoProbe({
+        present: false,
+        appVersion: null,
+        cookiesPath: null,
+        cookieCount: 0,
+        message: errorText(err),
+      });
+    } finally {
+      setProbingDoubao(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (category === "doubao") {
+      void refreshDoubaoProbe();
+    }
+  }, [category, refreshDoubaoProbe]);
+
+  const startDoubaoQr = useCallback(
+    async (overrideName?: string, overrideNodeId?: string) => {
+      // 若已有进行中的扫码会话，先取消清理旧会话
+      if (qrSessionRef.current?.sessionId) {
+        const oldSid = qrSessionRef.current.sessionId;
+        qrSessionRef.current = null;
+        void gateway.cancelDoubaoQrLogin(oldSid).catch(() => {});
+      }
+      setQrOpen(true);
+      setQrBusy(true);
+      setQrStatus("loading");
+      setQrMessage("正在向豆包官方申请登录二维码…");
+      try {
+        const chosenNode = overrideNodeId !== undefined ? overrideNodeId : poolRisk.proxyNodeId;
+        const res = await gateway.startDoubaoQrLogin(overrideName ?? qrName, chosenNode || undefined);
+        setQrSession(res);
+        setQrStatus("new");
+        setQrMessage(
+          chosenNode
+            ? "请使用手机「豆包」或「抖音」App 扫码（确认后将自动绑定所选专属代理节点）"
+            : "请使用手机「豆包」或「抖音」App 扫描下方二维码",
+        );
+      } catch (err) {
+        setQrSession(null);
+        setQrStatus("error");
+        const detail = errorText(err);
+        setQrMessage(detail);
+        toast.error("获取豆包登录二维码失败", { detail });
+      } finally {
+        setQrBusy(false);
+      }
+    },
+    [qrName, poolRisk.proxyNodeId],
+  );
+
+  async function sendDoubaoSms() {
+    const phone = smsPhone.trim();
+    if (!phone) {
+      toast.error("请输入手机号");
+      return;
+    }
+    setSmsSending(true);
+    setSmsCaptchaWarn(false);
+    setSmsMessage("");
+    try {
+      const res = await gateway.sendDoubaoSmsCode({
+        phone,
+        countryCode: smsCountryCode.trim() || "+86",
+        accountName: qrName.trim() || null,
+        proxyNodeId: poolRisk.proxyNodeId.trim() || null,
+      });
+      setSmsSessionId(res.sessionId);
+      setSmsMessage(res.message);
+      setSmsCaptchaWarn(Boolean(res.captchaRequired));
+      if (res.captchaRequired) {
+        toast.error("豆包触发图形/滑块风控验证", {
+          detail: res.message || "建议切换至「扫码登录」或更换纯净住宅代理节点重试。",
+        });
+      } else {
+        setSmsCooldown(60);
+        toast.ok(res.message || "短信验证码已发送，请注意查收");
+      }
+    } catch (err) {
+      const detail = errorText(err);
+      setSmsMessage(detail);
+      toast.error("发送豆包短信验证码失败", { detail });
+    } finally {
+      setSmsSending(false);
+    }
+  }
+
+  async function submitDoubaoSmsLogin() {
+    if (!smsSessionId) {
+      toast.error("请先点击发送短信验证码");
+      return;
+    }
+    const code = smsCode.trim();
+    if (!code) {
+      toast.error("请输入短信验证码");
+      return;
+    }
+    setSmsLoggingIn(true);
+    try {
+      const res = await gateway.completeDoubaoSmsLogin({
+        sessionId: smsSessionId,
+        code,
+        autoPinMachineId: poolRisk.autoPinMachineId,
+      });
+      setSmsSessionId(null);
+      setSmsCode("");
+      setSmsPhone("");
+      setQrName("");
+      setSmsMessage("");
+      setSmsCaptchaWarn(false);
+      setSmsCooldown(0);
+      await load();
+      accountsChanged();
+      gatewayChanged();
+      triggerProviderModelSync(res.provider.id);
+      triggerSilentQuotaSync("doubao", res.provider.id);
+      toast.ok(res.message || `已通过手机验证码导入豆包账号「${res.provider.name}」`);
+    } catch (err) {
+      const detail = errorText(err);
+      setSmsMessage(detail);
+      toast.error("豆包手机验证码登录失败", { detail });
+    } finally {
+      setSmsLoggingIn(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!qrOpen || doubaoTab !== "qr" || !qrSession || (qrStatus !== "new" && qrStatus !== "scanned")) return;
+    let alive = true;
+    const sid = qrSession.sessionId;
+    const timer = window.setInterval(() => {
+      void gateway
+        .pollDoubaoQrLogin(sid)
+        .then(async (res) => {
+          if (!alive) return;
+          setQrStatus(res.status);
+          setQrMessage(res.message);
+          if (res.status === "confirmed") {
+            qrSessionRef.current = null;
+            setQrSession(null);
+            setQrName("");
+            if (res.provider && (poolRisk.proxyNodeId || poolRisk.autoPinMachineId)) {
+              await applyIsolationBatch(
+                "doubao",
+                [{ id: res.provider.id, label: res.provider.name }],
+                poolRisk,
+              ).catch(() => {});
+            }
+            await load();
+            accountsChanged();
+            gatewayChanged();
+            if (res.provider?.id) {
+              triggerProviderModelSync(res.provider.id);
+              triggerSilentQuotaSync("doubao", res.provider.id);
+            } else {
+              triggerCatalogRefresh();
+              triggerSilentQuotaSync("doubao");
+            }
+            toast.ok(res.message || "扫码登录成功，已导入豆包账号");
+          } else if (res.status === "risk_blocked" || res.message.includes("2046")) {
+            qrSessionRef.current = null;
+            setQrSession(null);
+            setQrStatus("risk_blocked");
+          } else if (res.status === "expired" || res.status === "error") {
+            qrSessionRef.current = null;
+            setQrSession(null);
+          }
+        })
+        .catch((err) => {
+          if (!alive) return;
+          const detail = errorText(err);
+          setQrStatus(detail.includes("2046") ? "risk_blocked" : "error");
+          setQrMessage(detail);
+          qrSessionRef.current = null;
+          setQrSession(null);
+        });
+    }, 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [qrOpen, doubaoTab, qrSession, qrStatus, load, poolRisk, triggerProviderModelSync, triggerCatalogRefresh, triggerSilentQuotaSync]);
+
+  // Kimi Code 设备码发起与自动轮询
+  async function startKimiDeviceOauth() {
+    cancelActiveKimi();
+    setKimiBusy(true);
+    setKimiStatus("loading");
+    setKimiMessage("正在向 Kimi Code 官方申请设备授权码…");
+    try {
+      const started = await gateway.kimicodeOauthStart(
+        regionKey,
+        poolRisk.proxyNodeId.trim() || null,
+      );
+      setKimiSession(started);
+      kimiSessionRef.current = started;
+      setKimiInterval(Math.max(2, started.interval || 5));
+      setKimiStatus("pending");
+      setKimiMessage("请在隔离窗口或无痕浏览器中打开授权页并确认授权，完成后将自动写入 Kimi Code 号池。");
+    } catch (err) {
+      const detail = errorText(err);
+      setKimiStatus("error");
+      setKimiMessage(detail);
+      toast.error("发起 Kimi Code 设备码授权失败", { detail });
+    } finally {
+      setKimiBusy(false);
+    }
+  }
+
+  async function openKimiInWebview() {
+    if (!kimiSession) return;
+    try {
+      if (kimiWvSessionRef.current) {
+        await gateway.webviewLoginCancel(kimiWvSessionRef.current).catch(() => {});
+        kimiWvSessionRef.current = null;
+      }
+      const wv = await gateway.webviewLoginStart({
+        platform: "kimicode",
+        authorizeUrl: kimiSession.verificationUriComplete,
+        proxyNodeId: poolRisk.proxyNodeId.trim() || null,
+        autoPinMachineId: poolRisk.autoPinMachineId,
+        oauthSessionId: kimiSession.sessionId,
+      });
+      kimiWvSessionRef.current = wv.sessionId;
+    } catch (err) {
+      toast.error("打开 Kimi Code 隔离窗口失败", { detail: errorText(err) });
+    }
+  }
+
+  useEffect(() => {
+    if (!kimiOpen || !kimiSession || kimiStatus !== "pending") return;
+    let alive = true;
+    const sid = kimiSession.sessionId;
+    const delayMs = Math.max(2, kimiInterval) * 1000;
+    const timer = window.setInterval(() => {
+      void gateway
+        .kimicodeOauthPoll({
+          sessionId: sid,
+          accountName: kimiName.trim() || null,
+          proxyNodeId: poolRisk.proxyNodeId.trim() || null,
+          autoPinMachineId: poolRisk.autoPinMachineId,
+        })
+        .then(async (res) => {
+          if (!alive) return;
+          if (res.interval && res.interval > kimiInterval) {
+            setKimiInterval(res.interval);
+          }
+          if (res.message) setKimiMessage(res.message);
+          if (res.status === "completed") {
+            kimiSessionRef.current = null;
+            setKimiSession(null);
+            setKimiStatus("completed");
+            setKimiName("");
+            if (kimiWvSessionRef.current) {
+              const wvId = kimiWvSessionRef.current;
+              kimiWvSessionRef.current = null;
+              void gateway.webviewLoginCancel(wvId).catch(() => {});
+            }
+            await load();
+            accountsChanged();
+            gatewayChanged();
+            const syncedId = res.provider?.id ?? res.providerId;
+            if (syncedId) {
+              triggerProviderModelSync(syncedId);
+              triggerSilentQuotaSync("kimicode", syncedId);
+            } else {
+              triggerCatalogRefresh();
+              triggerSilentQuotaSync("kimicode");
+            }
+            toast.ok(
+              res.name
+                ? `已通过设备码授权导入 Kimi Code 账号「${res.name}」`
+                : res.message || "Kimi Code 设备码授权成功，已入池",
+            );
+            setKimiOpen(false);
+          } else if (res.status === "expired" || res.status === "error") {
+            kimiSessionRef.current = null;
+            setKimiSession(null);
+            setKimiStatus(res.status);
+          }
+        })
+        .catch((err) => {
+          if (!alive) return;
+          setKimiStatus("error");
+          setKimiMessage(errorText(err));
+          kimiSessionRef.current = null;
+          setKimiSession(null);
+        });
+    }, delayMs);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [kimiOpen, kimiSession, kimiStatus, kimiInterval, kimiName, poolRisk, load, triggerProviderModelSync, triggerCatalogRefresh, triggerSilentQuotaSync]);
+
+  // ── Loomy 原生微信扫码 & 手机验证码登录 ───────────────────────────────────
+  const loomyNameRef = useRef(loomyName);
+  loomyNameRef.current = loomyName;
+  const raccoonNameRef = useRef(raccoonName);
+  raccoonNameRef.current = raccoonName;
+  const poolRiskRef = useRef(poolRisk);
+  poolRiskRef.current = poolRisk;
+  const loomyQrProxyRef = useRef<string | null>(null);
+  const loomySmsProxyRef = useRef<string | null>(null);
+  const raccoonQrProxyRef = useRef<string | null>(null);
+
+  const startLoomyWechatQr = useCallback(
+    async (overrideNodeId?: string) => {
+      setLoomyQrBusy(true);
+      setLoomyQrStatus("loading");
+      setLoomyQrMessage("正在申请 Loomy 微信登录二维码…");
+      loomyLastErrcodeRef.current = null;
+      try {
+        const chosenNode = (overrideNodeId !== undefined ? overrideNodeId : poolRiskRef.current.proxyNodeId).trim() || null;
+        const res = await providerApi.loomyWechatQrStart(chosenNode);
+        loomyQrProxyRef.current = res.proxyNodeId ?? chosenNode;
+        setLoomyQrSession(res);
+        setLoomyQrStatus("waiting");
+        setLoomyQrMessage(
+          loomyQrProxyRef.current
+            ? "请使用手机微信扫描下方二维码确认登录（确认后自动绑定所选代理节点并锁定机码）"
+            : "请使用手机微信扫描下方二维码并在手机上确认授权",
+        );
+      } catch (err) {
+        const detail = errorText(err);
+        loomyQrProxyRef.current = null;
+        setLoomyQrSession(null);
+        setLoomyQrStatus("error");
+        setLoomyQrMessage(detail);
+        toast.error("获取 Loomy 微信登录二维码失败", { detail });
+      } finally {
+        setLoomyQrBusy(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (
+      category !== "loomy" ||
+      !webviewOpen ||
+      loomyTab !== "wechat_qr" ||
+      !loomyQrSession?.uuid
+    ) {
+      return;
+    }
+    let alive = true;
+    let timerId: number | null = null;
+    const uuid = loomyQrSession.uuid;
+
+    const pollOnce = async () => {
+      try {
+        const res = await providerApi.loomyWechatQrPoll({
+          uuid,
+          lastErrcode: loomyLastErrcodeRef.current,
+          accountName: loomyNameRef.current.trim() || null,
+          proxyNodeId: loomyQrProxyRef.current ?? (poolRiskRef.current.proxyNodeId.trim() || null),
+          autoPinMachineId: poolRiskRef.current.autoPinMachineId,
+        });
+        if (!alive) return;
+        if (res.errcode != null) loomyLastErrcodeRef.current = res.errcode;
+        setLoomyQrStatus(res.status);
+        if (res.message) setLoomyQrMessage(res.message);
+
+        if (res.status === "confirmed" || res.status === "completed") {
+          setLoomyQrSession(null);
+          setLoomyName("");
+          loomyLastErrcodeRef.current = null;
+          loomyQrProxyRef.current = null;
+          const savedId = res.saved?.providerId ?? res.providerId ?? null;
+          const savedName = res.saved?.name ?? res.name ?? null;
+          await load();
+          accountsChanged();
+          gatewayChanged();
+          if (savedId) {
+            triggerProviderModelSync(savedId);
+            triggerSilentQuotaSync("loomy", savedId);
+          } else {
+            triggerCatalogRefresh();
+            triggerSilentQuotaSync("loomy");
+          }
+          toast.ok(
+            savedName
+              ? `已通过微信扫码导入 Loomy 账号「${savedName}」`
+              : res.message || "Loomy 微信扫码登录成功，已入池",
+          );
+          setWebviewOpen(false);
+          return;
+        }
+        if (res.status === "need_phone") {
+          setLoomyQrSession(null);
+          loomyLastErrcodeRef.current = null;
+          setLoomyQrMessage(
+            res.message || "该微信尚未绑定手机号，请切换到「手机验证码登录」完成首次绑定入池。",
+          );
+          toast.info("该微信尚未绑定手机号，请改用「手机验证码登录」");
+          return;
+        }
+        if (
+          res.status === "expired" ||
+          res.status === "error" ||
+          res.status === "cancelled" ||
+          res.status === "canceled"
+        ) {
+          setLoomyQrSession(null);
+          loomyLastErrcodeRef.current = null;
+          loomyQrProxyRef.current = null;
+          return;
+        }
+      } catch (err) {
+        if (!alive) return;
+        const detail = errorText(err);
+        setLoomyQrStatus("error");
+        setLoomyQrMessage(detail);
+        setLoomyQrSession(null);
+        loomyLastErrcodeRef.current = null;
+        loomyQrProxyRef.current = null;
+        return;
+      }
+      if (alive) {
+        timerId = window.setTimeout(() => void pollOnce(), 2000);
+      }
+    };
+
+    timerId = window.setTimeout(() => void pollOnce(), 1500);
+    return () => {
+      alive = false;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [
+    category,
+    webviewOpen,
+    loomyTab,
+    loomyQrSession?.uuid,
+    load,
+    triggerProviderModelSync,
+    triggerCatalogRefresh,
+    triggerSilentQuotaSync,
+  ]);
+
+  async function sendLoomySms() {
+    const phone = loomyPhone.trim();
+    if (!phone) {
+      toast.error("请输入手机号");
+      return;
+    }
+    setLoomySmsSending(true);
+    setLoomySmsMessage("");
+    try {
+      const chosenNode = poolRiskRef.current.proxyNodeId.trim() || null;
+      const res = await providerApi.loomySmsSend(phone, chosenNode);
+      loomySmsProxyRef.current = res.proxyNodeId ?? chosenNode;
+      setLoomyMsgId(res.msgid);
+      setLoomySmsCooldown(60);
+      setLoomySmsMessage("短信验证码已发送，请输入收到的验证码完成登录。");
+      toast.ok("Loomy 短信验证码已发送");
+    } catch (err) {
+      const detail = errorText(err);
+      setLoomySmsMessage(detail);
+      toast.error("发送 Loomy 短信验证码失败", { detail });
+    } finally {
+      setLoomySmsSending(false);
+    }
+  }
+
+  async function submitLoomySmsVerify() {
+    if (!loomyMsgId) {
+      toast.error("请先发送短信验证码");
+      return;
+    }
+    const phone = loomyPhone.trim();
+    const code = loomyCode.trim();
+    if (!phone || !code) {
+      toast.error("请输入手机号与短信验证码");
+      return;
+    }
+    setLoomySmsVerifying(true);
+    try {
+      const res = await providerApi.loomySmsVerify({
+        phone,
+        code,
+        msgid: loomyMsgId,
+        accountName: loomyName.trim() || null,
+        proxyNodeId: loomySmsProxyRef.current ?? (poolRiskRef.current.proxyNodeId.trim() || null),
+        autoPinMachineId: poolRiskRef.current.autoPinMachineId,
+      });
+      loomySmsProxyRef.current = null;
+      setLoomyMsgId(null);
+      setLoomyCode("");
+      setLoomyPhone("");
+      setLoomyName("");
+      setLoomySmsCooldown(0);
+      setLoomySmsMessage("");
+      await load();
+      accountsChanged();
+      gatewayChanged();
+      if (res.providerId) {
+        triggerProviderModelSync(res.providerId);
+        triggerSilentQuotaSync("loomy", res.providerId);
+      } else {
+        triggerCatalogRefresh();
+        triggerSilentQuotaSync("loomy");
+      }
+      toast.ok(`已通过手机验证码导入 Loomy 账号「${res.name}」`);
+      setWebviewOpen(false);
+    } catch (err) {
+      const detail = errorText(err);
+      setLoomySmsMessage(detail);
+      toast.error("Loomy 手机验证码登录失败", { detail });
+    } finally {
+      setLoomySmsVerifying(false);
+    }
+  }
+
+  // ── 商汤小浣熊原生微信扫码登录 ─────────────────────────────────────────────
+  const startRaccoonQr = useCallback(
+    async (overrideNodeId?: string) => {
+      setRaccoonQrBusy(true);
+      setRaccoonQrStatus("loading");
+      setRaccoonQrMessage("正在申请商汤小浣熊微信登录二维码…");
+      try {
+        const chosenNode = (overrideNodeId !== undefined ? overrideNodeId : poolRiskRef.current.proxyNodeId).trim() || null;
+        const res = await providerApi.raccoonQrStart(chosenNode);
+        raccoonQrProxyRef.current = res.proxyNodeId ?? chosenNode;
+        setRaccoonQrSession(res);
+        setRaccoonQrStatus("waiting");
+        setRaccoonQrMessage(
+          raccoonQrProxyRef.current
+            ? "请使用手机微信扫描下方二维码确认登录（确认后自动绑定所选代理节点并锁定机码）"
+            : "请使用手机微信扫描下方二维码确认授权",
+        );
+      } catch (err) {
+        const detail = errorText(err);
+        raccoonQrProxyRef.current = null;
+        setRaccoonQrSession(null);
+        setRaccoonQrStatus("error");
+        setRaccoonQrMessage(detail);
+        toast.error("获取商汤小浣熊登录二维码失败", { detail });
+      } finally {
+        setRaccoonQrBusy(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (
+      category !== "raccoon" ||
+      !webviewOpen ||
+      raccoonTab !== "wechat_qr" ||
+      !raccoonQrSession?.code
+    ) {
+      return;
+    }
+    let alive = true;
+    let timerId: number | null = null;
+    const code = raccoonQrSession.code;
+
+    const pollOnce = async () => {
+      try {
+        const res = await providerApi.raccoonQrPoll({
+          code,
+          accountName: raccoonNameRef.current.trim() || null,
+          proxyNodeId: raccoonQrProxyRef.current ?? (poolRiskRef.current.proxyNodeId.trim() || null),
+          autoPinMachineId: poolRiskRef.current.autoPinMachineId,
+        });
+        if (!alive) return;
+        setRaccoonQrStatus(res.status);
+        if (res.message) setRaccoonQrMessage(res.message);
+
+        if (res.status === "success" || res.status === "confirmed" || res.status === "completed") {
+          setRaccoonQrSession(null);
+          setRaccoonName("");
+          raccoonQrProxyRef.current = null;
+          const savedId = res.saved?.providerId ?? res.providerId ?? null;
+          const savedName = res.saved?.name ?? res.name ?? null;
+          await load();
+          accountsChanged();
+          gatewayChanged();
+          if (savedId) {
+            triggerProviderModelSync(savedId);
+            triggerSilentQuotaSync("raccoon", savedId);
+          } else {
+            triggerCatalogRefresh();
+            triggerSilentQuotaSync("raccoon");
+          }
+          toast.ok(
+            savedName
+              ? `已通过微信扫码导入商汤小浣熊账号「${savedName}」`
+              : res.message || "商汤小浣熊微信扫码登录成功，已入池",
+          );
+          setWebviewOpen(false);
+          return;
+        }
+        if (
+          res.status === "expired" ||
+          res.status === "error" ||
+          res.status === "canceled" ||
+          res.status === "cancelled"
+        ) {
+          setRaccoonQrSession(null);
+          raccoonQrProxyRef.current = null;
+          return;
+        }
+      } catch (err) {
+        if (!alive) return;
+        const detail = errorText(err);
+        setRaccoonQrStatus("error");
+        setRaccoonQrMessage(detail);
+        setRaccoonQrSession(null);
+        raccoonQrProxyRef.current = null;
+        return;
+      }
+      if (alive) {
+        timerId = window.setTimeout(() => void pollOnce(), 2000);
+      }
+    };
+
+    timerId = window.setTimeout(() => void pollOnce(), 1500);
+    return () => {
+      alive = false;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [
+    category,
+    webviewOpen,
+    raccoonTab,
+    raccoonQrSession?.code,
+    load,
+    triggerProviderModelSync,
+    triggerCatalogRefresh,
+    triggerSilentQuotaSync,
+  ]);
+
+  const handleDoubaoWebviewSuccess = useCallback(
+    async (st: WebviewLoginStatusView) => {
+      setQrName("");
+      await load();
+      accountsChanged();
+      gatewayChanged();
+      void refreshDoubaoProbe();
+      if (st.accountId) {
+        triggerProviderModelSync(st.accountId);
+      } else {
+        triggerCatalogRefresh();
+      }
+      toast.ok(
+        st.accountName
+          ? `已通过隔离窗口导入豆包账号「${st.accountName}」`
+          : st.message || "豆包隔离窗口登录成功，已入池",
+      );
+      setQrOpen(false);
+    },
+    [load, refreshDoubaoProbe, triggerProviderModelSync, triggerCatalogRefresh],
+  );
+
+  const handlePoolWebviewSuccess = useCallback(
+    async (st: WebviewLoginStatusView) => {
+      await load();
+      accountsChanged();
+      gatewayChanged();
+      if (st.accountId) {
+        triggerProviderModelSync(st.accountId);
+      } else {
+        triggerCatalogRefresh();
+      }
+      toast.ok(
+        st.accountName
+          ? `已通过隔离窗口导入 ${brandTitleOf(category)} 账号「${st.accountName}」`
+          : st.message || `${brandTitleOf(category)} 隔离窗口登录成功，已入池`,
+      );
+      setWebviewOpen(false);
+    },
+    [category, load, triggerProviderModelSync, triggerCatalogRefresh],
+  );
+
+  function switchDoubaoToWebviewAndLaunch() {
+    cancelActiveQr();
+    setDoubaoTab("webview");
+    setDoubaoAutoLaunchNonce((n) => n + 1);
+  }
+
+  async function syncLocalClient() {
+    if (!isBuiltinPool) return;
+    setSyncingLocal(true);
+    try {
+      const out = await gateway.localClientImport(category, {
+        proxyNodeId: poolRisk.proxyNodeId.trim() || null,
+        autoPinMachineId: poolRisk.autoPinMachineId,
+      });
+      await load();
+      accountsChanged();
+      gatewayChanged();
+      if (out.imported > 0) {
+        triggerCatalogRefresh();
+        triggerSilentQuotaSync(category);
+      }
+      if (category === "doubao") void refreshDoubaoProbe();
+      toast.ok(out.message || `已同步本机 ${brandTitleOf(category)} 客户端`);
+    } catch (err) {
+      toast.error(`同步本机 ${brandTitleOf(category)} 客户端失败`, { detail: errorText(err) });
+    } finally {
+      setSyncingLocal(false);
+    }
+  }
+
+  async function submitQuickImport() {
+    const raw = quickLines.trim();
+    if (!raw) {
+      toast.error("请先粘贴至少一行凭证");
+      return;
+    }
+    setQuickBusy(true);
+    try {
+      let res;
+      let label = "";
+      if (isBuiltinPool) {
+        const chosenRegion = regionOptions?.find((r) => r.value === regionKey) ?? regionOptions?.[0];
+        const title = brandTitleOf(category);
+        label = chosenRegion ? `${title}（${chosenRegion.label}）` : title;
+        res = await gateway.poolBuiltinBatchImport(category, raw, chosenRegion?.baseUrl, undefined, {
+          proxyNodeId: poolRisk.proxyNodeId.trim() || null,
+          autoPinMachineId: poolRisk.autoPinMachineId,
+        });
+      } else {
+        label = currentPresetLabel;
+        const beforeIds = new Set(providers.map((p) => p.id));
+        res = await gateway.batchImportPresetPool(presetId, raw);
+        if (res.imported > 0 && (poolRisk.proxyNodeId || poolRisk.autoPinMachineId)) {
+          const afterList = await keyProviders.list().catch(() => [] as KeyProvider[]);
+          const added = afterList
+            .filter((p) => !beforeIds.has(p.id))
+            .map((p) => ({ id: p.id, label: p.name }));
+          if (added.length > 0) {
+            await applyIsolationBatch("provider", added, poolRisk).catch(() => {});
+          }
+        }
+      }
+
+      if (res.imported > 0) {
+        setQuickLines("");
+        await load();
+        accountsChanged();
+        gatewayChanged();
+        triggerCatalogRefresh();
+        if (isBuiltinPool) {
+          triggerSilentQuotaSync(category);
+        }
+        toast.ok(`${label} 已批量导入 ${res.imported} 个号源${res.skipped > 0 ? `（跳过 ${res.skipped} 行）` : ""}`);
+      } else {
+        toast.error(`未能导入 ${label}`, { detail: res.errors[0] || "请检查粘贴格式" });
+      }
+    } catch (err) {
+      toast.error("批量导入失败", { detail: errorText(err) });
+    } finally {
+      setQuickBusy(false);
+    }
+  }
+
+  async function runBrandDaily(action: "credits_sync" | "daily_checkin") {
+    if (!isDailyCapable) return;
+    const isQuota = action === "credits_sync";
+    if (isQuota) setSyncingBrandQuota(true);
+    else setRunningBrandCheckin(true);
+    const title = brandTitleOf(category);
+    const label = isQuota ? "刷新额度" : "每日签到";
+    try {
+      const rep: DailyTaskSweepReport = await gateway.keepaliveRunDailyNow(category, action);
+      await reloadDailyLedger();
+      gatewayChanged();
+
+      const failEntry = rep.entries.find((e) => e.status === "error" || e.status === "auth_expired");
+      const okEntry = rep.entries.find((e) => e.status === "done");
+      const alreadyEntry = rep.entries.find((e) => e.status === "already_done");
+      const skipEntry = rep.entries.find((e) => e.status === "skipped");
+
+      if (rep.failed > 0) {
+        const counts = [
+          rep.done > 0 ? `成功 ${rep.done}` : "",
+          rep.alreadyDone > 0 ? `已签 ${rep.alreadyDone}` : "",
+          `失败 ${rep.failed}`,
+          rep.skipped > 0 ? `跳过 ${rep.skipped}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        toast.error(`${title} ${label}：${counts}`, {
+          detail: failEntry
+            ? `${failEntry.accountLabel}：${failEntry.summary || failEntry.status}`
+            : undefined,
+        });
+      } else if (rep.done > 0) {
+        const counts = [
+          `成功 ${rep.done}`,
+          rep.alreadyDone > 0 ? `今日已签 ${rep.alreadyDone}` : "",
+          rep.skipped > 0 ? `跳过 ${rep.skipped}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        const sampleBal = okEntry ? entryBalanceOf(okEntry) : null;
+        toast.ok(`${title} ${label}完成（${counts}）`, {
+          detail: sampleBal
+            ? `${okEntry?.accountLabel}：${sampleBal}`
+            : okEntry?.summary || undefined,
+        });
+      } else if (rep.alreadyDone > 0) {
+        toast.info(
+          `${title} 今日已签 ${rep.alreadyDone} 项${rep.skipped > 0 ? ` · 跳过 ${rep.skipped}` : ""}`,
+          { detail: alreadyEntry?.summary || undefined },
+        );
+      } else {
+        toast.info(`${title} ${label}：暂无可执行项`, {
+          detail: skipEntry?.summary || (rep.skipped > 0 ? `跳过 ${rep.skipped} 项` : "请检查该号池是否已有启用账号"),
+        });
+      }
+    } catch (err) {
+      toast.error(`${title} ${label}失败`, { detail: errorText(err) });
+    } finally {
+      if (isQuota) setSyncingBrandQuota(false);
+      else setRunningBrandCheckin(false);
+    }
+  }
+
+  async function syncCardQuota(p: KeyProvider) {
+    if (!isDailyCapable) return;
+    setSyncingCardQuota((prev) => {
+      const next = new Set(prev);
+      next.add(p.id);
+      return next;
+    });
+    try {
+      const rep: DailyTaskSweepReport = await gateway.keepaliveRunDailyNow(category, "credits_sync", p.id);
+      await reloadDailyLedger();
+      gatewayChanged();
+
+      const pid = p.id.trim().toLowerCase();
+      const pname = p.name.trim().toLowerCase();
+      const matched = rep.entries.filter((e) => {
+        const eid = e.accountId.trim().toLowerCase();
+        const elabel = e.accountLabel.trim().toLowerCase();
+        return eid === pid || eid === pname || elabel === pname;
+      });
+      const entries = matched.length > 0 ? matched : rep.entries;
+      const failEntry = entries.find((e) => e.status === "error" || e.status === "auth_expired") ?? entries[0];
+      const okEntry = entries.find((e) => e.status === "done") ?? entries[0];
+      const alreadyEntry = entries.find((e) => e.status === "already_done") ?? entries[0];
+      const skipEntry = entries.find((e) => e.status === "skipped") ?? entries[0];
+
+      if (rep.failed > 0) {
+        toast.error(`刷新「${p.name}」额度失败`, {
+          detail: failEntry?.summary || `失败 ${rep.failed} 项`,
+        });
+      } else if (rep.done > 0) {
+        const bal = okEntry ? entryBalanceOf(okEntry) : null;
+        const summary = okEntry?.summary?.trim() || "";
+        toast.ok(`「${p.name}」额度已刷新${bal ? `：${bal}` : ""}`, {
+          detail: summary && (!bal || !summary.includes(bal)) ? summary : undefined,
+        });
+      } else if (rep.alreadyDone > 0) {
+        const bal = alreadyEntry ? entryBalanceOf(alreadyEntry) : null;
+        toast.info(`「${p.name}」今日已同步${bal ? `：${bal}` : ""}`, {
+          detail: alreadyEntry?.summary || undefined,
+        });
+      } else {
+        toast.info(`「${p.name}」暂未查到新额度`, {
+          detail: skipEntry?.summary || "当前无可执行额度同步项",
+        });
+      }
+    } catch (err) {
+      toast.error(`刷新「${p.name}」额度失败`, { detail: errorText(err) });
+    } finally {
+      setSyncingCardQuota((prev) => {
+        const next = new Set(prev);
+        next.delete(p.id);
+        return next;
+      });
+    }
+  }
 
   function marking(id: string, on: boolean) {
     setPinging((prev) => {
@@ -160,7 +1600,33 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
     });
   }
 
-  /** 直连这家发一句。`quiet` 给「全部测连通」用：一家一句太吵，最后统一说。 */
+  async function syncProviderModels(p: KeyProvider) {
+    setSyncingModels((prev) => {
+      const next = new Set(prev);
+      next.add(p.id);
+      return next;
+    });
+    try {
+      const res = await keyProviders.syncModels(p.id);
+      setList((prev) => {
+        const next = (prev ?? []).map((item) => (item.id === res.provider.id ? res.provider : item));
+        cachedProviders = next;
+        return next;
+      });
+      gatewayChanged();
+      void reloadStatus();
+      toast.ok(`已从上游同步 ${res.total} 个模型${res.added > 0 ? `（新增 ${res.added} 个）` : ""}`);
+    } catch (err) {
+      toast.error(`同步「${p.name}」模型列表失败`, { detail: err });
+    } finally {
+      setSyncingModels((prev) => {
+        const next = new Set(prev);
+        next.delete(p.id);
+        return next;
+      });
+    }
+  }
+
   async function ping(p: KeyProvider, quiet = false): Promise<boolean> {
     marking(p.id, true);
     try {
@@ -199,7 +1665,11 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
 
   async function resetLane() {
     try {
-      setStatus(await keyProviders.resetLane());
+      const next =
+        category === "presets"
+          ? await keyProviders.resetLane()
+          : await gateway.platformResetLane(laneChannelId);
+      setStatus(next);
       gatewayChanged();
       toast.ok("已重置接力状态");
     } catch (err) {
@@ -215,7 +1685,6 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
   async function saved(p: KeyProvider, pick: ChannelPick | null, created: boolean) {
     setModal("closed");
     await load();
-    // 模型清单变了，模型页、接入页列的 `provider/…` 也跟着变。
     gatewayChanged();
     if (!created) {
       toast.ok(`已保存「${p.name}」`);
@@ -224,16 +1693,22 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
     accountsChanged();
     toast.ok(`已添加「${p.name}」`);
     if (pick?.on) {
-      // 放之前重读一次：放进已有通道是「整份换掉」它的通道集合，拿旧快照会把别处刚加的冲掉。
       const fresh = await gateway.status().catch(() => status);
-      await placeAndToast({ status: fresh, platform: "provider", accountIds: [p.id], target: pick.target, unit: "家", onChanged: reloadStatus });
+      await placeAndToast({
+        status: fresh,
+        platform: "provider",
+        accountIds: [p.id],
+        target: pick.target,
+        unit: "家",
+        onChanged: reloadStatus,
+      });
     }
   }
 
   const more: MenuItem[] = [
     {
       label: "全部测连通",
-      hint: pingTargets.length > 0 ? `逐家直连发一句，看眼前 ${pingTargets.length} 家通不通` : "眼前没有开着的供应商",
+      hint: pingTargets.length > 0 ? `逐家直连发一句，看眼前 ${pingTargets.length} 家通不通` : "眼前没有开着的号源",
       icon: "gauge",
       disabled: bulkPing || pingTargets.length === 0,
       onSelect: () => void pingAll(),
@@ -248,14 +1723,1008 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
   ];
 
   const loaded = list !== null;
-  const showBar = !loaded || providers.length > 0;
+  const brandLabel = brandTitleOf(category);
+  const showBar = !loaded || inCategory.length > 0;
+  const preferLocalSyncPrimary = category === "amazon-quick" || category === "quwork";
+  const webviewButtonLabel =
+    category === "loomy"
+      ? webviewOpen
+        ? "收起登录"
+        : "微信扫码 / 短信登录"
+      : category === "raccoon"
+        ? webviewOpen
+          ? "收起登录"
+          : "授权窗口 / 微信扫码登录"
+        : webviewOpen
+          ? "收起隔离登录"
+          : "官方隔离窗口登录";
 
   return (
     <>
+      <section className="prov-brand-bar" aria-label={`${brandLabel} 快捷操作`}>
+        <div className="prov-brand-bar-top">
+          <div className="prov-brand-bar-info">
+            {category === "doubao" ? (
+              <div className="prov-brand-bar-title">
+                <span className={`chn-dot ${doubaoProbe?.present ? "is-ok" : ""}`} aria-hidden />
+                <span className="prov-quick-hint">
+                  {probingDoubao
+                    ? "正在探测本机 Doubao.app…"
+                    : doubaoProbe?.present
+                      ? `本机客户端${doubaoProbe.appVersion ? ` v${doubaoProbe.appVersion}` : ""}${doubaoProbe.cookieCount > 0 ? ` · ${doubaoProbe.cookieCount} 项凭证` : ""}`
+                      : doubaoProbe?.message || brandPasteMeta?.subtitle}
+                </span>
+                <button
+                  type="button"
+                  className="ti-key is-sm is-icon is-quiet"
+                  disabled={probingDoubao || syncingLocal}
+                  aria-label="重新探测本机豆包客户端"
+                  title="重新探测本机豆包客户端"
+                  onClick={() => void refreshDoubaoProbe()}
+                >
+                  <Icon name="refresh" size={12} className={probingDoubao ? "is-spinning" : undefined} />
+                </button>
+              </div>
+            ) : (
+              <p className="prov-quick-hint">
+                {isBuiltinPool && brandPasteMeta
+                  ? brandPasteMeta.subtitle
+                  : `支持 DeepSeek / Google AI Studio / 火山方舟 Coding Plan / OpenRouter / 本地 Ollama 等 ${BATCH_API_PRESETS.length} 个高性价比预设。`}
+              </p>
+            )}
+          </div>
+          <div className="prov-brand-bar-acts">
+            {hasQr ? (
+              <button
+                type="button"
+                className="ti-key is-sm is-ink"
+                aria-expanded={qrOpen}
+                onClick={() => {
+                  if (qrOpen) {
+                    cancelActiveQr();
+                    setQrOpen(false);
+                  } else {
+                    setQuickOpen(false);
+                    setQrOpen(true);
+                  }
+                }}
+              >
+                <Icon name="external" size={13} />
+                <span>{qrOpen ? "收起登录" : "隔离窗口 / 扫码登录"}</span>
+              </button>
+            ) : null}
+            {isKimiCode ? (
+              <button
+                type="button"
+                className="ti-key is-sm is-ink"
+                aria-expanded={kimiOpen}
+                onClick={() => {
+                  if (kimiOpen) {
+                    cancelActiveKimi();
+                    setKimiOpen(false);
+                  } else {
+                    setQuickOpen(false);
+                    setKimiOpen(true);
+                  }
+                }}
+              >
+                <Icon name="key" size={13} />
+                <span>{kimiOpen ? "收起设备码登录" : "设备码登录（免装 CLI）"}</span>
+              </button>
+            ) : null}
+            {hasWebviewPool ? (
+              <button
+                type="button"
+                className={`ti-key is-sm${preferLocalSyncPrimary ? "" : " is-ink"}`}
+                aria-expanded={webviewOpen}
+                onClick={() => {
+                  if (webviewOpen) {
+                    setWebviewOpen(false);
+                  } else {
+                    setQuickOpen(false);
+                    setWebviewOpen(true);
+                  }
+                }}
+              >
+                <Icon name={category === "loomy" ? "qr" : "external"} size={13} />
+                <span>{webviewButtonLabel}</span>
+              </button>
+            ) : null}
+            {canLocalHarvest ? (
+              <button
+                type="button"
+                className={`ti-key is-sm${preferLocalSyncPrimary || (!hasQr && !isKimiCode && !hasWebviewPool) ? " is-ink" : ""}`}
+                disabled={syncingLocal || (category === "doubao" && probingDoubao)}
+                onClick={() => void syncLocalClient()}
+              >
+                {syncingLocal ? <Spinner /> : <Icon name="download" size={13} />}
+                <span>
+                  {syncingLocal
+                    ? "同步中…"
+                    : preferLocalSyncPrimary
+                      ? "一键同步本机客户端 / Outpost"
+                      : "一键同步本机"}
+                </span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={`ti-key is-sm${!canLocalHarvest ? " is-ink" : ""}`}
+              aria-expanded={quickOpen}
+              onClick={() => {
+                setQuickOpen((v) => {
+                  const next = !v;
+                  if (next) {
+                    cancelActiveQr();
+                    cancelActiveKimi();
+                    setQrOpen(false);
+                    setKimiOpen(false);
+                    setWebviewOpen(false);
+                  }
+                  return next;
+                });
+              }}
+            >
+              <Icon name="plus" size={13} />
+              <span>
+                {quickOpen
+                  ? "收起批量导入"
+                  : isBuiltinPool
+                    ? "批量粘贴"
+                    : "预设批量导入"}
+              </span>
+            </button>
+            {isDailyCapable ? (
+              <>
+                <button
+                  type="button"
+                  className="ti-key is-sm"
+                  disabled={syncingBrandQuota || runningBrandCheckin || enabledInCategoryCount === 0}
+                  title={
+                    enabledInCategoryCount === 0
+                      ? "暂无已启用账号"
+                      : `只读同步全部已启用 ${brandLabel} 账号的当前额度/积分余额`
+                  }
+                  onClick={() => void runBrandDaily("credits_sync")}
+                >
+                  <Icon name="refresh" size={13} className={syncingBrandQuota ? "is-spinning" : undefined} />
+                  <span>{syncingBrandQuota ? "刷新额度中…" : "刷新额度"}</span>
+                </button>
+                <button
+                  type="button"
+                  className="ti-key is-sm"
+                  disabled={runningBrandCheckin || syncingBrandQuota || enabledInCategoryCount === 0}
+                  title={
+                    enabledInCategoryCount === 0
+                      ? "暂无已启用账号"
+                      : `执行 ${brandLabel} 账号的每日签到与福利领取`
+                  }
+                  onClick={() => void runBrandDaily("daily_checkin")}
+                >
+                  {runningBrandCheckin ? <Spinner /> : <Icon name="check" size={13} />}
+                  <span>{runningBrandCheckin ? "签到中…" : "每日签到"}</span>
+                </button>
+              </>
+            ) : null}
+            {!canLocalHarvest ? (
+              <button
+                type="button"
+                className="ti-key is-sm"
+                onClick={() => setModal(null)}
+              >
+                <span>手动添加</span>
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {category === "doubao" && qrOpen ? (
+          <div className="prov-doubao-login">
+            <div className="prov-doubao-login-head">
+              <Segmented<DoubaoLoginTab>
+                size="sm"
+                label="豆包登录方式"
+                value={doubaoTab}
+                onChange={(next) => {
+                  if (next !== "qr") cancelActiveQr();
+                  setDoubaoTab(next);
+                }}
+                items={[
+                  { value: "webview", label: "官方隔离窗口登录（推荐 · 扫码/短信/验证防 2046）" },
+                  { value: "qr", label: "直连扫码" },
+                  { value: "sms", label: "手机验证码" },
+                ]}
+              />
+              <input
+                type="text"
+                className="input prov-doubao-name-input"
+                value={qrName}
+                onChange={(e) => setQrName(e.target.value)}
+                placeholder="可选：账号备注名（留空自动命名）"
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="ti-key is-sm is-icon is-quiet"
+                aria-label="关闭豆包登录面板"
+                title="关闭"
+                onClick={() => {
+                  cancelActiveQr();
+                  setQrOpen(false);
+                }}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+
+            <RiskPreselectRow
+              value={poolRisk}
+              onChange={(next) => {
+                const nodeChanged = next.proxyNodeId !== poolRisk.proxyNodeId;
+                setPoolRisk(next);
+                // 若正在等待扫码且切换了代理节点，自动用新节点重签二维码
+                if (nodeChanged && doubaoTab === "qr" && qrSession) {
+                  void startDoubaoQr(qrName, next.proxyNodeId);
+                }
+              }}
+              nodes={proxyNodes}
+              strictIsolation={strictIsolation}
+              disabled={qrBusy || smsSending || smsLoggingIn}
+              compact
+              title="登录出口与风控锁定"
+            />
+
+            {doubaoTab === "webview" ? (
+              <WebviewLoginPanel
+                platform="doubao"
+                platformLabel="豆包"
+                accountName={qrName}
+                onAccountNameChange={setQrName}
+                hideAccountName
+                hideRiskRow
+                risk={poolRisk}
+                autoLaunchNonce={doubaoAutoLaunchNonce}
+                description="在内置无痕隔离窗口打开豆包官方登录页（走上方所选代理节点 + 独立 Cookie，彻底避免 2046 风控）；直接扫码、手机验证码或完成滑块验证后自动捕获凭证并入池。"
+                onSuccess={handleDoubaoWebviewSuccess}
+              />
+            ) : doubaoTab === "qr" ? (
+              <div className="prov-doubao-qr">
+                <div className="prov-doubao-qr-box">
+                  {qrBusy ? (
+                    <div className="prov-doubao-qr-placeholder">
+                      <Spinner />
+                    </div>
+                  ) : qrSession?.qrImageDataUrl ? (
+                    <img
+                      src={qrSession.qrImageDataUrl}
+                      alt="豆包扫码登录二维码"
+                      className="prov-doubao-qr-img"
+                    />
+                  ) : (
+                    <div className="prov-doubao-qr-placeholder">
+                      <Icon name="qr" size={28} />
+                    </div>
+                  )}
+                </div>
+                <div className="prov-doubao-qr-body">
+                  <div className="prov-doubao-title">
+                    <span
+                      className={`chn-dot ${
+                        qrStatus === "confirmed" || qrStatus === "scanned"
+                          ? "is-ok"
+                          : qrStatus === "error" || qrStatus === "expired" || qrStatus === "risk_blocked"
+                            ? "is-bad"
+                            : ""
+                      }`}
+                      aria-hidden
+                    />
+                    <span>豆包 / 抖音 App 直连扫码（遇 2046 风控请改用官方隔离窗口）</span>
+                  </div>
+                  {qrStatus === "risk_blocked" || qrMessage.includes("2046") ? (
+                    <div className="prov-doubao-sms-warn">
+                      <Icon name="alert" size={13} />
+                      <span>
+                        {qrMessage || "触发字节 2046 安全风控，直连扫码被拦截；请改用官方隔离窗口登录。"}
+                      </span>
+                      <button
+                        type="button"
+                        className="ti-key is-sm is-ink"
+                        onClick={switchDoubaoToWebviewAndLaunch}
+                      >
+                        <Icon name="external" size={12} />
+                        <span>改用官方隔离窗口登录（彻底免 2046）</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="prov-quick-hint">
+                      {qrMessage ||
+                        (strictIsolation && !poolRisk.proxyNodeId
+                          ? "已开启强隔离守卫：请先在上方选好专属代理节点（或「自动分配均衡节点」），再点击「获取二维码」。"
+                          : "先在上方选好出口代理节点，点击「获取二维码」后使用手机「豆包」或「抖音」App 扫码确认。")}
+                    </p>
+                  )}
+                  <div className="prov-doubao-qr-row">
+                    <button
+                      type="button"
+                      className="ti-key is-sm is-ink"
+                      disabled={qrBusy}
+                      onClick={() => void startDoubaoQr(qrName, poolRisk.proxyNodeId)}
+                    >
+                      {qrBusy ? <Spinner /> : <Icon name={qrSession ? "refresh" : "qr"} size={12} />}
+                      <span>{qrSession ? "刷新二维码" : "获取二维码"}</span>
+                    </button>
+                    {qrSession ? (
+                      <button
+                        type="button"
+                        className="ti-key is-sm is-quiet"
+                        disabled={qrBusy}
+                        onClick={() => {
+                          cancelActiveQr();
+                          setQrMessage("已取消当前扫码会话。");
+                        }}
+                      >
+                        <span>取消本次扫码</span>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="prov-doubao-sms">
+                <div className="prov-doubao-sms-row">
+                  <input
+                    type="text"
+                    className="input mono prov-doubao-sms-cc"
+                    value={smsCountryCode}
+                    onChange={(e) => setSmsCountryCode(e.target.value)}
+                    placeholder="+86"
+                    aria-label="国家区号"
+                    disabled={smsSending || smsLoggingIn}
+                    spellCheck={false}
+                  />
+                  <input
+                    type="tel"
+                    className="input mono prov-doubao-sms-phone"
+                    value={smsPhone}
+                    onChange={(e) => setSmsPhone(e.target.value)}
+                    placeholder="输入手机号（如 13800138000）"
+                    disabled={smsSending || smsLoggingIn}
+                    spellCheck={false}
+                  />
+                  <button
+                    type="button"
+                    className="ti-key is-sm"
+                    disabled={smsSending || smsLoggingIn || smsCooldown > 0 || !smsPhone.trim()}
+                    onClick={() => void sendDoubaoSms()}
+                  >
+                    {smsSending ? <Spinner /> : null}
+                    <span>
+                      {smsSending
+                        ? "发送中…"
+                        : smsCooldown > 0
+                          ? `${smsCooldown}s 后重发`
+                          : smsSessionId
+                            ? "重新发送"
+                            : "发送验证码"}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="prov-doubao-sms-row">
+                  <input
+                    type="text"
+                    className="input mono prov-doubao-sms-code"
+                    value={smsCode}
+                    onChange={(e) => setSmsCode(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && smsSessionId && smsCode.trim() && !smsLoggingIn) {
+                        e.preventDefault();
+                        void submitDoubaoSmsLogin();
+                      }
+                    }}
+                    placeholder="输入 6 位短信验证码"
+                    disabled={!smsSessionId || smsLoggingIn}
+                    spellCheck={false}
+                  />
+                  <button
+                    type="button"
+                    className="ti-key is-sm is-ink"
+                    disabled={!smsSessionId || !smsCode.trim() || smsLoggingIn}
+                    onClick={() => void submitDoubaoSmsLogin()}
+                  >
+                    {smsLoggingIn ? <Spinner /> : <Icon name="check" size={12} />}
+                    <span>{smsLoggingIn ? "登录中…" : "验证码登录"}</span>
+                  </button>
+                </div>
+
+                {smsCaptchaWarn ? (
+                  <div className="prov-doubao-sms-warn">
+                    <Icon name="alert" size={13} />
+                    <span>
+                      {smsMessage || "豆包服务端触发图形/滑块风控验证，建议改用官方隔离窗口完成滑块并自动入库。"}
+                    </span>
+                    <button
+                      type="button"
+                      className="ti-key is-sm is-ink"
+                      onClick={switchDoubaoToWebviewAndLaunch}
+                    >
+                      <Icon name="external" size={12} />
+                      <span>改用官方隔离窗口登录（彻底免 2046）</span>
+                    </button>
+                  </div>
+                ) : smsMessage ? (
+                  <p className="prov-quick-hint">{smsMessage}</p>
+                ) : (
+                  <p className="prov-quick-hint">
+                    使用预选代理节点向豆包发送短信验证码；登录成功后自动入池、绑定该节点并锁定独立机器码。
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        {isKimiCode && kimiOpen ? (
+          <div className="prov-doubao-login" aria-label="Kimi Code 设备码登录">
+            <div className="prov-doubao-login-head">
+              {regionOptions ? (
+                <Segmented<string>
+                  size="sm"
+                  label="Kimi Code 站点版本"
+                  value={regionKey}
+                  onChange={(next) => {
+                    cancelActiveKimi();
+                    setRegionKey(next);
+                  }}
+                  items={regionOptions.map((opt) => ({
+                    value: opt.value,
+                    label: opt.label,
+                    disabled: kimiBusy,
+                  }))}
+                />
+              ) : null}
+              <input
+                type="text"
+                className="input prov-doubao-name-input"
+                value={kimiName}
+                onChange={(e) => setKimiName(e.target.value)}
+                placeholder="可选：账号备注名（留空自动命名）"
+                disabled={kimiBusy}
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="ti-key is-sm is-icon is-quiet"
+                style={{ marginLeft: "auto" }}
+                aria-label="关闭 Kimi Code 设备码登录面板"
+                title="关闭"
+                onClick={() => {
+                  cancelActiveKimi();
+                  setKimiOpen(false);
+                }}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+
+            <RiskPreselectRow
+              value={poolRisk}
+              onChange={setPoolRisk}
+              nodes={proxyNodes}
+              strictIsolation={strictIsolation}
+              disabled={kimiBusy || Boolean(kimiSession)}
+              compact
+              title="登录出口与风控锁定"
+            />
+
+            <div className="prov-doubao-sms" style={{ gap: 10 }}>
+              {kimiSession && kimiStatus === "pending" ? (
+                <>
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+                    <Spinner />
+                    <span className="faint tiny">设备授权码：</span>
+                    <code
+                      className="mono selectable"
+                      style={{
+                        fontSize: 18,
+                        fontWeight: 600,
+                        letterSpacing: "0.14em",
+                        color: "var(--color-ink)",
+                      }}
+                    >
+                      {kimiSession.userCode}
+                    </code>
+                    <CopyButton value={kimiSession.userCode} label="复制设备码" />
+                  </div>
+                  <p className="prov-quick-hint" style={{ margin: 0 }}>
+                    {kimiMessage || "正在等待浏览器完成授权确认，通过后自动入库并绑定所选代理节点。"}
+                  </p>
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="ti-key is-sm is-ink"
+                      onClick={() => void openKimiInWebview()}
+                    >
+                      <Icon name="external" size={12} />
+                      <span>在隔离窗口打开授权页</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ti-key is-sm"
+                      onClick={() =>
+                        void accountsApi
+                          .openUrlIncognito(kimiSession.verificationUriComplete)
+                          .catch((err) => toast.error("打开无痕浏览器失败", { detail: errorText(err) }))
+                      }
+                    >
+                      <Icon name="external" size={12} />
+                      <span>在无痕浏览器打开</span>
+                    </button>
+                    <CopyButton value={kimiSession.verificationUriComplete} label="复制授权链接" />
+                    <button
+                      type="button"
+                      className="ti-key is-sm is-quiet"
+                      onClick={() => {
+                        cancelActiveKimi();
+                        setKimiMessage("已取消本次设备码授权。");
+                      }}
+                    >
+                      <span>取消授权</span>
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="prov-quick-hint" style={{ margin: 0 }}>
+                    {kimiMessage ||
+                      "无需安装 Kimi CLI：直接向 Kimi Code 官方申请 RFC 8628 设备码，在隔离代理窗口或无痕浏览器确认后自动轮询入池并支持多号隔离。"}
+                  </p>
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="ti-key is-sm is-ink"
+                      disabled={kimiBusy}
+                      onClick={() => void startKimiDeviceOauth()}
+                    >
+                      {kimiBusy ? <Spinner /> : <Icon name="key" size={12} />}
+                      <span>{kimiBusy ? "正在申请设备码…" : "获取设备授权码"}</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        ) : null}
+
+        {hasWebviewPool && webviewOpen ? (
+          category === "loomy" ? (
+            <div className="prov-doubao-login" aria-label="Loomy 原生登录面板">
+              <div className="prov-doubao-login-head">
+                <Segmented<LoomyLoginTab>
+                  size="sm"
+                  label="Loomy 登录方式"
+                  value={loomyTab}
+                  onChange={(next) => {
+                    if (next !== "wechat_qr") {
+                      setLoomyQrSession(null);
+                      setLoomyQrStatus("idle");
+                      loomyLastErrcodeRef.current = null;
+                    }
+                    setLoomyTab(next);
+                  }}
+                  items={[
+                    { value: "wechat_qr", label: "微信扫码登录" },
+                    { value: "sms", label: "手机验证码登录" },
+                    { value: "webview", label: "官方隔离窗口" },
+                  ]}
+                />
+                <input
+                  type="text"
+                  className="input prov-doubao-name-input"
+                  value={loomyName}
+                  onChange={(e) => setLoomyName(e.target.value)}
+                  placeholder="可选：Loomy 账号备注名（留空自动命名）"
+                  spellCheck={false}
+                />
+                <button
+                  type="button"
+                  className="ti-key is-sm is-icon is-quiet"
+                  style={{ marginLeft: "auto" }}
+                  aria-label="关闭 Loomy 登录面板"
+                  title="关闭"
+                  onClick={() => {
+                    setLoomyQrSession(null);
+                    setLoomyQrStatus("idle");
+                    loomyLastErrcodeRef.current = null;
+                    setWebviewOpen(false);
+                  }}
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
+
+              <RiskPreselectRow
+                value={poolRisk}
+                onChange={(next) => {
+                  const nodeChanged = next.proxyNodeId !== poolRisk.proxyNodeId;
+                  setPoolRisk(next);
+                  if (nodeChanged && loomyTab === "wechat_qr" && loomyQrSession) {
+                    void startLoomyWechatQr(next.proxyNodeId);
+                  }
+                }}
+                nodes={proxyNodes}
+                strictIsolation={strictIsolation}
+                disabled={loomyQrBusy || loomySmsSending || loomySmsVerifying}
+                compact
+                title="登录出口与风控锁定"
+              />
+
+              {loomyTab === "wechat_qr" ? (
+                <div className="prov-doubao-qr">
+                  <div className="prov-doubao-qr-box">
+                    {loomyQrBusy ? (
+                      <div className="prov-doubao-qr-placeholder">
+                        <Spinner />
+                      </div>
+                    ) : loomyQrSession?.qrUrl ? (
+                      <QrVisual url={loomyQrSession.qrUrl} alt="Loomy 微信扫码登录二维码" />
+                    ) : (
+                      <div className="prov-doubao-qr-placeholder">
+                        <Icon name="qr" size={28} />
+                      </div>
+                    )}
+                  </div>
+                  <div className="prov-doubao-qr-body">
+                    <div className="prov-doubao-title">
+                      <span
+                        className={`chn-dot ${
+                          loomyQrStatus === "confirmed" || loomyQrStatus === "completed" || loomyQrStatus === "scanned"
+                            ? "is-ok"
+                            : loomyQrStatus === "error" ||
+                                loomyQrStatus === "expired" ||
+                                loomyQrStatus === "need_phone" ||
+                                loomyQrStatus === "cancelled" ||
+                                loomyQrStatus === "canceled"
+                              ? "is-bad"
+                              : ""
+                        }`}
+                        aria-hidden
+                      />
+                      <span>Loomy 原生微信扫码登录</span>
+                    </div>
+                    <p className="prov-quick-hint">
+                      {loomyQrMessage ||
+                        "先在上方选好出口代理节点与机码锁定，点击「获取微信二维码」后用手机微信扫码确认，成功后自动入池。"}
+                    </p>
+                    <div className="prov-doubao-qr-row">
+                      <button
+                        type="button"
+                        className="ti-key is-sm is-ink"
+                        disabled={loomyQrBusy}
+                        onClick={() => void startLoomyWechatQr(poolRisk.proxyNodeId)}
+                      >
+                        {loomyQrBusy ? <Spinner /> : <Icon name={loomyQrSession ? "refresh" : "qr"} size={12} />}
+                        <span>{loomyQrSession ? "刷新二维码" : "获取微信二维码"}</span>
+                      </button>
+                      {loomyQrSession ? (
+                        <button
+                          type="button"
+                          className="ti-key is-sm is-quiet"
+                          disabled={loomyQrBusy}
+                          onClick={() => {
+                            setLoomyQrSession(null);
+                            setLoomyQrStatus("idle");
+                            loomyLastErrcodeRef.current = null;
+                            setLoomyQrMessage("已取消当前微信扫码会话。");
+                          }}
+                        >
+                          <span>取消本次扫码</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              ) : loomyTab === "sms" ? (
+                <div className="prov-doubao-sms">
+                  <div className="prov-doubao-sms-row">
+                    <input
+                      type="tel"
+                      className="input mono prov-doubao-sms-phone"
+                      value={loomyPhone}
+                      onChange={(e) => setLoomyPhone(e.target.value)}
+                      placeholder="输入手机号（如 13800138000）"
+                      disabled={loomySmsSending || loomySmsVerifying}
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="ti-key is-sm"
+                      disabled={loomySmsSending || loomySmsVerifying || loomySmsCooldown > 0 || !loomyPhone.trim()}
+                      onClick={() => void sendLoomySms()}
+                    >
+                      {loomySmsSending ? <Spinner /> : null}
+                      <span>
+                        {loomySmsSending
+                          ? "发送中…"
+                          : loomySmsCooldown > 0
+                            ? `${loomySmsCooldown}s 后重发`
+                            : loomyMsgId
+                              ? "重新发送"
+                              : "发送验证码"}
+                      </span>
+                    </button>
+                  </div>
+                  <div className="prov-doubao-sms-row">
+                    <input
+                      type="text"
+                      className="input mono prov-doubao-sms-code"
+                      value={loomyCode}
+                      onChange={(e) => setLoomyCode(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && loomyMsgId && loomyCode.trim() && !loomySmsVerifying) {
+                          e.preventDefault();
+                          void submitLoomySmsVerify();
+                        }
+                      }}
+                      placeholder="输入短信验证码"
+                      disabled={!loomyMsgId || loomySmsVerifying}
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="ti-key is-sm is-ink"
+                      disabled={!loomyMsgId || !loomyCode.trim() || loomySmsVerifying}
+                      onClick={() => void submitLoomySmsVerify()}
+                    >
+                      {loomySmsVerifying ? <Spinner /> : <Icon name="check" size={12} />}
+                      <span>{loomySmsVerifying ? "登录中…" : "验证码登录"}</span>
+                    </button>
+                  </div>
+                  <p className="prov-quick-hint">
+                    {loomySmsMessage ||
+                      "通过预选代理节点向 Loomy 官方发送手机短信验证码，校验成功后自动入池并应用独立代理与机码锁定。"}
+                  </p>
+                </div>
+              ) : (
+                <WebviewLoginPanel
+                  platform="loomy"
+                  platformLabel="Loomy"
+                  accountName={loomyName}
+                  onAccountNameChange={setLoomyName}
+                  hideAccountName
+                  hideRiskRow
+                  risk={poolRisk}
+                  onSuccess={handlePoolWebviewSuccess}
+                />
+              )}
+            </div>
+          ) : category === "raccoon" ? (
+            <div className="prov-doubao-login" aria-label="商汤小浣熊登录面板">
+              <div className="prov-doubao-login-head">
+                <Segmented<RaccoonLoginTab>
+                  size="sm"
+                  label="商汤小浣熊登录方式"
+                  value={raccoonTab}
+                  onChange={(next) => {
+                    if (next !== "wechat_qr") {
+                      setRaccoonQrSession(null);
+                      setRaccoonQrStatus("idle");
+                    }
+                    setRaccoonTab(next);
+                  }}
+                  items={[
+                    { value: "webview", label: "官方桌面回环授权窗口" },
+                    { value: "wechat_qr", label: "微信扫码登录" },
+                  ]}
+                />
+                <input
+                  type="text"
+                  className="input prov-doubao-name-input"
+                  value={raccoonName}
+                  onChange={(e) => setRaccoonName(e.target.value)}
+                  placeholder="可选：小浣熊账号备注名（留空自动命名）"
+                  spellCheck={false}
+                />
+                <button
+                  type="button"
+                  className="ti-key is-sm is-icon is-quiet"
+                  style={{ marginLeft: "auto" }}
+                  aria-label="关闭商汤小浣熊登录面板"
+                  title="关闭"
+                  onClick={() => {
+                    setRaccoonQrSession(null);
+                    setRaccoonQrStatus("idle");
+                    setWebviewOpen(false);
+                  }}
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
+
+              <RiskPreselectRow
+                value={poolRisk}
+                onChange={(next) => {
+                  const nodeChanged = next.proxyNodeId !== poolRisk.proxyNodeId;
+                  setPoolRisk(next);
+                  if (nodeChanged && raccoonTab === "wechat_qr" && raccoonQrSession) {
+                    void startRaccoonQr(next.proxyNodeId);
+                  }
+                }}
+                nodes={proxyNodes}
+                strictIsolation={strictIsolation}
+                disabled={raccoonQrBusy}
+                compact
+                title="登录出口与风控锁定"
+              />
+
+              {raccoonTab === "webview" ? (
+                <WebviewLoginPanel
+                  platform="raccoon"
+                  platformLabel="商汤小浣熊"
+                  accountName={raccoonName}
+                  onAccountNameChange={setRaccoonName}
+                  hideAccountName
+                  hideRiskRow
+                  risk={poolRisk}
+                  buttonLabel="打开官方桌面回环授权窗口"
+                  onSuccess={handlePoolWebviewSuccess}
+                />
+              ) : (
+                <div className="prov-doubao-qr">
+                  <div className="prov-doubao-qr-box">
+                    {raccoonQrBusy ? (
+                      <div className="prov-doubao-qr-placeholder">
+                        <Spinner />
+                      </div>
+                    ) : raccoonQrSession?.qrUrl ? (
+                      <QrVisual url={raccoonQrSession.qrUrl} alt="商汤小浣熊微信扫码登录二维码" />
+                    ) : (
+                      <div className="prov-doubao-qr-placeholder">
+                        <Icon name="qr" size={28} />
+                      </div>
+                    )}
+                  </div>
+                  <div className="prov-doubao-qr-body">
+                    <div className="prov-doubao-title">
+                      <span
+                        className={`chn-dot ${
+                          raccoonQrStatus === "success" ||
+                          raccoonQrStatus === "confirmed" ||
+                          raccoonQrStatus === "completed" ||
+                          raccoonQrStatus === "logging" ||
+                          raccoonQrStatus === "scanned"
+                            ? "is-ok"
+                            : raccoonQrStatus === "error" ||
+                                raccoonQrStatus === "expired" ||
+                                raccoonQrStatus === "canceled" ||
+                                raccoonQrStatus === "cancelled"
+                              ? "is-bad"
+                              : ""
+                        }`}
+                        aria-hidden
+                      />
+                      <span>商汤小浣熊原生微信扫码登录</span>
+                    </div>
+                    <p className="prov-quick-hint">
+                      {raccoonQrMessage ||
+                        "先在上方选好出口代理节点与机码锁定，点击「获取微信二维码」后用手机微信扫码确认，成功后自动入池。"}
+                    </p>
+                    <div className="prov-doubao-qr-row">
+                      <button
+                        type="button"
+                        className="ti-key is-sm is-ink"
+                        disabled={raccoonQrBusy}
+                        onClick={() => void startRaccoonQr(poolRisk.proxyNodeId)}
+                      >
+                        {raccoonQrBusy ? <Spinner /> : <Icon name={raccoonQrSession ? "refresh" : "qr"} size={12} />}
+                        <span>{raccoonQrSession ? "刷新二维码" : "获取微信二维码"}</span>
+                      </button>
+                      {raccoonQrSession ? (
+                        <button
+                          type="button"
+                          className="ti-key is-sm is-quiet"
+                          disabled={raccoonQrBusy}
+                          onClick={() => {
+                            setRaccoonQrSession(null);
+                            setRaccoonQrStatus("idle");
+                            setRaccoonQrMessage("已取消当前微信扫码会话。");
+                          }}
+                        >
+                          <span>取消本次扫码</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="prov-doubao-login">
+              <WebviewLoginPanel
+                platform={category}
+                platformLabel={brandLabel}
+                realm={regionOptions ? regionKey : undefined}
+                onRealmChange={regionOptions ? setRegionKey : undefined}
+                risk={poolRisk}
+                onRiskChange={setPoolRisk}
+                proxyNodes={proxyNodes}
+                strictIsolation={strictIsolation}
+                onSuccess={handlePoolWebviewSuccess}
+                onClose={() => setWebviewOpen(false)}
+              />
+            </div>
+          )
+        ) : null}
+
+        {quickOpen ? (
+          <BatchPastePanel
+            header={
+              isBuiltinPool ? (
+                regionOptions ? (
+                  <Segmented<string>
+                    label={`${brandLabel} 站点版本`}
+                    size="sm"
+                    value={regionKey}
+                    onChange={setRegionKey}
+                    items={regionOptions.map((opt) => ({
+                      value: opt.value,
+                      label: opt.label,
+                    }))}
+                  />
+                ) : null
+              ) : (
+                <Select<string>
+                  value={presetId}
+                  onChange={setPresetId}
+                  label="选择 API 渠道预设"
+                  size="sm"
+                  className="prov-quick-preset"
+                  options={BATCH_API_PRESETS.map((p) => ({
+                    value: p.id,
+                    label: p.batch.label ?? p.label,
+                    hint: p.batch.hint,
+                  }))}
+                />
+              )
+            }
+            hint={
+              isBuiltinPool && brandPasteMeta
+                ? brandPasteMeta.pasteHint
+                : `${currentPresetLabel}：${currentPreset.batch.hint}。每行一把 Key（支持 备注----Key），导完即可在「接入 → 网关选号」勾选参战。`
+            }
+            placeholder={
+              isBuiltinPool && brandPasteMeta
+                ? brandPasteMeta.pastePlaceholder
+                : `每行一把 ${currentPresetLabel} Key，例如：\n主号----${currentPreset.batch.placeholder}\n${currentPreset.batch.placeholder}`
+            }
+            value={quickLines}
+            onChange={setQuickLines}
+            risk={poolRisk}
+            onRiskChange={setPoolRisk}
+            proxyNodes={proxyNodes}
+            strictIsolation={strictIsolation}
+            busy={quickBusy}
+            submitLabel={isBuiltinPool ? "批量导入号池" : "一键批量导入"}
+            onSubmit={() => void submitQuickImport()}
+            extraAction={
+              canLocalHarvest ? (
+                <button
+                  type="button"
+                  className="ti-key is-sm is-quiet"
+                  onClick={() => setModal(null)}
+                >
+                  手动单个配置
+                </button>
+              ) : undefined
+            }
+          />
+        ) : null}
+      </section>
+
       {showBar ? (
         <AccountsToolbar<View>
           status={loaded ? { value: view, items: statusItems, onChange: setView } : undefined}
-          search={{ value: query, onChange: setQuery, placeholder: "搜索名称、地址、模型" }}
+          search={{ value: query, onChange: setQuery, placeholder: `搜索${brandLabel}名称、地址、模型` }}
           filter={
             formats.length > 1 || format !== "all"
               ? {
@@ -264,14 +2733,19 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
                   onClear: () => setFormat("all"),
                   children: (
                     <FilterRow label="格式">
-                      <Select<FormatFilter> value={format} options={formatOptions} onChange={setFormat} label="接口格式" size="sm" />
+                      <Select<FormatFilter>
+                        value={format}
+                        options={formatOptions}
+                        onChange={setFormat}
+                        label="接口格式"
+                        size="sm"
+                      />
                     </FilterRow>
                   ),
                 }
               : undefined
           }
           more={loaded ? more : []}
-          add={{ label: "添加供应商", onClick: () => setModal(null) }}
         />
       ) : null}
 
@@ -279,58 +2753,161 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
 
       {!loaded ? (
         <SkeletonCards height={CARD_HEIGHT} count={2} />
-      ) : providers.length === 0 ? (
-        // 读失败时上面那条错误已经说了，别再补一句「还没有供应商」：那是另一件事。
-        error ? null : (
+      ) : inCategory.length === 0 ? (
+        error ? null : isBuiltinPool ? (
+          <div className="prov-pool-empty">
+            <div className="prov-pool-empty-copy">
+              <strong className="prov-pool-empty-title">还没有 {brandLabel} 账号</strong>
+              <p className="prov-quick-hint" style={{ margin: 0 }}>
+                {hasQr
+                  ? "推荐使用官方隔离窗口完成扫码或手机验证码登录（独立代理防 2046），也可一键同步本机豆包客户端。"
+                  : isKimiCode
+                    ? "推荐使用免装 CLI 设备码授权登录（兼容国内/国际站与额度同步），也可一键同步本机凭证或批量粘贴。"
+                    : preferLocalSyncPrimary
+                      ? `推荐优先使用「一键同步本机客户端 / Outpost」自动导入本机 ${brandLabel} 登录态，亦支持官方隔离窗口或批量粘贴凭证。`
+                      : category === "loomy"
+                        ? "推荐使用原生微信扫码或手机验证码登录入池，也可一键同步本机 Loomy 客户端或批量粘贴凭证。"
+                        : category === "raccoon"
+                          ? "推荐使用官方桌面回环授权窗口或原生微信扫码登录入池，也可一键同步本机客户端或批量粘贴。"
+                          : "推荐使用官方隔离窗口登录直捕凭证入池，也可一键同步本机客户端或批量粘贴多号凭证。"}
+              </p>
+            </div>
+            <div className="prov-pool-empty-acts">
+              {preferLocalSyncPrimary && canLocalHarvest ? (
+                <button
+                  type="button"
+                  className="ti-key is-sm is-ink"
+                  disabled={syncingLocal}
+                  onClick={() => void syncLocalClient()}
+                >
+                  {syncingLocal ? <Spinner /> : <Icon name="download" size={13} />}
+                  <span>{syncingLocal ? "同步中…" : "一键同步本机客户端 / Outpost"}</span>
+                </button>
+              ) : null}
+              {hasQr ? (
+                <button
+                  type="button"
+                  className="ti-key is-sm is-ink"
+                  onClick={() => {
+                    setQuickOpen(false);
+                    setQrOpen(true);
+                  }}
+                >
+                  <Icon name="external" size={13} />
+                  <span>隔离窗口 / 扫码登录</span>
+                </button>
+              ) : isKimiCode ? (
+                <button
+                  type="button"
+                  className="ti-key is-sm is-ink"
+                  onClick={() => {
+                    setQuickOpen(false);
+                    setKimiOpen(true);
+                  }}
+                >
+                  <Icon name="key" size={13} />
+                  <span>设备码登录（免装 CLI）</span>
+                </button>
+              ) : hasWebviewPool ? (
+                <button
+                  type="button"
+                  className={`ti-key is-sm${preferLocalSyncPrimary ? "" : " is-ink"}`}
+                  onClick={() => {
+                    setQuickOpen(false);
+                    setWebviewOpen(true);
+                  }}
+                >
+                  <Icon name={category === "loomy" ? "qr" : "external"} size={13} />
+                  <span>{webviewButtonLabel}</span>
+                </button>
+              ) : null}
+              {!preferLocalSyncPrimary && canLocalHarvest ? (
+                <button
+                  type="button"
+                  className="ti-key is-sm"
+                  disabled={syncingLocal || (category === "doubao" && probingDoubao)}
+                  onClick={() => void syncLocalClient()}
+                >
+                  {syncingLocal ? <Spinner /> : <Icon name="download" size={13} />}
+                  <span>{syncingLocal ? "同步中…" : "一键同步本机"}</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : (
           <Empty
             icon="key"
-            title="还没有供应商"
+            title="还没有 API 渠道"
             action={
-              <button type="button" className="btn btn-primary" onClick={() => setModal(null)}>
-                <Icon name="plus" size={14} />
-                添加供应商
-              </button>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                <button type="button" className="btn btn-primary" onClick={() => setQuickOpen(true)}>
+                  <Icon name="plus" size={14} />
+                  {`预设批量导入（${BATCH_API_PRESETS.length} 个预设）`}
+                </button>
+                <button type="button" className="btn btn-soft" onClick={() => setModal(null)}>
+                  手动添加单个 API 渠道
+                </button>
+              </div>
             }
           >
-            一把 API Key、一个 OpenAI / Anthropic 兼容地址、一张模型清单，放进通道后接入里哪个客户端都能用它。
+            {`支持 DeepSeek / Google AI Studio / 火山方舟 Coding Plan / 硅基流动 / OpenRouter / NVIDIA NIM / Groq / 魔搭 / 本地 Ollama 等 ${BATCH_API_PRESETS.length} 个高性价比预设。`}
           </Empty>
         )
       ) : shown.length === 0 ? (
         <Empty
           icon={null}
-          title="没有对得上的供应商"
+          title={`没有对得上的${brandLabel}`}
           action={
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                setQuery("");
-                setFormat("all");
-                setView("all");
-              }}
-            >
-              清除筛选
-            </button>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setQuery("");
+                  setFormat("all");
+                  setView("all");
+                }}
+              >
+                清除筛选
+              </button>
+            </div>
           }
         >
-          换个关键词，或者放宽筛选。
+          换个关键词或清除筛选条件试试。
         </Empty>
       ) : (
         <div className="accts">
-          {shown.map((p) => (
-            <ProviderCard
-              key={p.id}
-              p={p}
-              status={status}
-              state={stateOf(p)}
-              ping={pings[p.id]}
-              pinging={pinging.has(p.id)}
-              highlighted={p.id === selectedId}
-              onOpen={() => setSelectedId(p.id)}
-              onPing={() => void ping(p)}
-              onChanged={reloadStatus}
-            />
-          ))}
+          {shown.map((p) => {
+            const pCat = categoryOf(p);
+            const plat = pCat === "presets" ? "provider" : pCat;
+            const info = riskMap.getRiskInfo(plat, p.id, p.name);
+            const daily = dailyFor(p);
+            return (
+              <ProviderCard
+                key={p.id}
+                p={p}
+                poolCategory={pCat}
+                status={status}
+                state={stateOf(p)}
+                ping={pings[p.id]}
+                pinging={pinging.has(p.id)}
+                highlighted={p.id === selectedId}
+                boundProxyName={info.boundProxyName}
+                machinePinned={info.machinePinned}
+                strictIsolation={info.strictIsolation}
+                clientSurface={clientSurfaces[p.id] ?? null}
+                isDailyCapable={isDailyCapable}
+                dailyEntries={daily.todayEntries}
+                latestBalance={daily.latestBalance}
+                latestSummary={daily.latestSummary}
+                quotaSyncing={syncingCardQuota.has(p.id)}
+                onSyncQuota={isDailyCapable ? () => void syncCardQuota(p) : undefined}
+                onOpen={() => setSelectedId(p.id)}
+                onPing={() => void ping(p)}
+                onChanged={reloadStatus}
+              />
+            );
+          })}
         </div>
       )}
 
@@ -341,25 +2918,42 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
           state={stateOf(selected)}
           ping={pings[selected.id]}
           pinging={pinging.has(selected.id)}
+          syncingModels={syncingModels.has(selected.id)}
+          dailyCapable={isDailyCapable}
+          dailyEntries={selectedDaily.recentEntries}
+          latestBalance={selectedDaily.latestBalance}
+          clientSurface={clientSurfaces[selected.id] ?? null}
+          onClientSurfaceChanged={(id, nextSurface) => {
+            setClientSurfaces((prev) => {
+              const next = { ...prev, [id]: nextSurface };
+              cachedClientSurfaces = next;
+              return next;
+            });
+          }}
+          onDailyRefreshed={reloadDailyLedger}
           onClose={() => setSelectedId(null)}
           onPing={() => void ping(selected)}
+          onSyncModels={() => void syncProviderModels(selected)}
           onEdit={() => setModal(selected)}
           onChanged={load}
           onStatusChanged={statusChanged}
-          onConnect={() =>
+          onConnect={() => {
+            const selCat = categoryOf(selected);
+            const ch = selCat === "presets" ? "provider" : selCat;
             onGo(
               go("connect", {
-                channel: "provider",
-                model: primaryModel(selected) ? `provider/${primaryModel(selected)}` : undefined,
+                channel: ch,
+                model: primaryModel(selected) ? `${ch}/${primaryModel(selected)}` : undefined,
               }),
-            )
-          }
+            );
+          }}
         />
       ) : null}
 
       {modal !== "closed" ? (
         <KeyProviderModal
           initial={modal}
+          defaultCategory={category}
           status={status}
           onClose={() => setModal("closed")}
           onSaved={(p, pick) => void saved(p, pick, modal === null)}
@@ -369,23 +2963,115 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
   );
 }
 
+function BatchPastePanel({
+  header,
+  hint,
+  placeholder,
+  value,
+  onChange,
+  risk,
+  onRiskChange,
+  proxyNodes,
+  strictIsolation,
+  busy,
+  submitLabel,
+  onSubmit,
+  extraAction,
+}: {
+  header?: ReactNode;
+  hint: string;
+  placeholder: string;
+  value: string;
+  onChange: (next: string) => void;
+  risk: RiskPreselectValue;
+  onRiskChange: (next: RiskPreselectValue) => void;
+  proxyNodes: import("../../ipc/types").ProxyNode[];
+  strictIsolation: boolean;
+  busy: boolean;
+  submitLabel: string;
+  onSubmit: () => void;
+  extraAction?: ReactNode;
+}) {
+  return (
+    <div className="prov-brand-drawer">
+      {header ? <div className="prov-quick-head">{header}</div> : null}
+      <p className="prov-quick-hint">{hint}</p>
+      <textarea
+        className="input mono prov-quick-area"
+        rows={3}
+        spellCheck={false}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+      />
+      <RiskPreselectRow
+        value={risk}
+        onChange={onRiskChange}
+        nodes={proxyNodes}
+        strictIsolation={strictIsolation}
+        disabled={busy}
+        compact
+      />
+      <div className="prov-quick-foot">
+        <span className="prov-quick-note">
+          含复杂/脏 JSON 或需要防封号预检？请使用顶栏「导入 / 导出」。
+        </span>
+        <div className="prov-brand-drawer-acts">
+          {extraAction}
+          <button
+            type="button"
+            className="ti-key is-sm is-ink"
+            disabled={busy || !value.trim()}
+            onClick={onSubmit}
+          >
+            {busy ? <Spinner /> : <Icon name="plus" size={13} />}
+            <span>{busy ? "导入中…" : submitLabel}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ProviderCard({
   p,
+  poolCategory,
   status,
   state,
   ping,
   pinging,
   highlighted,
+  boundProxyName,
+  machinePinned,
+  strictIsolation,
+  clientSurface = null,
+  isDailyCapable = false,
+  dailyEntries = [],
+  latestBalance = null,
+  latestSummary = null,
+  quotaSyncing = false,
+  onSyncQuota,
   onOpen,
   onPing,
   onChanged,
 }: {
   p: KeyProvider;
+  poolCategory: ProviderCategory;
   status: GatewayStatus | null;
   state: GatewayCandidateState | null;
   ping: ProviderPingResult | undefined;
   pinging: boolean;
   highlighted: boolean;
+  boundProxyName: string | null;
+  machinePinned: boolean;
+  strictIsolation: boolean;
+  clientSurface?: string | null;
+  isDailyCapable?: boolean;
+  dailyEntries?: DailyActionLedgerEntry[];
+  latestBalance?: string | null;
+  latestSummary?: string | null;
+  quotaSyncing?: boolean;
+  onSyncQuota?: () => void;
   onOpen: () => void;
   onPing: () => void;
   onChanged: () => Promise<void>;
@@ -393,12 +3079,51 @@ function ProviderCard({
   const health = p.enabled ? providerHealth(state) : null;
   const failed = ping && !ping.ok ? ping : null;
   const tone = !p.enabled ? "none" : failed || health?.tone === "bad" ? "bad" : health?.tone === "warn" ? "warn" : "ok";
+  const isBuiltinPool = isBuiltinPoolCategory(poolCategory);
+  const poolTitle = isBuiltinPool ? brandTitleOf(poolCategory) : null;
+  const checkedInToday = dailyEntries.some(
+    (e) =>
+      e.actionId !== "credits_sync" &&
+      e.actionId !== "quota_sync" &&
+      (e.status === "done" || e.status === "already_done"),
+  );
+  const quotaSyncedToday = dailyEntries.some(
+    (e) =>
+      (e.actionId === "credits_sync" || e.actionId === "quota_sync") &&
+      (e.status === "done" || e.status === "already_done"),
+  );
+  const todayFailEntry = dailyEntries.find(
+    (e) => e.status === "error" || e.status === "auth_expired",
+  );
+  const rewardDelta = dailyEntries.find((e) => e.rewardDelta?.trim())?.rewardDelta?.trim() ?? null;
+  const balanceText = dailyEntries.map(entryBalanceOf).find((v): v is string => Boolean(v)) ?? latestBalance;
+  const dailyTooltip =
+    dailyEntries.map((e) => `${e.actionLabel}: ${e.summary || e.status}`).join(" · ") ||
+    latestSummary ||
+    "";
 
   const kv = (
     <>
+      {isDailyCapable ? (
+        <div>
+          <span>额度</span>
+          <b
+            className={balanceText ? "mono" : undefined}
+            style={{
+              color: balanceText ? "var(--ok)" : "var(--color-faint)",
+              fontWeight: balanceText ? 600 : 400,
+            }}
+            title={dailyTooltip || "点击右侧「查额度」只读检测实时余额"}
+          >
+            {balanceText || (latestSummary ? latestSummary : "未检测（点右侧刷新）")}
+          </b>
+        </div>
+      ) : null}
       <div>
         <span>连通</span>
-        <b title={ping?.ok ? `${ping.r.model} · ${fmtMs(ping.r.durationMs)}` : "还没测过"}>{ping?.ok ? fmtMs(ping.r.durationMs) : "—"}</b>
+        <b title={ping?.ok ? `${ping.r.model} · ${fmtMs(ping.r.durationMs)}` : "还没测过"}>
+          {ping?.ok ? fmtMs(ping.r.durationMs) : "—"}
+        </b>
       </div>
       <div>
         <span>模型 · {p.models.length}</span>
@@ -418,12 +3143,23 @@ function ProviderCard({
     </>
   );
 
+  const riskChips = (
+    <AccountRiskBadges
+      boundProxyName={boundProxyName}
+      machinePinned={machinePinned}
+      strictIsolation={strictIsolation}
+    />
+  );
+  const surfaceBadge = clientSurfaceBadge(p.apiFormat, clientSurface);
+
   return (
     <GatewayCard
-      logo={<Icon name="key" size={14} />}
+      logo={<ChannelLogo id={isBuiltinPool ? poolCategory : "provider"} size={14} />}
       title={p.name}
       plan={formatLabel(p.apiFormat)}
       planClass="plan"
+      current={state?.kind === "current"}
+      currentLabel="当前主用"
       badges={!p.enabled ? <span className="pill pill-quiet">已暂停</span> : undefined}
       dimmed={!p.enabled}
       highlighted={highlighted}
@@ -445,16 +3181,72 @@ function ProviderCard({
       problem={health && health.tone !== "ok" ? health.text : null}
       refreshing={pinging}
       refreshLabel="测连通"
+      extraActions={
+        isDailyCapable && onSyncQuota ? (
+          <button
+            type="button"
+            className="ti-key is-sm"
+            style={{ height: 24, padding: "0 7px", fontSize: 11, gap: 4 }}
+            disabled={quotaSyncing || !p.enabled}
+            title={p.enabled ? "只读查询此账号的实时额度/积分余额" : "账号已暂停，启用后可查询额度"}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSyncQuota();
+            }}
+          >
+            <Icon name="refresh" size={11} className={quotaSyncing ? "is-spinning" : undefined} />
+            <span>{quotaSyncing ? "查询中" : "查额度"}</span>
+          </button>
+        ) : undefined
+      }
       chips={
-        <ChannelChips
-          status={status}
-          platform="provider"
-          platformLabel="供应商"
-          accountId={p.id}
-          addable={p.enabled}
-          unit="家"
-          onChanged={onChanged}
-        />
+        <span className="prov-card-chips">
+          {isBuiltinPool ? (
+            <span className={`pill${p.enabled ? " pill-ok" : " pill-quiet"}`}>
+              {poolTitle}号池 · {p.enabled ? "已参战" : "未参战"}
+            </span>
+          ) : (
+            <ChannelChips
+              status={status}
+              platform="provider"
+              platformLabel="供应商"
+              accountId={p.id}
+              addable={p.enabled}
+              unit="家"
+              onChanged={onChanged}
+            />
+          )}
+          {checkedInToday ? (
+            <span className="pill pill-ok" title={dailyTooltip || "今日已完成签到"}>
+              今日已签{rewardDelta ? ` ${rewardDelta}` : ""}
+            </span>
+          ) : quotaSyncedToday ? (
+            <span className="pill pill-ok" title={dailyTooltip || "今日已刷新活跃与额度"}>
+              已刷新活跃
+            </span>
+          ) : todayFailEntry ? (
+            <span
+              className="prov-risk-chip is-warn"
+              title={todayFailEntry.summary || todayFailEntry.status}
+            >
+              {todayFailEntry.status === "auth_expired" ? "凭证过期" : "同步异常"}
+            </span>
+          ) : null}
+          {isDailyCapable ? (
+            <span
+              className={`prov-risk-chip${balanceText ? " is-daily" : ""}`}
+              title={dailyTooltip || (balanceText ? `最新积分/额度：${balanceText}` : "点击右侧「查额度」检测余额")}
+            >
+              {balanceText ? `额度：${balanceText}` : "额度：未检测"}
+            </span>
+          ) : null}
+          {surfaceBadge ? (
+            <span className="prov-risk-chip is-bound" title={surfaceBadge.title}>
+              {surfaceBadge.label}
+            </span>
+          ) : null}
+          {riskChips}
+        </span>
       }
       onOpen={onOpen}
       onRefresh={onPing}

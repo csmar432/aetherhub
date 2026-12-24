@@ -4,10 +4,10 @@
 //! 用户在 Qoder 的集成页创建一把 PAT，贴进来。国际版和国内版是两条号。
 
 use crate::state::AppState;
-use nexus_core::{QoderAccountId, Result};
-use nexus_qoder::service::ImportReport;
-use nexus_qoder::{QoderAccount, QoderBackend};
-use nexus_store::activity;
+use aetherhub_core::{AppError, QoderAccountId, Result};
+use aetherhub_qoder::service::ImportReport;
+use aetherhub_qoder::{QoderAccount, QoderBackend};
+use aetherhub_store::activity;
 use tauri::State;
 
 #[tauri::command(async)]
@@ -21,23 +21,101 @@ pub async fn qoder_import_text(
     text: String,
     backend: Option<String>,
     note: Option<String>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
 ) -> Result<ImportReport> {
     let backend = backend
         .as_deref()
         .map(QoderBackend::parse)
         .unwrap_or(QoderBackend::Global);
     let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-    let report = state
-        .qoder
-        .import_text(&text, backend, note.as_deref())
-        .await?;
-    for a in &report.accounts {
-        activity::info(&state.db, "qoder", Some(&a.label()), "已导入 Qoder 账号");
+    let raw_proxy_node = proxy_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let wants_proxy = raw_proxy_node.is_some();
+    let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+    let auto_pin = auto_pin_machine_id.unwrap_or(true);
+
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.is_empty() {
+        return state
+            .qoder
+            .import_text_with_proxy(&text, backend, note.as_deref(), None)
+            .await;
     }
-    for why in &report.skipped {
-        activity::warn(&state.db, "qoder", None, format!("有一条没导进来：{why}"));
+
+    let mut combined = ImportReport {
+        accounts: Vec::new(),
+        created: 0,
+        updated: 0,
+        skipped: Vec::new(),
+    };
+    for line in &lines {
+        // 逐账号解析代理（特别是 "__auto__"）：结合每条入库后的立即绑定，确保多行批量粘贴均匀分散到不同节点。
+        let (resolved_node_id, proxy_url) = if wants_proxy {
+            super::accounts::resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 Qoder PAT")?
+        } else {
+            (None, None)
+        };
+        match state
+            .qoder
+            .import_text_with_proxy(line, backend, note.as_deref(), proxy_url.as_deref())
+            .await
+        {
+            Ok(part) => {
+                combined.created += part.created;
+                combined.updated += part.updated;
+                for a in part.accounts {
+                    if should_isolate || resolved_node_id.is_some() {
+                        let _ = state.gateway.apply_account_isolation(
+                            "qoder",
+                            a.id.as_str(),
+                            &a.label(),
+                            resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+                            auto_pin,
+                        );
+                    }
+                    activity::info(&state.db, "qoder", Some(&a.label()), "已导入 Qoder 账号");
+                    combined.accounts.push(a);
+                }
+                for why in part.skipped {
+                    activity::warn(&state.db, "qoder", None, format!("有一条没导进来：{why}"));
+                    combined.skipped.push(why);
+                }
+            }
+            Err(err) => {
+                if lines.len() == 1 {
+                    return Err(err);
+                }
+                activity::warn(
+                    &state.db,
+                    "qoder",
+                    None,
+                    format!("有一条没导进来：{}", err.message),
+                );
+                combined.skipped.push(err.message);
+            }
+        }
     }
-    Ok(report)
+
+    if combined.accounts.is_empty() {
+        let why = combined.skipped.join("；");
+        return Err(AppError::invalid(if why.is_empty() {
+            "没有导入到任何 Qoder 账号。".to_string()
+        } else {
+            format!("没有导入到任何 Qoder 账号：{why}")
+        })
+        .with_hint(
+            "到 qoder.com/account/integrations（国内版是 qoder.com.cn）创建一把 Personal Access Token，整行贴进来。",
+        ));
+    }
+    Ok(combined)
 }
 
 #[tauri::command(async)]

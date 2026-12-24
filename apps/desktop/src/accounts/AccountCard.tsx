@@ -46,6 +46,8 @@ export interface AccountCardProps {
   actions?: ReactNode;
   /** 末行左边：它在哪几个池 / 哪几条通道里（`PoolChips`、`ChannelChips`）。见 `AccountLine` 的 `chips`。 */
   chips?: ReactNode;
+  /** 末行内联风控胶囊（代理节点绑定 / 强隔离拦截预警 / 机码已锁）。 */
+  riskBadge?: ReactNode;
   onOpen?: () => void;
 }
 
@@ -69,6 +71,7 @@ export function AccountCard({
   note,
   actions,
   chips,
+  riskBadge,
   onOpen,
 }: AccountCardProps) {
   // 平台 renderer 必须穷尽：不能默默把 Cursor 四桶套到 ChatGPT 的两个窗口上。
@@ -85,6 +88,7 @@ export function AccountCard({
           note={note}
           actions={actions}
           chips={chips}
+          riskBadge={riskBadge}
           onOpen={onOpen}
         />
       );
@@ -100,6 +104,7 @@ export function AccountCard({
           note={note}
           actions={actions}
           chips={chips}
+          riskBadge={riskBadge}
           onOpen={onOpen}
         />
       );
@@ -132,6 +137,7 @@ function CursorAccountCard({
   note,
   actions,
   chips,
+  riskBadge,
   onOpen,
 }: AccountCardProps & { view: Extract<AccountView, { platform: "cursor" }> }) {
   const managed = view.managed;
@@ -214,9 +220,31 @@ function CursorAccountCard({
               {planLabel(view.membership)}
             </span>
           ) : null}
-          {managed?.availability === "session" ? (
-            <span className="pill pill-session" title={managed.accessExpiresAt ? `到期时间：${shortDate(Date.parse(managed.accessExpiresAt))}` : undefined}>
-              仅会话
+          {managed?.availability === "ide_session" ? (
+            <span
+              className="pill pill-session"
+              title={[
+                "桌面 / IDE 会话，可直接切进 Cursor 客户端；到期失效",
+                managed.accessExpiresAt ? `到期时间：${shortDate(Date.parse(managed.accessExpiresAt))}` : null,
+                managed.hasApiKey ? "另含 crsr_ API Key（+Key）" : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            >
+              IDE 会话{managed.hasApiKey ? " +Key" : ""}
+            </span>
+          ) : managed?.availability === "web_session" ? (
+            <span
+              className="pill pill-web-session"
+              title={[
+                "网页会话，进 Cursor IDE 前需先转长期号",
+                managed.accessExpiresAt ? `到期时间：${shortDate(Date.parse(managed.accessExpiresAt))}` : null,
+                managed.hasApiKey ? "另含 crsr_ API Key（+Key）" : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            >
+              网页会话{managed.hasApiKey ? " +Key" : ""}
             </span>
           ) : managed?.availability === "api_key" ? (
             <span className="pill pill-key">仅 Key</span>
@@ -245,7 +273,14 @@ function CursorAccountCard({
           : null
       }
       actions={actions}
-      chips={chips}
+      chips={
+        chips || riskBadge ? (
+          <span className="prov-card-chips">
+            {chips}
+            {riskBadge}
+          </span>
+        ) : undefined
+      }
     />
   );
 }
@@ -260,6 +295,7 @@ function ChatGptAccountCard({
   note,
   actions,
   chips,
+  riskBadge,
   onOpen,
 }: AccountCardProps & { view: Extract<AccountView, { platform: "chatgpt" }> }) {
   const managed = view.managed;
@@ -334,7 +370,14 @@ function ChatGptAccountCard({
       spend={footSpend}
       stamp={usage ? `${timeAgo(usage.checkedAt)}更新` : null}
       actions={actions}
-      chips={chips}
+      chips={
+        chips || riskBadge ? (
+          <span className="prov-card-chips">
+            {chips}
+            {riskBadge}
+          </span>
+        ) : undefined
+      }
     />
   );
 }

@@ -11,6 +11,8 @@ import type {
   Account,
   AccountBilling,
   AccountHealthProbe,
+  AccountIsolationOutcome,
+  AccountPriorityProfile,
   AccountUsage,
   IsolatedProfileLaunch,
   ActiveSession,
@@ -24,11 +26,38 @@ import type {
   AccountProxyBinding,
   AutoAssignMode,
   AutoAssignOutcome,
+  AutoPinOutcome,
   BundleExportOptions,
   BundleExportResult,
   BundleImportResult,
+  BundleInspectResult,
+  ChannelKeepalivePatch,
+  ClashApplyListenersOptions,
+  ClashApplyListenersOutcome,
+  ClashImportOptions,
+  ClashImportOutcome,
+  ClashRollbackOutcome,
+  ClashVergeDetection,
+  DailyActionLedgerEntry,
+  DailyTaskSweepReport,
+  KeepalivePreset,
+  KeepaliveStatus,
+  KeepaliveSweepReport,
+  KimiCodeDevicePoll,
+  KimiCodeDeviceStart,
+  LoomySmsSendResult,
+  LoomySmsVerifyResult,
+  LoomyWechatQrPoll,
+  LoomyWechatQrStart,
+  NodeEvaluationResult,
+  QuietHoursConfig,
   ProxyNode,
   ProxyNodeInput,
+  RaccoonQrPoll,
+  RaccoonQrStart,
+  SmartAssignOptions,
+  WebviewLoginStartRequest,
+  WebviewLoginStatusView,
   ChatGptAccount,
   ChatGptBilling,
   ChatGptImportOutcome,
@@ -51,12 +80,19 @@ import type {
   KeyProvider,
   KeyProviderInput,
   ProviderPing,
+  SyncProviderModelsOutcome,
+  CatalogRefreshOutcome,
   RequestLogEntry,
   ConnectReverted,
   DeviceAccount,
   DeviceLoginHandle,
   SocialLoginStart,
   DeviceLoginState,
+  DoubaoLocalProbe,
+  DoubaoQrPoll,
+  DoubaoQrStart,
+  DoubaoSmsLoginResult,
+  DoubaoSmsSendResult,
   ExitIpProbe,
   KiroActiveInfo,
   KiroSwitchOutcome,
@@ -64,11 +100,12 @@ import type {
   GatewaySettings,
   GatewayStatus,
   ProxyTestOutcome,
-  GrokManifestModel,
   ImportOutcome,
   ImportPreview,
   KickOutcome,
   LocalBackup,
+  LocalClientImportOutcome,
+  LocalClientRadarItem,
   MediaJob,
   MintedApiKey,
   ModelRoutingRow,
@@ -77,43 +114,27 @@ import type {
   Overview,
   PermReport,
   PoolBatchImportResult,
-  ProbeReport,
   ProvisionPlan,
   ProvisionReport,
-  RemoteHost,
   RoutingPolicy,
-  RemoteOutcome,
-  RemoteOverview,
-  RemoteRoute,
-  RemoteStatus,
   RestoreOutcome,
-  SandBackup,
-  SandInstallOptions,
-  GrokBotCuaProbe,
-  GrokBotDirectMinted,
-  GrokBotIdentity,
-  GrokBotRelayInfo,
-  GrokBotStatus,
-  SandOutcome,
-  SandProgress,
-  CursorRelease,
   CrsrBackup,
   CrsrCredentialInfo,
   CrsrOutcome,
   CrsrProgress,
   CrsrStatus,
   DirectTakeoverStatus,
-  SandStatus,
   SecretKind,
   SwitchOutcome,
   SwitchProfile,
-  TunnelStatus,
   SwitchProgress,
+  UnifiedPlatformPool,
   UsageEventsReport,
   UsageRecent,
   UsageSummary,
   ZcodeClientProbe,
   ZcodeImportReport,
+  ZcodeQuotaSummary,
   MeshConfig,
   MeshStatus,
   PairingCodeInfo,
@@ -199,10 +220,31 @@ export const accounts = {
     recoveryEmail?: string;
     note?: string;
     tag?: string;
-  }) => call<Account>("accounts_add", input),
+    proxyNodeId?: string | null;
+    autoPinMachineId?: boolean;
+  }) =>
+    call<Account>("accounts_add", {
+      ...input,
+      proxyNodeId: input.proxyNodeId?.trim() || null,
+      autoPinMachineId: input.autoPinMachineId ?? null,
+    }),
   /** 解析一份粘进来的清单，只预览不写库。 */
-  parseDump: (text: string) => call<ImportPreview>("accounts_parse_dump", { text }),
-  importDump: (text: string, tag?: string) => call<ImportOutcome>("accounts_import_dump", { text, tag }),
+  parseDump: (text: string, proxyNodeId?: string | null) =>
+    call<ImportPreview>("accounts_parse_dump", {
+      text,
+      proxyNodeId: proxyNodeId?.trim() || null,
+    }),
+  importDump: (
+    text: string,
+    tag?: string,
+    opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean },
+  ) =>
+    call<ImportOutcome>("accounts_import_dump", {
+      text,
+      tag,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? null,
+    }),
   /**
    * 多选账号按格式复制。`info` 按账号 id 附一行说明（界面排好的用量 / 按需 / 积分 / 重置），
    * 文本格式另起一行跟在凭证后面，JSON 落进 `info` 字段。
@@ -267,7 +309,12 @@ export const accounts = {
     }),
   /** 把只有网站 web token 的号转成长期号（官方 loginDeepControl）：转完就有 refresh。 */
   convertWebToSession: (id: string) => call<Account>("accounts_convert_web_to_session", { id }),
-  startOauth: (email: string) => call<OauthStarted>("accounts_start_oauth", { email }),
+  startOauth: (email: string, opts?: { proxyNodeId?: string | null; openBrowser?: boolean }) =>
+    call<OauthStarted>("accounts_start_oauth", {
+      email,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      openBrowser: opts?.openBrowser ?? null,
+    }),
   cancelOauth: (uuid: string) => call<void>("accounts_cancel_oauth", { uuid }),
   listSessions: (id: string) => call<ActiveSession[]>("accounts_list_sessions", { id }),
   kickSessions: (id: string) => call<KickOutcome>("accounts_kick_sessions", { id }),
@@ -288,7 +335,7 @@ export const accounts = {
   setSecret: (id: string, kind: SecretKind, value: string) =>
     call<Account>("accounts_set_secret", { id, kind, value }),
   /**
-   * 把这个号的登录态拷进切号本 —— `nexus-accounts` 与 `nexus-switcher` 之间唯一的数据通路。
+   * 把这个号的登录态拷进切号本 —— `aetherhub-accounts` 与 `aetherhub-switcher` 之间唯一的数据通路。
    * 只由切号池的显式「添加账号」动作调用。
    */
   addToSwitchBook: (id: string) => call<SwitchProfile>("accounts_add_to_switch_book", { id }),
@@ -316,21 +363,7 @@ export const backup = {
   reveal: (path?: string) => call<void>("backup_reveal", { path }),
 };
 
-// ── Sand 补丁 ────────────────────────────────────────────────────────────────
-
-export const sand = {
-  release: () => call<CursorRelease>("sand_release"),
-  status: () => call<SandStatus>("sand_status"),
-  install: (options?: SandInstallOptions) => call<SandOutcome>("sand_install", { options }),
-  uninstall: (relaunch = true) => call<SandOutcome>("sand_uninstall", { relaunch }),
-  backups: () => call<SandBackup[]>("sand_backups"),
-  removeBackup: (id: string) => call<void>("sand_remove_backup", { id }),
-  /** 紧急刹车：按字节写回某份备份。 */
-  restoreBackup: (id: string, relaunch = true) =>
-    call<SandOutcome>("sand_restore_backup", { id, relaunch }),
-};
-
-// ── CRSR 补丁（原生 Agent 面板走 crsr_；和 Sand 互斥）────────────────────────
+// ── CRSR 补丁（原生 Agent 面板走 crsr_）─────────────────────────────────────
 
 export const crsr = {
   status: () => call<CrsrStatus>("crsr_status"),
@@ -355,67 +388,6 @@ export const crsr = {
   directLaunchRemote: (backendUrl: string, accessJwt: string) =>
     call<DirectTakeoverStatus>("cursor_direct_launch_remote", { backendUrl, accessJwt }),
   directDetach: (relaunch = true) => call<DirectTakeoverStatus>("cursor_direct_detach", { relaunch }),
-};
-
-// ── Grok Bot 桥（不是账号系统；Sand / 网关按需借额度）──────────────────────────
-
-export const grokbot = {
-  /** 只读、不碰钥匙串。 */
-  status: () => call<GrokBotStatus>("grokbot_status"),
-  launch: () => call<void>("grokbot_launch"),
-  /** Grok Bot 登着谁（首次会弹钥匙串授权）。 */
-  identify: () => call<GrokBotIdentity>("grokbot_identify"),
-  /** 把 Grok Bot 当前账号（email + refresh token）收进「我的账号」；已在库里就补 token。 */
-  importActiveAccount: () => call<Account>("grokbot_import_active_account"),
-  /** 从 Grok Bot 读 gateway descriptor → grok-box-relay.json（box_relay 的前提）。首次会弹钥匙串授权。 */
-  relayRefresh: () => call<GrokBotRelayInfo>("grokbot_relay_refresh"),
-  relayClear: () => call<void>("grokbot_relay_clear"),
-  /** 生成直连凭证：descriptor → pod 读 sbi → 续期 → 落盘（direct / 网关 Grok 开关的前提）。 */
-  mintDirect: () => call<GrokBotDirectMinted>("grokbot_mint_direct"),
-  /**
-   * 不经 Grok Bot 客户端：用账号库里这个号直接换到 grokBotToken 并写成直连凭证——Agent 面板下一发就花它的额度。
-   * 会给这个号建（或唤醒）一个 Box pod。
-   */
-  mintForAccount: (id: string) => call<GrokBotDirectMinted>("grokbot_mint_for_account", { id }),
-  /**
-   * 把这个号写成 Grok Bot 客户端的活跃登录并重启客户端。
-   * 有 refresh，或还活着的桌面 session 即可；网站 web 会话不行。
-   */
-  switchClient: (id: string) =>
-    call<{ email: string; slot: string }>("grokbot_switch_client", { id }),
-  /** 手动续一次 token（正常不需要，补丁 / 网关会自己续）。 */
-  renewDirect: () => call<GrokBotDirectMinted>("grokbot_renew_direct"),
-  clearDirect: () => call<void>("grokbot_clear_direct"),
-  /** Grok Bot 换了账号 / 重装后：忘掉缓存的口令与秘密。 */
-  forget: () => call<void>("grokbot_forget"),
-  /** 上次探过这个号的 sand-cua 落点（磁盘缓存）。 */
-  cuaProbeGet: (id: string) => call<GrokBotCuaProbe | null>("grokbot_cua_probe_get", { id }),
-  /** 打一发极短 sand-cua，看这个号有没有 grok 4.7 灰度。不覆盖本机正在用的凭证。 */
-  cuaProbe: (id: string) => call<GrokBotCuaProbe>("grokbot_cua_probe", { id }),
-};
-
-// ── 远程 Sand（remote SSH）─────────────────────────────────────────────────────
-
-export const sandRemote = {
-  /** 每台主机各走一次 ssh；连不上的主机在结果里是 `{ Err }`，不拖累别的。 */
-  overview: () => call<RemoteOverview>("sand_remote_overview"),
-  hosts: () => call<RemoteHost[]>("sand_remote_hosts"),
-  /** 先探一次（能连上、能找到 server）再收进列表；返回探到的状态。 */
-  addHost: (host: RemoteHost) => call<RemoteStatus>("sand_remote_add_host", { host }),
-  removeHost: (host: string) => call<RemoteHost[]>("sand_remote_remove_host", { host }),
-  updateHost: (host: RemoteHost) => call<RemoteHost[]>("sand_remote_update_host", { host }),
-  /** 装完只要这条路要隧道就顺手拉起来。 */
-  install: (host: string, route: RemoteRoute = "proxy") =>
-    call<RemoteOutcome>("sand_remote_install", { host, route }),
-  uninstall: (host: string) => call<RemoteOutcome>("sand_remote_uninstall", { host }),
-  /**
-   * 从远程实地走一遍出网链路，报出断在哪一跳。打的是常驻隧道的远程口（远程 Agent 用的正是它）。
-   * 要走一条 ssh，几秒，所以是显式动作而不是随 overview 一起跑。
-   */
-  probe: (host: string) => call<ProbeReport>("sand_remote_probe", { host }),
-  tunnelStart: (host: string) => call<TunnelStatus>("sand_remote_tunnel_start", { host }),
-  tunnelStop: (host: string) => call<TunnelStatus>("sand_remote_tunnel_stop", { host }),
-  tunnelStatus: (host: string) => call<TunnelStatus>("sand_remote_tunnel_status", { host }),
 };
 
 // ── 本地网关 ─────────────────────────────────────────────────────────────────
@@ -452,6 +424,8 @@ export const gateway = {
     call<RoutingPolicy>("gateway_set_routing_policy", { policy }),
   /** 读取全部已联通通道的聚合模型矩阵（含同名多源模型标注与当前优先级）。 */
   modelRoutingMatrix: () => call<ModelRoutingRow[]>("gateway_model_routing_matrix"),
+  /** 主动从上游刷新所有活跃号池与供应商的最新模型目录。 */
+  refreshAllCatalogs: () => call<CatalogRefreshOutcome>("gateway_refresh_all_catalogs"),
   /** 批量导入 WorkBuddy 号池。 */
   batchImportWorkbuddyPool: (lines: string, baseUrl?: string, models?: string[]) =>
     call<PoolBatchImportResult>("pool_workbuddy_batch_import", {
@@ -459,19 +433,92 @@ export const gateway = {
       baseUrl: baseUrl ?? null,
       models: models ?? null,
     }),
-  /** 批量导入豆包号池。 */
+  /** 批量导入豆包号池（手动多号凭证）。 */
   batchImportDoubaoPool: (lines: string, models?: string[]) =>
     call<PoolBatchImportResult>("pool_doubao_batch_import", {
       lines,
       models: models ?? null,
     }),
-  /** 批量导入高性价比划算渠道预设（DeepSeek / 硅基流动 / OpenRouter / 智谱 / 百炼 / 火山方舟 / Kimi）。 */
+  /** 探测本机豆包桌面客户端安装与登录状态。 */
+  probeLocalDoubao: () => call<DoubaoLocalProbe>("doubao_probe_local"),
+  /** 发起内置豆包扫码登录（免打开本机豆包客户端，支持扫码添加多号）。 */
+  startDoubaoQrLogin: (accountName?: string, proxyNodeId?: string) =>
+    call<DoubaoQrStart>("doubao_qr_start", {
+      accountName: accountName?.trim() || null,
+      proxyNodeId: proxyNodeId?.trim() || null,
+    }),
+  /** 轮询内置豆包扫码登录状态；确认后自动写入豆包号池。 */
+  pollDoubaoQrLogin: (sessionId: string) => call<DoubaoQrPoll>("doubao_qr_poll", { sessionId }),
+  /** 取消内置豆包扫码登录会话，释放后台会话态。 */
+  cancelDoubaoQrLogin: (sessionId: string) => call<boolean>("doubao_qr_cancel", { sessionId }),
+  /** 向豆包发送手机号短信验证码（支持预选代理节点）。 */
+  sendDoubaoSmsCode: (input: {
+    phone: string;
+    countryCode?: string | null;
+    accountName?: string | null;
+    proxyNodeId?: string | null;
+  }) =>
+    call<DoubaoSmsSendResult>("doubao_sms_send", {
+      phone: input.phone,
+      countryCode: input.countryCode ?? "+86",
+      accountName: input.accountName ?? null,
+      proxyNodeId: input.proxyNodeId ?? null,
+    }),
+  /** 使用短信验证码完成豆包登录并自动导入豆包号池。 */
+  completeDoubaoSmsLogin: (input: {
+    sessionId: string;
+    code: string;
+    autoPinMachineId?: boolean;
+  }) =>
+    call<DoubaoSmsLoginResult>("doubao_sms_login", {
+      sessionId: input.sessionId,
+      code: input.code,
+      autoPinMachineId: input.autoPinMachineId ?? true,
+    }),
+  /** 批量导入高性价比划算渠道预设（DeepSeek / Google AI Studio / OpenRouter / 硅基流动 / NVIDIA NIM / Groq / 魔搭 / 智谱 / 百炼 / 火山方舟 / Kimi / MiniMax / 本地 Ollama）。 */
   batchImportPresetPool: (presetId: string, lines: string, models?: string[]) =>
     call<PoolBatchImportResult>("pool_preset_batch_import", {
       presetId,
       lines,
       models: models ?? null,
     }),
+  /** 批量导入内置协议号池（Amazon Quick / Trae / Loomy / QuWork / 商汤小浣熊 / 华为 CodeArts / Kimi Code / 美团 CatPaw / WorkBuddy / 豆包）。 */
+  poolBuiltinBatchImport: (
+    platform: string,
+    lines: string,
+    baseUrl?: string,
+    models?: string[],
+    opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean; safeDisabled?: boolean },
+  ) =>
+    call<PoolBatchImportResult>("pool_builtin_batch_import", {
+      platform,
+      lines,
+      baseUrl: baseUrl?.trim() || null,
+      models: models?.length ? models : null,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? true,
+      safeDisabled: opts?.safeDisabled ?? false,
+    }),
+  /** 扫描本机已安装的桌面/CLI 客户端凭证雷达。 */
+  localClientsScan: () => call<LocalClientRadarItem[]>("local_clients_scan"),
+  /** 一键导入指定本机客户端凭证进入号池。 */
+  localClientImport: (
+    platform: string,
+    opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean },
+  ) =>
+    call<LocalClientImportOutcome>("local_client_import", {
+      platform,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? true,
+    }),
+  /** 全平台统一聚合号池概览（含各平台账号参战状态、风控绑定与 Grok Bot 资格）。 */
+  poolOverview: () => call<UnifiedPlatformPool[]>("gateway_pool_overview"),
+  /** 批量设置某个平台参战聚合网关的账号集合（勾选即生效，免手动建通道）。 */
+  poolSetMembers: (platform: string, accountIds: string[]) =>
+    call<GatewayStatus>("gateway_pool_set_members", { platform, accountIds }),
+  /** 切换单个账号是否参战聚合网关。 */
+  poolToggleAccount: (platform: string, accountId: string, enrolled: boolean) =>
+    call<GatewayStatus>("gateway_pool_toggle_account", { platform, accountId, enrolled }),
   /** 出口 IP 与防风控地区探测（支持直连或任意代理节点）。 */
   probeExitIp: (proxyUrl?: string | null) =>
     call<ExitIpProbe>("gateway_probe_exit_ip", { proxyUrl: proxyUrl ?? null }),
@@ -518,25 +565,90 @@ export const gateway = {
   subKeySettleReset: (id: string) => call<SubKeyView>("gateway_sub_key_settle_reset", { id }),
   subKeyStatement: (id: string, cnyRate?: number | null) =>
     call<SubKeyStatement>("gateway_sub_key_statement", { id, cnyRate: cnyRate ?? null }),
-  subKeySelfStatement: (cnyRate?: number | null) =>
-    call<SubKeyStatement>("sub_key_self_statement", { cnyRate: cnyRate ?? null }),
   mintCursorJwt: (subKeyId?: string | null) =>
     call<string>("gateway_mint_cursor_jwt", { subKeyId: subKeyId ?? null }),
   localIps: () => call<string[]>("gateway_local_ips"),
+  bundleInspect: (input: {
+    text: string;
+    platform?: string | null;
+    protectExisting?: boolean;
+    allowExpired?: boolean;
+  }) =>
+    call<BundleInspectResult>("bundle_inspect", {
+      text: input.text,
+      platform: input.platform ?? null,
+      protectExisting: input.protectExisting ?? true,
+      allowExpired: input.allowExpired ?? false,
+    }),
   bundleImport: (input: {
     text: string;
     platform?: string | null;
     note?: string | null;
     autoChannel?: boolean;
+    safeDisabled?: boolean;
+    protectExisting?: boolean;
+    allowExpired?: boolean;
+    proxyNodeId?: string | null;
+    autoPinMachineId?: boolean;
   }) =>
     call<BundleImportResult>("bundle_import", {
       text: input.text,
       platform: input.platform ?? null,
       note: input.note ?? null,
       autoChannel: input.autoChannel ?? true,
+      safeDisabled: input.safeDisabled ?? false,
+      protectExisting: input.protectExisting ?? true,
+      allowExpired: input.allowExpired ?? false,
+      proxyNodeId: input.proxyNodeId?.trim() || null,
+      autoPinMachineId: input.autoPinMachineId ?? true,
     }),
   bundleExport: (options?: BundleExportOptions) =>
     call<BundleExportResult>("bundle_export", { options: options ?? {} }),
+  keepaliveStatus: () => call<KeepaliveStatus>("keepalive_status"),
+  keepaliveSetConfig: (input: {
+    enabled?: boolean;
+    autoResyncLocal?: boolean;
+    intervalSecs?: number;
+    preset?: KeepalivePreset;
+    quietHours?: QuietHoursConfig;
+    resetChannels?: boolean;
+  }) =>
+    call<KeepaliveStatus>("keepalive_set_config", {
+      enabled: input.enabled ?? null,
+      autoResyncLocal: input.autoResyncLocal ?? null,
+      intervalSecs: input.intervalSecs ?? null,
+      preset: input.preset ?? null,
+      quietHours: input.quietHours ?? null,
+      resetChannels: input.resetChannels ?? null,
+    }),
+  keepaliveSetChannelConfig: (patch: ChannelKeepalivePatch) =>
+    call<KeepaliveStatus>("keepalive_set_channel_config", { patch }),
+  keepaliveResetCircuit: (platform?: string | null) =>
+    call<KeepaliveStatus>("keepalive_reset_circuit", { platform: platform ?? null }),
+  keepaliveRunNow: (platform?: string | null) =>
+    call<KeepaliveSweepReport>("keepalive_run_now", { platform: platform ?? null }),
+  keepaliveRunDailyNow: (
+    platform?: string | null,
+    action?: string | null,
+    accountId?: string | null,
+  ) =>
+    call<DailyTaskSweepReport>("keepalive_run_daily_now", {
+      platform: platform ?? null,
+      action: action ?? null,
+      accountId: accountId ?? null,
+    }),
+  keepaliveDailyLedger: (platform?: string | null) =>
+    call<DailyActionLedgerEntry[]>("keepalive_daily_ledger", { platform: platform ?? null }),
+  keepaliveSetDailyConfig: (input: {
+    dailyTasksEnabled?: boolean;
+    dailyStartHour?: number;
+    dailyEndHour?: number;
+  }) =>
+    call<KeepaliveStatus>("keepalive_set_daily_config", {
+      dailyTasksEnabled: input.dailyTasksEnabled ?? null,
+      dailyStartHour: input.dailyStartHour ?? null,
+      dailyEndHour: input.dailyEndHour ?? null,
+    }),
   proxyNodesList: () => call<ProxyNode[]>("gateway_proxy_nodes_list"),
   proxyNodeUpsert: (input: ProxyNodeInput) =>
     call<ProxyNode>("gateway_proxy_node_upsert", { input }),
@@ -552,6 +664,79 @@ export const gateway = {
     }),
   accountProxyAutoAssign: (platform: string, mode: AutoAssignMode = "unbound_only") =>
     call<AutoAssignOutcome>("gateway_account_proxy_auto_assign", { platform, mode }),
+  clashVergeDetect: (customDir?: string | null) =>
+    call<ClashVergeDetection>("gateway_clash_verge_detect", { customDir: customDir ?? null }),
+  clashVergeImportNodes: (options?: ClashImportOptions) =>
+    call<ClashImportOutcome>("gateway_clash_verge_import_nodes", { options: options ?? {} }),
+  clashVergeApplyListeners: (options?: ClashApplyListenersOptions) =>
+    call<ClashApplyListenersOutcome>("gateway_clash_verge_apply_listeners", {
+      options: options ?? {},
+    }),
+  clashVergeRollbackListeners: (customDir?: string | null) =>
+    call<ClashRollbackOutcome>("gateway_clash_verge_rollback_listeners", {
+      customDir: customDir ?? null,
+    }),
+  proxyNodesEvaluate: (nodeIds?: string[] | null, concurrency?: number | null) =>
+    call<NodeEvaluationResult[]>("gateway_proxy_nodes_evaluate", {
+      nodeIds: nodeIds ?? null,
+      concurrency: concurrency ?? null,
+    }),
+  accountProxySmartAssign: (options?: SmartAssignOptions) =>
+    call<AutoAssignOutcome>("gateway_account_proxy_smart_assign", { options: options ?? {} }),
+  accountPriorityProfiles: (platform?: string | null) =>
+    call<AccountPriorityProfile[]>("gateway_account_priority_profiles", {
+      platform: platform ?? null,
+    }),
+  webviewLoginStart: (opts: WebviewLoginStartRequest) =>
+    call<WebviewLoginStatusView>("webview_login_start", {
+      req: {
+        ...opts,
+        clientSurface: opts.clientSurface?.trim() || null,
+      },
+    }),
+  webviewLoginStatus: (sessionId: string) =>
+    call<WebviewLoginStatusView>("webview_login_status", { sessionId }),
+  webviewLoginCancel: (sessionId: string) =>
+    call<void>("webview_login_cancel", { sessionId }),
+  kimicodeOauthStart: (realm?: string | null, proxyNodeId?: string | null) =>
+    call<KimiCodeDeviceStart>("kimicode_oauth_start", {
+      realm: realm ?? null,
+      proxyNodeId: proxyNodeId?.trim() || null,
+    }),
+  kimicodeOauthPoll: (input: {
+    sessionId: string;
+    accountName?: string | null;
+    proxyNodeId?: string | null;
+    autoPinMachineId?: boolean;
+  }) =>
+    call<KimiCodeDevicePoll>("kimicode_oauth_poll", {
+      sessionId: input.sessionId,
+      accountName: input.accountName ?? null,
+      proxyNodeId: input.proxyNodeId?.trim() || null,
+      autoPinMachineId: input.autoPinMachineId ?? true,
+    }),
+  kimicodeOauthCancel: (sessionId: string) =>
+    call<boolean>("kimicode_oauth_cancel", { sessionId }),
+  /** 一键为指定平台（或全平台 null）的所有未锁定账号生成 64 位独立固定机器码。 */
+  autoPinMachineIds: (platform?: string | null) =>
+    call<AutoPinOutcome>("gateway_account_auto_pin_machine_ids", {
+      platform: platform ?? null,
+    }),
+  /** 为刚添加/导入的账号立即绑定代理节点并锁定 64 位独立固定机器码。 */
+  applyAccountIsolation: (input: {
+    platform: string;
+    accountId: string;
+    accountLabel: string;
+    proxyNodeId?: string | null;
+    autoPinMachineId?: boolean;
+  }) =>
+    call<AccountIsolationOutcome>("gateway_apply_account_isolation", {
+      platform: input.platform,
+      accountId: input.accountId,
+      accountLabel: input.accountLabel,
+      proxyNodeId: input.proxyNodeId?.trim() || null,
+      autoPinMachineId: input.autoPinMachineId ?? true,
+    }),
 };
 
 // ── 订阅通道的账号（ChatGPT / Grok / Kiro）──────────────────────────────────────
@@ -566,16 +751,38 @@ export const chatgpt = {
    * 发起授权：Rust 侧拼好链接、在本机 1455 上把回调监听绑起来、打开系统浏览器。
    * `callbackListening` 为 true 时后续状态经 `onChatGptLogin` 推回；否则要 `loginComplete`。
    */
-  loginStart: (note?: string) => call<ChatGptLoginHandle>("chatgpt_login_start", { note }),
+  loginStart: (note?: string, opts?: { proxyNodeId?: string | null; openBrowser?: boolean }) =>
+    call<ChatGptLoginHandle>("chatgpt_login_start", {
+      note,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      openBrowser: opts?.openBrowser ?? null,
+    }),
   /** 手贴路径：把浏览器地址栏的回调地址（或 `code#state`）贴回来。 */
-  loginComplete: (sessionId: string, callback: string) =>
-    call<ChatGptAccount>("chatgpt_login_complete", { sessionId, callback }),
+  loginComplete: (sessionId: string, callback: string, proxyNodeId?: string | null) =>
+    call<ChatGptAccount>("chatgpt_login_complete", {
+      sessionId,
+      callback,
+      proxyNodeId: proxyNodeId?.trim() || null,
+    }),
   loginCancel: (sessionId: string) => call<void>("chatgpt_login_cancel", { sessionId }),
   /** 读本机 `~/.codex/auth.json`（`codex login` 留下的）。 */
-  importCodexCli: () => call<ChatGptAccount>("chatgpt_import_codex_cli"),
+  importCodexCli: (opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean }) =>
+    call<ChatGptAccount>("chatgpt_import_codex_cli", {
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? null,
+    }),
   /** `auth.json` / sub2api Codex session JSON / `access----refresh` / 单个 refresh。可一次多个。明文只进 Rust。 */
-  importText: (text: string, note?: string) =>
-    call<ChatGptImportOutcome>("chatgpt_import_text", { text, note }),
+  importText: (
+    text: string,
+    note?: string,
+    opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean },
+  ) =>
+    call<ChatGptImportOutcome>("chatgpt_import_text", {
+      text,
+      note,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? null,
+    }),
   remove: (id: string) => call<void>("chatgpt_remove", { id }),
   setEnabled: (id: string, enabled: boolean) =>
     call<ChatGptAccount>("chatgpt_set_enabled", { id, enabled }),
@@ -593,40 +800,49 @@ export const chatgpt = {
   resetLane: () => gateway.platformResetLane("chatgpt"),
 };
 
-export const grok = {
-  list: () => call<DeviceAccount[]>("grok_list"),
-  loginStart: (note?: string) => call<DeviceLoginHandle>("grok_login_start", { note }),
-  loginCancel: (sessionId: string) => call<void>("grok_login_cancel", { sessionId }),
-  importLocal: () => call<DeviceAccount>("grok_import_cli"),
-  /** `~/.grok/auth.json` 原文 / `access----refresh` / 一把 `xai-…` API Key 都认。 */
-  importText: (text: string, note?: string) => call<DeviceAccount>("grok_import_text", { text, note }),
-  /** 加一个 xAI API Key 号（按 token 计费，走 api.x.ai）。 */
-  addApiKey: (apiKey: string, note?: string) => call<DeviceAccount>("grok_add_api_key", { apiKey, note }),
-  remove: (id: string) => call<void>("grok_remove", { id }),
-  setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("grok_set_enabled", { id, enabled }),
-  setNote: (id: string, note: string | null) => call<DeviceAccount>("grok_set_note", { id, note }),
-  /** 现在拉一次额度 / 档位。 */
-  refreshQuota: (id: string) => call<DeviceAccount>("grok_refresh_quota", { id }),
-  /** 媒体资格手动覆盖：true 强开 / false 强关 / null 回到自动。 */
-  setMediaOverride: (id: string, value: boolean | null) =>
-    call<DeviceAccount>("grok_set_media_override", { id, value }),
-  models: () => call<GrokManifestModel[]>("grok_models"),
-  refreshModels: () => call<GrokManifestModel[]>("grok_refresh_models"),
-  setCurrent: (label: string) => gateway.platformSetCurrent("grok", label),
-  resetLane: () => gateway.platformResetLane("grok"),
-};
-
 export const kiro = {
   list: () => call<DeviceAccount[]>("kiro_list"),
-  loginStart: (note?: string) => call<DeviceLoginHandle>("kiro_login_start", { note }),
+  loginStart: (note?: string, opts?: { proxyNodeId?: string | null; openBrowser?: boolean }) =>
+    call<DeviceLoginHandle>("kiro_login_start", {
+      note,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      openBrowser: opts?.openBrowser ?? null,
+    }),
   loginCancel: (sessionId: string) => call<void>("kiro_login_cancel", { sessionId }),
-  socialStart: (provider?: string, note?: string) =>
-    call<SocialLoginStart>("kiro_social_start", { provider, note }),
-  socialComplete: (sessionId: string, callback: string) =>
-    call<DeviceAccount>("kiro_social_complete", { sessionId, callback }),
+  socialStart: (
+    provider?: string,
+    note?: string,
+    opts?: { proxyNodeId?: string | null; openBrowser?: boolean },
+  ) =>
+    call<SocialLoginStart>("kiro_social_start", {
+      provider,
+      note,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      openBrowser: opts?.openBrowser ?? null,
+    }),
+  socialComplete: (sessionId: string, callback: string, proxyNodeId?: string | null) =>
+    call<DeviceAccount>("kiro_social_complete", {
+      sessionId,
+      callback,
+      proxyNodeId: proxyNodeId?.trim() || null,
+    }),
   socialCancel: (sessionId: string) => call<void>("kiro_social_cancel", { sessionId }),
-  importLocal: () => call<DeviceAccount>("kiro_import_cli"),
-  importText: (text: string, note?: string) => call<DeviceAccount>("kiro_import_text", { text, note }),
+  importLocal: (opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean }) =>
+    call<DeviceAccount>("kiro_import_cli", {
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? null,
+    }),
+  importText: (
+    text: string,
+    note?: string,
+    opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean },
+  ) =>
+    call<DeviceAccount>("kiro_import_text", {
+      text,
+      note,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? null,
+    }),
   remove: (id: string) => call<void>("kiro_remove", { id }),
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("kiro_set_enabled", { id, enabled }),
   setNote: (id: string, note: string | null) => call<DeviceAccount>("kiro_set_note", { id, note }),
@@ -652,12 +868,33 @@ export const zcode = {
   list: () => call<DeviceAccount[]>("zcode_list"),
   /** 本机官方客户端在不在、凭证文件在哪。 */
   probeClient: () => call<ZcodeClientProbe>("zcode_probe_client"),
-  importLocal: (note?: string) => call<ZcodeImportReport>("zcode_import_client", { note }),
+  importLocal: (
+    note?: string,
+    opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean },
+  ) =>
+    call<ZcodeImportReport>("zcode_import_client", {
+      note,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? null,
+    }),
   /** 一行 `{apiKeyId}.{apiKeySecret}`、一个 JWT，或一整份 credentials.json 都认。 */
-  importText: (text: string, note?: string) => call<ZcodeImportReport>("zcode_import_text", { text, note }),
+  importText: (
+    text: string,
+    note?: string,
+    backend?: string,
+    opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean },
+  ) =>
+    call<ZcodeImportReport>("zcode_import_text", {
+      text,
+      note,
+      provider: backend ?? null,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? null,
+    }),
   remove: (id: string) => call<void>("zcode_remove", { id }),
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("zcode_set_enabled", { id, enabled }),
   setNote: (id: string, note: string | null) => call<DeviceAccount>("zcode_set_note", { id, note }),
+  refreshQuota: (id: string) => call<ZcodeQuotaSummary>("zcode_refresh_quota", { id }),
   setCurrent: (label: string) => gateway.platformSetCurrent("zcode", label),
   resetLane: () => gateway.platformResetLane("zcode"),
 };
@@ -670,12 +907,34 @@ export const zcode = {
  */
 export const claude = {
   list: () => call<DeviceAccount[]>("claude_list"),
-  loginStart: (note?: string) =>
-    call<{ loginId: string; authorizeUrl: string; callbackListening: boolean }>("claude_login_start", { note }),
+  loginStart: (note?: string, proxyNodeId?: string | null) =>
+    call<{ loginId: string; authorizeUrl: string; callbackListening: boolean }>("claude_login_start", {
+      note,
+      proxyNodeId: proxyNodeId?.trim() || null,
+    }),
   loginCancel: () => call<void>("claude_login_cancel"),
-  importText: (text: string, note?: string) => call<{ accounts: DeviceAccount[]; skipped: string[] }>("claude_import_text", { text, note }),
+  importText: (
+    text: string,
+    note?: string,
+    proxyNodeId?: string | null,
+    autoPinMachineId?: boolean,
+  ) =>
+    call<{ accounts: DeviceAccount[]; skipped: string[] }>("claude_import_text", {
+      text,
+      note,
+      proxyNodeId: proxyNodeId?.trim() || null,
+      autoPinMachineId: autoPinMachineId ?? null,
+    }),
   probeLocal: () => call<{ present: boolean; path: string; also?: string | null }>("claude_probe_local"),
-  importLocal: (note?: string) => call<{ accounts: DeviceAccount[]; skipped: string[] }>("claude_import_local", { note }),
+  importLocal: (
+    note?: string,
+    opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean },
+  ) =>
+    call<{ accounts: DeviceAccount[]; skipped: string[] }>("claude_import_local", {
+      note,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? null,
+    }),
   refreshQuota: (id: string) => call<DeviceAccount>("claude_refresh_quota", { id }),
   remove: (id: string) => call<void>("claude_remove", { id }),
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("claude_set_enabled", { id, enabled }),
@@ -689,12 +948,33 @@ export const claude = {
  */
 export const antigravity = {
   list: () => call<DeviceAccount[]>("antigravity_list"),
-  loginStart: (note?: string) =>
-    call<{ loginId: string; authorizeUrl: string; callbackListening: boolean }>("antigravity_login_start", { note }),
+  loginStart: (note?: string, proxyNodeId?: string | null) =>
+    call<{ loginId: string; authorizeUrl: string; callbackListening: boolean }>(
+      "antigravity_login_start",
+      { note, proxyNodeId: proxyNodeId?.trim() || null },
+    ),
   loginCancel: () => call<void>("antigravity_login_cancel"),
-  importText: (text: string, note?: string) => call<DeviceAccount>("antigravity_import_text", { text, note }),
+  importText: (
+    text: string,
+    note?: string,
+    opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean },
+  ) =>
+    call<DeviceAccount>("antigravity_import_text", {
+      text,
+      note,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? null,
+    }),
   probeLocal: () => call<{ present: boolean; path: string; also?: string | null }>("antigravity_probe_local"),
-  importLocal: (note?: string) => call<DeviceAccount>("antigravity_import_local", { note }),
+  importLocal: (
+    note?: string,
+    opts?: { proxyNodeId?: string | null; autoPinMachineId?: boolean },
+  ) =>
+    call<DeviceAccount>("antigravity_import_local", {
+      note,
+      proxyNodeId: opts?.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts?.autoPinMachineId ?? null,
+    }),
   refreshQuota: (id: string) => call<DeviceAccount>("antigravity_refresh_quota", { id }),
   /** 切号到本机反重力客户端。 */
   switchToClient: (id: string) => call<AntigravitySwitchOutcome>("antigravity_switch_to_client", { id }),
@@ -707,24 +987,26 @@ export const antigravity = {
   resetLane: () => gateway.platformResetLane("antigravity"),
 };
 
-/** Gemini 网页协议。Cookie 打 gemini.google.com，和反重力分开。 */
-export const geminiWeb = {
-  list: () => call<DeviceAccount[]>("gemini_web_list"),
-  importCookie: (cookie: string, email?: string, note?: string) =>
-    call<DeviceAccount>("gemini_web_import", { cookie, email, note }),
-  remove: (id: string) => call<void>("gemini_web_remove", { id }),
-  setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("gemini_web_set_enabled", { id, enabled }),
-  setNote: (id: string, note: string | null) => call<DeviceAccount>("gemini_web_set_note", { id, note }),
-};
-
 /**
  * Qoder。聊天走官方网关的 COSY 签名 SSE，不经过 qodercli。没有设备码登录：贴一把
  * Personal Access Token，国际版和国内版各算一个号。
  */
 export const qoder = {
   list: () => call<DeviceAccount[]>("qoder_list"),
-  importText: (text: string, note?: string, backend?: string) =>
-    call<ZcodeImportReport>("qoder_import_text", { text, note, backend }),
+  importText: (
+    text: string,
+    note?: string,
+    backend?: string,
+    proxyNodeId?: string | null,
+    autoPinMachineId?: boolean,
+  ) =>
+    call<ZcodeImportReport>("qoder_import_text", {
+      text,
+      note,
+      backend,
+      proxyNodeId: proxyNodeId?.trim() || null,
+      autoPinMachineId: autoPinMachineId ?? null,
+    }),
   remove: (id: string) => call<void>("qoder_remove", { id }),
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("qoder_set_enabled", { id, enabled }),
   setNote: (id: string, note: string | null) => call<DeviceAccount>("qoder_set_note", { id, note }),
@@ -770,10 +1052,82 @@ export const keyProviders = {
   /** 直接打这家（不经过网关）：钥匙、地址、模型通不通。模型空着测清单里第一个。 */
   ping: (providerId: string, model?: string | null) =>
     call<ProviderPing>("key_providers_ping", { query: { providerId, model: model ?? null } }),
+  /** 从上游实时同步这家供应商 / 内置号池的模型目录并落库刷新网关。 */
+  syncModels: (providerId: string) =>
+    call<SyncProviderModelsOutcome>("key_providers_sync_models", { providerId }),
   /** 让这家排到它所有模型的最前面（网关「用这家」）。 */
   prefer: (name: string) => gateway.platformSetCurrent("provider", name),
   resetLane: () => gateway.platformResetLane("provider"),
+  /** 设置 WorkBuddy / Trae 等内置号池账号的协议出口身份（如 codebuddy-cli / workbuddy / codebuddy-ide / trae-ide / trae-solo）。 */
+  setClientSurface: (id: string, clientSurface: string) =>
+    call<KeyProvider>("provider_set_client_surface", { id, clientSurface }),
+  /** 读取各供应商 / 内置号池账号当前的协议出口身份映射。 */
+  clientSurfaces: () => call<Record<string, string>>("provider_client_surfaces"),
+  /** Loomy 原生手机号发送短信验证码。 */
+  loomySmsSend: (phone: string, proxyNodeId?: string | null) =>
+    call<LoomySmsSendResult>("loomy_sms_send", {
+      phone,
+      proxyNodeId: proxyNodeId?.trim() || null,
+    }),
+  /** Loomy 原生手机验证码校验并入池。 */
+  loomySmsVerify: (opts: {
+    phone: string;
+    code: string;
+    msgid: string;
+    accountName?: string | null;
+    proxyNodeId?: string | null;
+    autoPinMachineId?: boolean;
+  }) =>
+    call<LoomySmsVerifyResult>("loomy_sms_verify", {
+      phone: opts.phone,
+      code: opts.code,
+      msgid: opts.msgid,
+      accountName: opts.accountName?.trim() || null,
+      proxyNodeId: opts.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts.autoPinMachineId ?? true,
+    }),
+  /** Loomy 原生微信扫码登录发起。 */
+  loomyWechatQrStart: (proxyNodeId?: string | null) =>
+    call<LoomyWechatQrStart>("loomy_wechat_qr_start", {
+      proxyNodeId: proxyNodeId?.trim() || null,
+    }),
+  /** Loomy 原生微信扫码登录轮询。 */
+  loomyWechatQrPoll: (opts: {
+    uuid: string;
+    lastErrcode?: number | null;
+    accountName?: string | null;
+    proxyNodeId?: string | null;
+    autoPinMachineId?: boolean;
+  }) =>
+    call<LoomyWechatQrPoll>("loomy_wechat_qr_poll", {
+      uuid: opts.uuid,
+      lastErrcode: opts.lastErrcode ?? null,
+      accountName: opts.accountName?.trim() || null,
+      proxyNodeId: opts.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts.autoPinMachineId ?? true,
+    }),
+  /** 商汤小浣熊原生微信扫码登录发起。 */
+  raccoonQrStart: (proxyNodeId?: string | null) =>
+    call<RaccoonQrStart>("raccoon_qr_start", {
+      proxyNodeId: proxyNodeId?.trim() || null,
+    }),
+  /** 商汤小浣熊原生微信扫码登录轮询。 */
+  raccoonQrPoll: (opts: {
+    code: string;
+    accountName?: string | null;
+    proxyNodeId?: string | null;
+    autoPinMachineId?: boolean;
+  }) =>
+    call<RaccoonQrPoll>("raccoon_qr_poll", {
+      code: opts.code,
+      accountName: opts.accountName?.trim() || null,
+      proxyNodeId: opts.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts.autoPinMachineId ?? true,
+    }),
 };
+
+/** `keyProviders` 的简短别名（含协议出口身份与 Loomy / 商汤小浣熊原生登录能力）。 */
+export const providers = keyProviders;
 
 // ── 权限预检 ────────────────────────────────────────────────────────────────
 
@@ -797,25 +1151,21 @@ export const EVENTS = {
   chatgptLogin: "chatgpt://login",
   claudeLogin: "claude://login",
   antigravityLogin: "antigravity://login",
-  grokLogin: "grok://login",
   kiroLogin: "kiro://login",
   accountRefreshed: "accounts://refreshed",
   accountProvisioned: "accounts://provisioned",
-  sandProgress: "sand://progress",
   crsrProgress: "crsr://progress",
-  sandRemoteProgress: "sand://remote-progress",
+  webviewLoginUpdate: "webview-login://update",
 } as const;
 
-export function onSandProgress(cb: (p: SandProgress) => void): Promise<UnlistenFn> {
-  return listen<SandProgress>(EVENTS.sandProgress, (e) => cb(e.payload));
+export function onWebviewLoginUpdate(
+  cb: (s: WebviewLoginStatusView) => void,
+): Promise<UnlistenFn> {
+  return listen<WebviewLoginStatusView>(EVENTS.webviewLoginUpdate, (e) => cb(e.payload));
 }
 
 export function onCrsrProgress(cb: (p: CrsrProgress) => void): Promise<UnlistenFn> {
   return listen<CrsrProgress>(EVENTS.crsrProgress, (e) => cb(e.payload));
-}
-
-export function onSandRemoteProgress(cb: (p: SandProgress) => void): Promise<UnlistenFn> {
-  return listen<SandProgress>(EVENTS.sandRemoteProgress, (e) => cb(e.payload));
 }
 
 export function onSwitchProgress(cb: (p: SwitchProgress) => void): Promise<UnlistenFn> {
@@ -848,10 +1198,6 @@ export type AntigravityLoginState =
 
 export function onAntigravityLogin(cb: (s: AntigravityLoginState) => void): Promise<UnlistenFn> {
   return listen<AntigravityLoginState>(EVENTS.antigravityLogin, (e) => cb(e.payload));
-}
-
-export function onGrokLogin(cb: (s: DeviceLoginState) => void): Promise<UnlistenFn> {
-  return listen<DeviceLoginState>(EVENTS.grokLogin, (e) => cb(e.payload));
 }
 
 export function onKiroLogin(cb: (s: DeviceLoginState) => void): Promise<UnlistenFn> {

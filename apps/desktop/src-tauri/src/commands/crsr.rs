@@ -9,8 +9,8 @@
 use crate::commands::events;
 use crate::commands::switcher::run_blocking;
 use crate::state::AppState;
-use nexus_core::{AccountId, Result};
-use nexus_crsr::{CrsrBackup, CrsrCredentialInfo, CrsrOutcome, CrsrProgress, CrsrStatus};
+use aetherhub_core::{AccountId, Result};
+use aetherhub_crsr::{CrsrBackup, CrsrCredentialInfo, CrsrOutcome, CrsrProgress, CrsrStatus};
 use tauri::{AppHandle, Emitter, State};
 
 /// 只读：版本 / 已装标记 / 凭证摘要 / 备份数。
@@ -104,43 +104,46 @@ pub fn crsr_set_gateway_url(
 /// 把扩展自定义模型写入 Cursor 的 `state.vscdb`，使其直接出现在 Cursor 界面模型选择器下拉中。
 #[tauri::command(async)]
 pub fn crsr_sync_custom_model(state: State<'_, AppState>, model: String) -> Result<bool> {
-    let state_db = nexus_cursor::StateDb::new(&state.switcher.cursor().paths.state_db);
+    let state_db = aetherhub_cursor::StateDb::new(&state.switcher.cursor().paths.state_db);
     state_db.add_custom_model(&model)
 }
 
 /// 读取当前 Cursor 库中已添加的扩展模型列表。
 #[tauri::command(async)]
 pub fn crsr_get_custom_models(state: State<'_, AppState>) -> Result<Vec<String>> {
-    let state_db = nexus_cursor::StateDb::new(&state.switcher.cursor().paths.state_db);
+    let state_db = aetherhub_cursor::StateDb::new(&state.switcher.cursor().paths.state_db);
     state_db.read_custom_models()
 }
 
 /// 查询零二进制补丁的 `--test-backend-url` Cursor 原生协议接管状态。
 #[tauri::command(async)]
-pub fn cursor_direct_status(state: State<'_, AppState>) -> nexus_cursor::DirectTakeoverStatus {
+pub fn cursor_direct_status(state: State<'_, AppState>) -> aetherhub_cursor::DirectTakeoverStatus {
     let paths = state.switcher.cursor().paths;
     let port = state.gateway.effective_port();
-    nexus_cursor::inspect_direct_takeover(&paths, port)
+    aetherhub_cursor::inspect_direct_takeover(&paths, port)
 }
 
 /// 一键以零补丁模式启动/接管 Cursor（确保本地网关已运行，再以 `--test-backend-url` 拉起 Cursor）。
 #[tauri::command]
 pub async fn cursor_direct_launch(
     state: State<'_, AppState>,
-) -> Result<nexus_cursor::DirectTakeoverStatus> {
+) -> Result<aetherhub_cursor::DirectTakeoverStatus> {
     if !state.gateway.is_running() {
         state.gateway.start().await?;
     }
     if !state.gateway.settings().autostart {
-        let _ = state.gateway.update_settings(nexus_gateway::SettingsPatch {
-            autostart: Some(true),
-            ..Default::default()
-        });
+        let _ = state
+            .gateway
+            .update_settings(aetherhub_gateway::SettingsPatch {
+                autostart: Some(true),
+                ..Default::default()
+            });
     }
     let paths = state.switcher.cursor().paths;
     let port = state.gateway.effective_port();
-    let res = run_blocking(move || nexus_cursor::launch_with_direct_takeover(&paths, port)).await?;
-    nexus_store::activity::info(
+    let res =
+        run_blocking(move || aetherhub_cursor::launch_with_direct_takeover(&paths, port)).await?;
+    aetherhub_store::activity::info(
         &state.db,
         "cursor",
         None,
@@ -155,14 +158,14 @@ pub async fn cursor_direct_launch_remote(
     state: State<'_, AppState>,
     backend_url: String,
     access_jwt: Option<String>,
-) -> Result<nexus_cursor::DirectTakeoverStatus> {
+) -> Result<aetherhub_cursor::DirectTakeoverStatus> {
     let cursor = state.switcher.cursor();
     let url_for_log = backend_url.trim().to_string();
     let res = run_blocking(move || {
-        nexus_cursor::launch_with_backend_url(&cursor, &backend_url, access_jwt.as_deref())
+        aetherhub_cursor::launch_with_backend_url(&cursor, &backend_url, access_jwt.as_deref())
     })
     .await?;
-    nexus_store::activity::info(
+    aetherhub_store::activity::info(
         &state.db,
         "cursor",
         None,
@@ -176,12 +179,13 @@ pub async fn cursor_direct_launch_remote(
 pub async fn cursor_direct_detach(
     state: State<'_, AppState>,
     relaunch: Option<bool>,
-) -> Result<nexus_cursor::DirectTakeoverStatus> {
+) -> Result<aetherhub_cursor::DirectTakeoverStatus> {
     let paths = state.switcher.cursor().paths;
     let port = state.gateway.effective_port();
     let relaunch = relaunch.unwrap_or(true);
     let res =
-        run_blocking(move || nexus_cursor::detach_direct_takeover(&paths, port, relaunch)).await?;
-    nexus_store::activity::info(&state.db, "cursor", None, "已断开零补丁 Cursor 接管");
+        run_blocking(move || aetherhub_cursor::detach_direct_takeover(&paths, port, relaunch))
+            .await?;
+    aetherhub_store::activity::info(&state.db, "cursor", None, "已断开零补丁 Cursor 接管");
     Ok(res)
 }

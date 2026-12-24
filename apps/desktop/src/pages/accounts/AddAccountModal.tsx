@@ -18,16 +18,23 @@
  */
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { loadAutoEnroll, loadAutoProvision, saveAutoEnroll, saveAutoProvision } from "../../accounts/provision";
-import { accounts } from "../../ipc/api";
-import type { Account, ImportOutcome, ImportPreview } from "../../ipc/types";
-import { ErrorNote, Icon, Modal, Spinner } from "../../ui/primitives";
+import { accounts, gateway, onOauthState } from "../../ipc/api";
+import type { Account, ImportOutcome, ImportPreview, OauthStarted, OauthState } from "../../ipc/types";
+import { Banner, CopyButton, ErrorNote, Icon, Modal, Spinner } from "../../ui/primitives";
 import { Segmented } from "../../ui/Segmented";
 import { ImportPanel } from "./ImportPanel";
+import {
+  applyIsolationBatch,
+  DEFAULT_RISK_PRESELECT,
+  RiskPreselectRow,
+  type RiskPreselectValue,
+} from "./RiskPreselectRow";
 import "./acct-cursor.css";
 
-type Mode = "single" | "bulk";
+type Mode = "oauth" | "single" | "bulk";
 
 const MODES: Array<{ value: Mode; label: string }> = [
+  { value: "oauth", label: "授权登录" },
   { value: "single", label: "单个填写" },
   { value: "bulk", label: "批量粘贴" },
 ];
@@ -68,11 +75,42 @@ export function AddAccountModal({
    */
   onImported: (outcome: ImportOutcome, provision: boolean, after?: ImportFollowUp) => Promise<void>;
 }) {
-  const [mode, setMode] = useState<Mode>("single");
+  const [mode, setMode] = useState<Mode>("oauth");
   const [enroll, setEnroll] = useState(loadAutoEnroll);
-  const single = useSinglePane((account) => onAdded({ account, enroll }), existingTags);
-  const bulk = useBulkPane((outcome, provision, keepOpen) => onImported(outcome, provision, { enroll, keepOpen }), existingTags);
-  const pane = mode === "single" ? single : bulk;
+  const [risk, setRisk] = useState<RiskPreselectValue>(DEFAULT_RISK_PRESELECT);
+  const oauth = useOauthPane(risk, async (account) => {
+    if (account) {
+      await applyIsolationBatch("cursor", [{ id: account.id, label: account.email }], risk).catch(() => {});
+      await onAdded({ account, enroll });
+    } else {
+      await onAdded(undefined);
+    }
+  });
+  const single = useSinglePane(
+    risk,
+    async (account) => {
+      await applyIsolationBatch("cursor", [{ id: account.id, label: account.email }], risk).catch(() => {});
+      await onAdded({ account, enroll });
+    },
+    existingTags,
+  );
+  const bulk = useBulkPane(
+    risk,
+    async (outcome, provision, keepOpen) => {
+      if (outcome.ids.length > 0 && (risk.proxyNodeId || risk.autoPinMachineId)) {
+        const list = await accounts.list().catch(() => [] as Account[]);
+        const byId = new Map(list.map((a) => [a.id, a.email]));
+        await applyIsolationBatch(
+          "cursor",
+          outcome.ids.map((id) => ({ id, label: byId.get(id) ?? id })),
+          risk,
+        ).catch(() => {});
+      }
+      await onImported(outcome, provision, { enroll, keepOpen });
+    },
+    existingTags,
+  );
+  const pane = mode === "oauth" ? oauth : mode === "single" ? single : bulk;
 
   return (
     <Modal
@@ -109,9 +147,231 @@ export function AddAccountModal({
       <div className="stack" style={{ gap: 16 }}>
         <Segmented<Mode> className="cur-add-seg" value={mode} items={MODES} onChange={setMode} label="添加方式" />
         {pane.body}
+        <RiskPreselectRow value={risk} onChange={setRisk} compact />
       </div>
     </Modal>
   );
+}
+
+/* ── 授权登录 ──────────────────────────────────────────────────────────────── */
+
+type OauthWinMode = "webview" | "incognito";
+
+const OAUTH_WIN_MODES: Array<{ value: OauthWinMode; label: string }> = [
+  { value: "webview", label: "内置隔离窗口（推荐 · 独立代理防串号）" },
+  { value: "incognito", label: "系统无痕浏览器" },
+];
+
+function useOauthPane(
+  risk: RiskPreselectValue,
+  onDone: (account?: Account) => Promise<void>,
+): Pane {
+  const [email, setEmail] = useState("");
+  const [winMode, setWinMode] = useState<OauthWinMode>("webview");
+  const [starting, setStarting] = useState(false);
+  const [started, setStarted] = useState<OauthStarted | null>(null);
+  const [state, setState] = useState<OauthState | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const ids = useId();
+  const uuidRef = useRef<string | null>(null);
+  const wvSessionRef = useRef<string | null>(null);
+  const finishedRef = useRef(false);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
+
+  useEffect(() => {
+    const off = onOauthState((st) => {
+      if (!uuidRef.current || st.uuid !== uuidRef.current) return;
+      setState(st);
+      if (st.state === "succeeded" || st.state === "failed" || st.state === "cancelled") {
+        if (wvSessionRef.current) {
+          const wvId = wvSessionRef.current;
+          wvSessionRef.current = null;
+          void gateway.webviewLoginCancel(wvId).catch(() => {});
+        }
+      }
+      if (st.state === "succeeded" && !finishedRef.current) {
+        finishedRef.current = true;
+        void (async () => {
+          const list = await accounts.list().catch(() => [] as Account[]);
+          const targetEmail = st.email?.trim().toLowerCase();
+          const matched = targetEmail
+            ? list.find((a) => a.email.trim().toLowerCase() === targetEmail)
+            : undefined;
+          await onDoneRef.current(matched);
+        })();
+      }
+    });
+    return () => void off.then((fn) => fn());
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (wvSessionRef.current) {
+        const wvId = wvSessionRef.current;
+        wvSessionRef.current = null;
+        void gateway.webviewLoginCancel(wvId).catch(() => {});
+      }
+      if (uuidRef.current && !finishedRef.current) {
+        void accounts.cancelOauth(uuidRef.current).catch(() => {});
+      }
+    };
+  }, []);
+
+  async function startOauth() {
+    setStarting(true);
+    setError(null);
+    setState(null);
+    finishedRef.current = false;
+    const proxyNodeId = risk.proxyNodeId.trim() || null;
+    try {
+      if (wvSessionRef.current) {
+        const prev = wvSessionRef.current;
+        wvSessionRef.current = null;
+        await gateway.webviewLoginCancel(prev).catch(() => {});
+      }
+      const session = await accounts.startOauth(email.trim(), {
+        proxyNodeId,
+        openBrowser: false,
+      });
+      uuidRef.current = session.uuid;
+      setStarted(session);
+      if (winMode === "webview") {
+        const wv = await gateway.webviewLoginStart({
+          platform: "cursor",
+          authorizeUrl: session.loginUrl,
+          proxyNodeId,
+          autoPinMachineId: risk.autoPinMachineId,
+          oauthSessionId: session.uuid,
+        });
+        wvSessionRef.current = wv.sessionId;
+      } else {
+        await accounts.openUrlIncognito(session.loginUrl);
+      }
+    } catch (err) {
+      setError(err);
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  async function cancelOauth() {
+    if (wvSessionRef.current) {
+      const wvId = wvSessionRef.current;
+      wvSessionRef.current = null;
+      await gateway.webviewLoginCancel(wvId).catch(() => {});
+    }
+    if (started?.uuid) {
+      await accounts.cancelOauth(started.uuid).catch(() => {});
+    }
+    uuidRef.current = null;
+    setStarted(null);
+    setState(null);
+  }
+
+  const waiting = Boolean(started) && state?.state !== "succeeded" && state?.state !== "failed" && state?.state !== "cancelled";
+
+  const body = (
+    <div className="stack" style={{ gap: 14 }}>
+      <div className="fsect">
+        <Field id={`${ids}-oauth-email`} label="邮箱（可选）">
+          <input
+            id={`${ids}-oauth-email`}
+            className="input"
+            autoComplete="off"
+            spellCheck={false}
+            disabled={starting || waiting}
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="留空则登录授权后自动识别邮箱，或预先填写邮箱"
+          />
+        </Field>
+        <div className="field">
+          <label>登录窗口方式</label>
+          <Segmented<OauthWinMode>
+            size="sm"
+            value={winMode}
+            items={OAUTH_WIN_MODES.map((item) => ({
+              ...item,
+              disabled: starting || waiting,
+            }))}
+            onChange={setWinMode}
+            label="登录窗口方式"
+          />
+        </div>
+      </div>
+
+      {!started ? (
+        <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
+          通过 Cursor 官方 OAuth 授权获取长期 <code className="mono">refresh_token</code>。
+          使用内置隔离窗口时将直接走下方所选代理节点与独立无痕 Cookie，避免与本机已登录账号串号。
+        </p>
+      ) : state?.state === "succeeded" ? (
+        <Banner tone="ok" title={`已收到授权凭证${state.email ? `（${state.email}）` : ""}，正在入库…`} />
+      ) : state?.state === "failed" ? (
+        <Banner
+          tone="bad"
+          title={state.message}
+          action={
+            <button type="button" className="btn btn-sm" onClick={() => void startOauth()}>
+              重试
+            </button>
+          }
+        />
+      ) : (
+        <Banner
+          title={
+            state?.state === "waiting"
+              ? `等待${winMode === "webview" ? "内置隔离窗口" : "系统无痕浏览器"}完成登录，已等 ${state.elapsedSecs} 秒`
+              : winMode === "webview"
+                ? "已弹出内置隔离窗口（独立 Cookie + 所选节点），请直接完成登录"
+                : "已打开系统无痕浏览器，请完成登录授权"
+          }
+          hint="授权完成后会自动拉取 token 并关闭窗口；若未自动弹出，可点右侧改用无痕浏览器或复制链接。"
+          action={
+            <span className="row" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void accounts.openUrlIncognito(started.loginUrl).catch(setError)}
+              >
+                <Icon name="external" size={13} />
+                无痕浏览器打开
+              </button>
+              <CopyButton value={started.loginUrl} label="复制链接" />
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                onClick={() => void cancelOauth()}
+              >
+                取消
+              </button>
+            </span>
+          }
+        />
+      )}
+
+      <ErrorNote error={error} />
+    </div>
+  );
+
+  const submit = !waiting ? (
+    <button
+      type="button"
+      className="btn btn-primary"
+      disabled={starting}
+      onClick={() => void startOauth()}
+    >
+      {starting ? <Spinner /> : <Icon name="external" size={13} />}
+      {winMode === "webview" ? "打开隔离窗口授权" : "无痕浏览器授权"}
+    </button>
+  ) : (
+    <button type="button" className="btn" onClick={() => void cancelOauth()}>
+      取消本次授权
+    </button>
+  );
+
+  return { body, submit };
 }
 
 /* ── 单个 ─────────────────────────────────────────────────────────────────── */
@@ -128,7 +388,11 @@ const EMPTY_FORM = {
   tag: "",
 };
 
-function useSinglePane(onDone: (account: Account) => Promise<void>, existingTags: string[] = []): Pane {
+function useSinglePane(
+  risk: RiskPreselectValue,
+  onDone: (account: Account) => Promise<void>,
+  existingTags: string[] = [],
+): Pane {
   const [form, setForm] = useState(EMPTY_FORM);
   const [error, setError] = useState<unknown>(null);
   const [saving, setSaving] = useState(false);
@@ -175,6 +439,8 @@ function useSinglePane(onDone: (account: Account) => Promise<void>, existingTags
         recoveryEmail: form.recoveryEmail.trim() || undefined,
         note: form.note.trim() || undefined,
         tag: form.tag.trim() || undefined,
+        proxyNodeId: risk.proxyNodeId.trim() || null,
+        autoPinMachineId: risk.autoPinMachineId,
       });
       await onDone(account);
     } catch (err) {
@@ -377,6 +643,7 @@ function SecretInput({ id, value, onChange }: { id: string; value: string; onCha
 /* ── 批量 ─────────────────────────────────────────────────────────────────── */
 
 function useBulkPane(
+  risk: RiskPreselectValue,
   onDone: (outcome: ImportOutcome, provision: boolean, keepOpen: boolean) => Promise<void>,
   existingTags: string[] = [],
 ): Pane {
@@ -389,6 +656,8 @@ function useBulkPane(
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const timer = useRef<number | undefined>(undefined);
+  const riskRef = useRef(risk);
+  riskRef.current = risk;
   const ids = useId();
 
   // 边打边解析，但要防抖：粘一份两百行的清单会连着触发一串解析。
@@ -402,7 +671,7 @@ function useBulkPane(
     setParsing(true);
     timer.current = window.setTimeout(() => {
       accounts
-        .parseDump(next)
+        .parseDump(next, riskRef.current.proxyNodeId.trim() || null)
         .then((p) => {
           setPreview(p);
           setError(null);
@@ -418,7 +687,10 @@ function useBulkPane(
     setImporting(true);
     setError(null);
     try {
-      const outcome = await accounts.importDump(text, bulkTag.trim() || undefined);
+      const outcome = await accounts.importDump(text, bulkTag.trim() || undefined, {
+        proxyNodeId: risk.proxyNodeId.trim() || null,
+        autoPinMachineId: risk.autoPinMachineId,
+      });
       saveAutoProvision(provision);
       if (outcome.failures.length) {
         // 有几条没进去：原因留在弹窗里给人看；已经进去的那几个照样交给页面收尾（刷新、放进号池）。

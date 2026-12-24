@@ -27,6 +27,7 @@ import { Tabs } from "../../ui/Segmented";
 import { toast } from "../../ui/toast";
 import { meterColor, meterWidth, pctText, shortDateTime } from "../../ui/usage";
 import { NoteLine } from "./AccountDrawer";
+import { AccountRiskSection } from "./AccountRiskSection";
 import { agoText, DrawerChannels, DrawerFoot, DrawerSection } from "./ChatGptProviderParts";
 import { exportAccountsJson } from "./jsonExport";
 import { accountsChanged } from "./platformCounts";
@@ -720,6 +721,7 @@ function CredentialSections({
           {account.lastError && account.status === "active" ? <Row label="上次出错" value={account.lastError} tone="bad" /> : null}
         </div>
       </DrawerSection>
+      <AccountRiskSection platform="chatgpt" accountId={account.id} accountLabel={label} />
     </>
   );
 }

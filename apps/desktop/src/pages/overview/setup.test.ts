@@ -9,7 +9,7 @@ function status(over: Partial<GatewayStatus> = {}): GatewayStatus {
 }
 
 function channel(over: Partial<ChannelSnapshot> = {}): ChannelSnapshot {
-  return { id: "grok", platform: "grok", label: "Grok", members: [], ready: false, lane, ...over } as unknown as ChannelSnapshot;
+  return { id: "chatgpt", platform: "chatgpt", label: "ChatGPT", members: [], ready: false, lane, ...over } as unknown as ChannelSnapshot;
 }
 
 describe("setupProgress", () => {
@@ -33,7 +33,7 @@ describe("setupProgress", () => {
   });
 
   it("接入：任一客户端路由写了模型；跳过已完成的找下一步", () => {
-    const g = status({ running: { addr: "127.0.0.1:8787" } as GatewayStatus["running"], routes: { claude: { model: "" }, codex: { model: "grok/grok-4" } } });
+    const g = status({ running: { addr: "127.0.0.1:8787" } as GatewayStatus["running"], routes: { claude: { model: "" }, codex: { model: "chatgpt/gpt-5.4" } } });
     const done = setupProgress({ gateway: g, cursorAccounts: 0 });
     expect(done.gateway).toBe(true);
     expect(done.client).toBe(true);

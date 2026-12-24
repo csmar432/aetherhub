@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 把新的 nexus-broker 部署到一台已经按 setup-ec2.sh 准备好的服务器（带健康检查与自动回滚）。
+# 把新的 aetherhub-broker 部署到一台已经按 setup-ec2.sh 准备好的服务器（带健康检查与自动回滚）。
 #
 # 用法:
 #   deploy/deploy-broker.sh [-m systemd|docker] [-i ~/.ssh/key.pem] [-p 22] [-b 二进制路径] [-d nexus.roviix.com] user@host
@@ -10,7 +10,7 @@
 #                     可用环境变量覆盖: NEXUS_CONTAINER / NEXUS_NETWORK / NEXUS_PUBLISH_HTTP / NEXUS_IMAGE
 #
 # 对外只需要 443：配对、密文中继和出借隧道（GET /v2/mesh/tunnel 协议升级）都走 Caddy 的 HTTPS。
-# 二进制默认取 dist/broker/nexus-broker-<服务器架构>-unknown-linux-musl（由 scripts/build-broker.sh 生成）。
+# 二进制默认取 dist/broker/aetherhub-broker-<服务器架构>-unknown-linux-musl（由 scripts/build-broker.sh 生成）。
 # 流程: 探测架构 → 上传并校验 → 备份旧版 → 安装 → 健康检查（含经反向代理的隧道升级）→ 失败则自动回滚。
 # ==============================================================================
 set -euo pipefail
@@ -48,7 +48,7 @@ case "$ARCH" in
   *) die "不支持的服务器架构: $ARCH" ;;
 esac
 echo "   架构 $ARCH → $RUST_TARGET"
-[ -n "$BIN" ] || BIN="$REPO_ROOT/dist/broker/nexus-broker-$RUST_TARGET"
+[ -n "$BIN" ] || BIN="$REPO_ROOT/dist/broker/aetherhub-broker-$RUST_TARGET"
 [ -f "$BIN" ] || die "找不到二进制 ${BIN}（先运行 scripts/build-broker.sh）"
 SUM="$(shasum -a 256 "$BIN" | cut -d' ' -f1)"
 echo "   二进制 $BIN"
@@ -58,14 +58,14 @@ echo "== 2/5 上传（模式: ${MODE}）"
 STAGE=/tmp/nexus-deploy
 remote "rm -rf $STAGE && mkdir -m 700 $STAGE"
 if [ "$MODE" = docker ]; then
-  scp "${SCP_OPTS[@]}" "$BIN" "$TARGET:$STAGE/nexus-broker"
+  scp "${SCP_OPTS[@]}" "$BIN" "$TARGET:$STAGE/aetherhub-broker"
   scp "${SCP_OPTS[@]}" "$REPO_ROOT/deploy/Dockerfile" "$REPO_ROOT/deploy/remote-docker-install.sh" "$TARGET:$STAGE/"
-  UPLOADED="$STAGE/nexus-broker"
+  UPLOADED="$STAGE/aetherhub-broker"
 else
-  scp "${SCP_OPTS[@]}" "$BIN" "$TARGET:$STAGE/nexus-broker.new"
-  scp "${SCP_OPTS[@]}" "$REPO_ROOT/deploy/nexus-broker.service" "$REPO_ROOT/deploy/broker.env.example" \
+  scp "${SCP_OPTS[@]}" "$BIN" "$TARGET:$STAGE/aetherhub-broker.new"
+  scp "${SCP_OPTS[@]}" "$REPO_ROOT/deploy/aetherhub-broker.service" "$REPO_ROOT/deploy/broker.env.example" \
     "$REPO_ROOT/deploy/remote-install.sh" "$TARGET:$STAGE/"
-  UPLOADED="$STAGE/nexus-broker.new"
+  UPLOADED="$STAGE/aetherhub-broker.new"
 fi
 echo "   校验上传完整性"
 REMOTE_SUM="$(remote "sha256sum $UPLOADED | cut -d' ' -f1")"
@@ -96,5 +96,5 @@ fi
 if [ "$MODE" = docker ]; then
   echo "== 5/5 完成。旧容器停着保留为 <容器名>-prev，确认无误后再删"
 else
-  echo "== 5/5 完成。回滚材料留在服务器上: /opt/nexus/nexus-broker.prev"
+  echo "== 5/5 完成。回滚材料留在服务器上: /opt/nexus/aetherhub-broker.prev"
 fi

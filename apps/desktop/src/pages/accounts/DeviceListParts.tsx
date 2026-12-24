@@ -33,6 +33,7 @@ import type { DeviceDrawerBase } from "./DeviceDrawer";
 import { GatewayCard, type GatewayEmptyState, type GatewayQuotaRow } from "./GatewayCard";
 import { accountsChanged } from "./platformCounts";
 import { exportAccountsJson } from "./jsonExport";
+import { AccountRiskBadges, useAccountRiskMap } from "./RiskPreselectRow";
 import "./acct-device.css";
 
 // ── 号的状态 ─────────────────────────────────────────────────────────────
@@ -213,6 +214,7 @@ export function useDevicePage(opts: DevicePageOptions) {
   titleRef.current = opts.titleOf ?? opts.nameOf;
 
   const [masked] = useEmailMask();
+  const risk = useAccountRiskMap();
   const [accounts, setAccounts] = useState<DeviceAccount[] | null>(() => listCache.get(platform) ?? null);
   const [status, setStatusState] = useState<GatewayStatus | null>(() => statusCache);
   const [error, setError] = useState<unknown>(null);
@@ -276,10 +278,10 @@ export function useDevicePage(opts: DevicePageOptions) {
   const statusItems = useMemo(() => deviceStatusItems(searched, view), [searched, view]);
   const narrowed = query.trim() !== "" || view !== "all";
   const canRefresh = Boolean(api.refreshQuota);
-  // 刷的是眼前这批：筛子 / 搜索下只动看得见、查得了的号。
+  // 刷的是眼前这批：筛子 / 搜索下只动看得见、查得了的号（ZCode CodingPlan 同样支持只读余额查询）。
   const targets = useMemo(
-    () => (canRefresh ? shown.filter((a) => deviceUsable(a) && !deviceIsApiKey(a)) : []),
-    [shown, canRefresh],
+    () => (canRefresh ? shown.filter((a) => deviceUsable(a) && (platform === "zcode" || !deviceIsApiKey(a))) : []),
+    [shown, canRefresh, platform],
   );
 
   const who = (a: DeviceAccount) => shownEmail(titleRef.current(a), masked);
@@ -475,16 +477,21 @@ export function useDevicePage(opts: DevicePageOptions) {
     }
   }
 
-  /** 卡片末行左边：它在哪几条通道里；一条都没进、又能出流量时是「+ 放进通道」。 */
+  /** 卡片末行左边：它在哪几条通道里 + 专属节点与机器码风控标签。 */
   const chips = (a: DeviceAccount) => (
-    <ChannelChips
-      status={status}
-      platform={platform}
-      platformLabel={title}
-      accountId={a.id}
-      addable={a.enabled && deviceUsable(a)}
-      onChanged={reloadStatus}
-    />
+    <span className="prov-card-chips">
+      <ChannelChips
+        status={status}
+        platform={platform}
+        platformLabel={title}
+        accountId={a.id}
+        addable={a.enabled && deviceUsable(a)}
+        onChanged={reloadStatus}
+      />
+      <AccountRiskBadges
+        {...risk.getRiskInfo(platform, a.id, nameRef.current(a), a.email, a.label, a.accountRef)}
+      />
+    </span>
   );
 
   return {
@@ -562,22 +569,6 @@ export function DeviceList({
       disabled: page.all.length === 0,
       onSelect: () => void exportAccountsJson({ platform: page.platform, format: "nexus" }),
     },
-    ...(page.platform === "antigravity"
-      ? [
-          {
-            label: "导出 CLIProxyAPI JSON",
-            hint: "导出为 CLIProxyAPI 兼容的 antigravity JSON",
-            icon: "export" as const,
-            disabled: page.all.length === 0,
-            onSelect: () =>
-              void exportAccountsJson({
-                platform: "antigravity",
-                format: "cliproxy",
-                filenamePrefix: "antigravity-cliproxy",
-              }),
-          },
-        ]
-      : []),
     {
       label: "重置接力状态",
       hint: "清掉耗尽 / 冷却记录，号会重新参与接力",

@@ -18,8 +18,8 @@ STAGE="${NEXUS_STAGE_DIR:-/tmp/nexus-deploy}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8790/v2/mesh/health}"
 UPGRADE_URL="${UPGRADE_URL:-http://127.0.0.1:8790/v2/mesh/tunnel}"
 WAIT_SECS="${HEALTH_WAIT_SECS:-20}"
-BIN="$APP/nexus-broker"
-UNIT="$UNIT_DIR/nexus-broker.service"
+BIN="$APP/aetherhub-broker"
+UNIT="$UNIT_DIR/aetherhub-broker.service"
 ENVF="$ETC/broker.env"
 mkdir -p "$APP" "$ETC" "$UNIT_DIR"
 # 备份现状，回滚用。
@@ -32,13 +32,13 @@ rollback() {
   if [ -f "$UNIT.prev" ]; then cp -p "$UNIT.prev" "$UNIT"; fi
   if [ -f "$ENVF.prev" ]; then cp -p "$ENVF.prev" "$ENVF"; fi
   systemctl daemon-reload
-  systemctl restart nexus-broker 2>/dev/null || true
+  systemctl restart aetherhub-broker 2>/dev/null || true
   echo "---- 最近的日志 ----" >&2
-  journalctl -u nexus-broker -n 25 --no-pager >&2 || true
+  journalctl -u aetherhub-broker -n 25 --no-pager >&2 || true
   exit 1
 }
-install -m 0755 "$STAGE/nexus-broker.new" "$BIN" || rollback
-install -m 0644 "$STAGE/nexus-broker.service" "$UNIT" || rollback
+install -m 0755 "$STAGE/aetherhub-broker.new" "$BIN" || rollback
+install -m 0644 "$STAGE/aetherhub-broker.service" "$UNIT" || rollback
 if [ ! -f "$ENVF" ]; then
   install -m 0600 "$STAGE/broker.env.example" "$ENVF" || rollback
 fi
@@ -48,14 +48,14 @@ if grep -qs '^NEXUS_HTTP_BIND=0\.0\.0\.0' "$ENVF"; then
 fi
 # 旧版的独立隧道端口是明文的。新版出借隧道默认走 HTTP 升级；独立端口必须有证书才肯启动，
 # 环境文件里残留着端口却没有证书，会让新版拒绝启动，这里去掉（要用独立端口请连同证书一起配）。
-if grep -qs '^NEXUS_PORT_TUNNEL=' "$ENVF" && ! grep -qs '^NEXUS_TLS_CERT=' "$ENVF" \
+if grep -qs '^AETHERHUB_PORT_TUNNEL=' "$ENVF" && ! grep -qs '^NEXUS_TLS_CERT=' "$ENVF" \
    && ! grep -qs '^NEXUS_ALLOW_PLAINTEXT_TUNNEL=' "$ENVF"; then
-  echo "   环境文件里有 NEXUS_PORT_TUNNEL 却没有证书：去掉旧的独立隧道端口配置（出借隧道改走 HTTP 升级）"
-  grep -v -e '^NEXUS_PORT_TUNNEL=' -e '^NEXUS_BIND_ADDR=' "$ENVF" > "$ENVF.tmp" && cat "$ENVF.tmp" > "$ENVF" && rm -f "$ENVF.tmp"
+  echo "   环境文件里有 AETHERHUB_PORT_TUNNEL 却没有证书：去掉旧的独立隧道端口配置（出借隧道改走 HTTP 升级）"
+  grep -v -e '^AETHERHUB_PORT_TUNNEL=' -e '^AETHERHUB_BIND_ADDR=' "$ENVF" > "$ENVF.tmp" && cat "$ENVF.tmp" > "$ENVF" && rm -f "$ENVF.tmp"
 fi
 systemctl daemon-reload || rollback
-systemctl enable nexus-broker >/dev/null 2>&1 || true
-systemctl restart nexus-broker || rollback
+systemctl enable aetherhub-broker >/dev/null 2>&1 || true
+systemctl restart aetherhub-broker || rollback
 OK=0
 H=""
 i=0

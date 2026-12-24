@@ -178,22 +178,22 @@ web_search / web_fetch / generate_image，`create_plan` 这类交互查询不被
 ## 3. 架构
 
 ```
-crates/nexus-sand
+crates/aetherhub-sand
   service    编排：预检 → 备份 → 退出 Cursor → 写 → 校验 → 启动；单飞闸（Busy）
     ├─ rules      知识：锚点 / 注入体 / marker / 期望命中数   ← Cursor 升级只改这里（+ layout 的 chunk 名）
     ├─ engine     引擎：apply / remove / inspect（纯函数，不认识具体锚点）
     ├─ integrity  Cursor 自己的完整性：扩展内嵌 sha256、product.json checksums
     ├─ commit     原子写 + 写后校验 + 失败回滚
     ├─ backup     改动前字节快照 + manifest
-    └─ layout     目标文件在哪（复用 nexus_cursor::CursorPaths.app）
+    └─ layout     目标文件在哪（复用 aetherhub_cursor::CursorPaths.app）
 ```
 
-**依赖**：`nexus-core`、`nexus-store`（activity 日志）、`nexus-cursor`（定位 / 退出 / 启动）。
-**零依赖** `nexus-switcher` / `nexus-accounts`。理由与 ARCHITECTURE R1 同构：切号写 Cursor 的**数据**（登录态），
-补丁改 Cursor 的**代码**（bundle）——性质、风险、失效方式都不同，不该互相拖累。两者只共享 `nexus-cursor`
+**依赖**：`aetherhub-core`、`aetherhub-store`（activity 日志）、`aetherhub-cursor`（定位 / 退出 / 启动）。
+**零依赖** `aetherhub-switcher` / `aetherhub-accounts`。理由与 ARCHITECTURE R1 同构：切号写 Cursor 的**数据**（登录态），
+补丁改 Cursor 的**代码**（bundle）——性质、风险、失效方式都不同，不该互相拖累。两者只共享 `aetherhub-cursor`
 那层「Cursor 在哪、怎么安全退出重启」。
 
-**为什么不扩 `nexus-cursor`**：它的契约是「读写 Cursor 自己的数据，升级无关」。补丁塞进去会污染这份
+**为什么不扩 `aetherhub-cursor`**：它的契约是「读写 Cursor 自己的数据，升级无关」。补丁塞进去会污染这份
 「干净、长期主干」的定位。
 
 ### 3.1 IPC
@@ -218,7 +218,7 @@ crates/nexus-sand
 - **不进 `SecretStore`**：这里没有秘密。
 - **不进 SQLite**：单个 bundle 几 MB。备份落 `<app_data>/sand/backups/<install-hash>/<stamp>-<op>/`
   （`manifest.json` + `files/<相对路径>`），`install-hash` 是 app 根路径 sha256 前 16 位，两套 Cursor 不串。
-- 活动日志走 `nexus_store::activity`（scope `sand`）。
+- 活动日志走 `aetherhub_store::activity`（scope `sand`）。
 
 ---
 
@@ -296,7 +296,7 @@ eligibility 6 条字面量共用各自的 `RuleId`），顺序与 Python `apply_
 | 16 | InferenceStream | `DIRECT_STREAM_ANCHOR` + `_direct_stream_injection(self_summary, ctx)` | AnchoredInsert（marker 需 1）；`legacy_injections` = 其余 11 种 Direct 变体 + 已下线 Session 引擎的空 marker `LEGACY_SESSION_STREAM_MARKER`，install 见到即原地换成当前形态，inspect 把 Session marker 计入 `legacy`（§10） |
 | 17 | AgentHostEnablement | `AGENT_HOST_ENABLEMENT_RE` / `_PATCH_RE` | Regex，`per_file_limit = 1` |
 | 18 | InferenceEndpoint | `INFERENCE_TRANSPORT_*` + `INFERENCE_ROUTE_*`（可选，远程 / 本机网关） | Literal ×2，legacy = 盘上旧 URL |
-| 19 | GrokBotStreamAuth | `applyAuthorization` 两处（`GROK_RUNTIME_AUTH_VAR_DECLS`）+ `_grok_runtime_auth_patched(vars, mode)` | Literal（可选，默认 `box_relay`）；三形态互为 legacy 原地切；凭证由 `nexus-grokbot` 准备，见 §12 |
+| 19 | GrokBotStreamAuth | `applyAuthorization` 两处（`GROK_RUNTIME_AUTH_VAR_DECLS`）+ `_grok_runtime_auth_patched(vars, mode)` | Literal（可选，默认 `box_relay`）；三形态互为 legacy 原地切；凭证由 `aetherhub-grokbot` 准备，见 §12 |
 
 **顺序有意义**（与 Python `apply_patch_to_content` 一致）：legacy 迁移先于同类新装。
 
@@ -335,7 +335,7 @@ modelId 的**已保存**选择器配置——所以"opus 5 fast max"根本没法
 - 无前瞻 `(?!…)`：变成 `RuleKind::Regex.skip_if_followed_by`（逐位置 guard，client-type 用）。另有
   `skip_file_if_marked`（整文件幂等，enablement / completion-wake 用）对应 Python 的 `if MARKER not in content`。
 
-**验收**（每次改规则表都跑；`cargo test -p nexus-sand --test live_cursor -- --ignored --nocapture`）：
+**验收**（每次改规则表都跑；`cargo test -p aetherhub-sand --test live_cursor -- --ignored --nocapture`）：
 - 对适配版本的 10 个文件：`baseline = remove(disk)` 全部 marker 为 0 → `apply(baseline)` 的 `inspect` 17 项计数
   等于 `RuleId::expected()`、`remaining_ide == 0` → **金标准 `apply(baseline) == disk` 逐字节**（Rust 复现 Python
   装在盘上的字节）→ `remove(apply(baseline)) == baseline` 逐字节。2026-09-02 对 3.18.25 全部通过。
@@ -430,7 +430,7 @@ Cursor 侧没有干净路子：agent host 从 `cursor-agent-exec` 拿的是进�
   只挂路由不建 transport 会命中 `undefined` 而非回退）。用 `Literal` 而不是 `AnchoredInsert`，把锚点后面紧邻的
   片段一并纳入 original 使其成为非前缀，apply 天然幂等。端点用 `127.0.0.1`，**不能**写 `localhost` /
   `lclhst.build`（`isDebug()` 认这两个串）。真远程 bundle 上实测命中 2。
-- **推回去**自己保证原子与可退：先在远程把原文件备份到 `~/.nexus-sand-backup/<commit>/`（只备第一次，重装不
+- **推回去**自己保证原子与可退：先在远程把原文件备份到 `~/.aetherhub-sand-backup/<commit>/`（只备第一次，重装不
   覆盖），再解到**同一文件系统**上的临时目录、逐个 `mv`。远程备份留在远程——笔记本丢了远程也得能自己还原。
 - **选 commit**：远程常堆着好几份 server，只改与本机 Cursor 同 commit 的那份（server 版本由客户端决定，其余是
   历史残留）；对不上直接拒绝而不是挨个试。
@@ -445,7 +445,7 @@ Cursor 侧没有干净路子：agent host 从 `cursor-agent-exec` 拿的是进�
 
 ### 9.3 组装与界面
 
-`nexus-sand` 与 `nexus-gateway` 互不认识；隧道端口要跟着网关的透传端口走，这个依赖在 Tauri 层的
+`aetherhub-sand` 与 `aetherhub-gateway` 互不认识；隧道端口要跟着网关的透传端口走，这个依赖在 Tauri 层的
 `commands::sand_remote::RemoteSandHub` 里完成（同 ARCHITECTURE §3.1「组装只在 AppState」）。主机列表存 settings
 （`sand.remote_hosts`），**不存任何凭证**。
 
@@ -606,7 +606,7 @@ stdin/stdout 回到本机，本机这头把每一路接到网关透传口 / 本�
 Node 把写侧也关了，应答尾巴丢失（表现为 curl `Empty reply`）；本机侧那一路要等远程回 CLOSE 才收尾，本机
 接收方不在（网关没开）时立刻发 CLOSE 让远程客户端被拒，别吊着。`tunnel.rs` 里有拿本机 `sh` + 本机 `node` 跑
 同一份启动器的端到端测试（三路并发各 200K 往返、HTTP 式一问一答、接收方缺席、远程端口被占），远程会发生的事
-两头都在这台机器上复现。`cargo run -p nexus-sand --example relay -- <host> <远程端口> <本机端口>` 是命令行版，
+两头都在这台机器上复现。`cargo run -p aetherhub-sand --example relay -- <host> <远程端口> <本机端口>` 是命令行版，
 `--example probe_remote -- <host> <远程端口> [api2.cursor.sh]` 是「验一遍」的命令行版，排障不用开界面。
 
 **装完中继之后用户报「还是不行：Connection failed」（2026-09-08 14:32）**——远程 Agent Host 日志是
@@ -618,7 +618,7 @@ Node 把写侧也关了，应答尾巴丢失（表现为 curl `Empty reply`）�
 Apply 的规则表里仍带着那条端点规则（为了 status / uninstall 认得它），刚还原出来的 original 又被装回去——
 「关掉推理经本机网关再重装」在真 bundle 上根本关不掉；现在 Apply 时排除 strip 里同 id 的规则。
 `tests/remote_roundtrip.rs` 在 3.19.13 的真 bundle 镜像上多了「换端口重装 → 关掉改道重装 → 卸载」三步
-（镜像用 `~/.nexus-sand-backup/<commit>/` 里的原版字节还原出来）；那条 ignored 测试的假 ssh 之前把每个数都翻倍
+（镜像用 `~/.aetherhub-sand-backup/<commit>/` 里的原版字节还原出来）；那条 ignored 测试的假 ssh 之前把每个数都翻倍
 （脚本里每个目标出现两次），静默失效了几个月，一起修了。
 
 **devbox-01 真机（2026-09-08 13:41–13:50）**：中继就绪约 15 秒（走跳板）；远程 `curl http://127.0.0.1:41782/` 到本机
@@ -701,7 +701,7 @@ marker 字符串与同类工具 v1.2.7 "session-stream" 逐字一致——那类
 - Python v1.2.9-direct-only.1：删 `SAND_STREAM_ENGINE`；`LEGACY_SAND_SESSION_STREAM_MARKER`；
   `PatchStatus.legacy_session_stream_markers`；`stream_mode_installed` 要求 direct 1 且 legacy session 0；install 硬校验
   `(after_direct, after_session) == (1, 0)`；`RemoveStats.legacy_session_stream`。
-- 验证（2026-09-04）：`cargo test -p nexus-sand` 76 + 7；真机 in-memory 对拍自摘要开 / 关两遍 11 文件全等；Python 在
+- 验证（2026-09-04）：`cargo test -p aetherhub-sand` 76 + 7；真机 in-memory 对拍自摘要开 / 关两遍 11 文件全等；Python 在
   真机 4883.js 上：Session marker → Direct 与全新装逐字节一致、旧裸调体 → 带中间件体一致、幂等、可卸；前端
   `tsc` / vitest 262 通过；`cargo test --workspace` 全绿。
 
@@ -773,7 +773,7 @@ marker 字符串与同类工具 v1.2.7 "session-stream" 逐字一致——那类
 
 ## 11. 本机也走网关：IDE 面板拦截（2026-09-05）
 
-> 状态：代码与单测齐（`nexus-sand` 84、`nexus-gateway` 249、前端 270 全绿），**真机未验**。第一次验收步骤在 §11.4。
+> 状态：代码与单测齐（`aetherhub-sand` 84、`aetherhub-gateway` 249、前端 270 全绿），**真机未验**。第一次验收步骤在 §11.4。
 
 ### 11.1 为什么本机也要改道
 
@@ -796,7 +796,7 @@ marker 字符串与同类工具 v1.2.7 "session-stream" 逐字一致——那类
 - `SandStatus.inference_endpoint` 报盘上实际值；界面开关**跟盘上初始化**（与自摘要相反：这不是要迁移的默认值，
   静默剥掉会让 Agent 面板当场断线），读不到网关状态时退回盘上现值。
 
-### 11.3 网关侧：透传口上唯一「看懂内容」的路径（`nexus-gateway/src/intercept.rs`、`wire.rs`）
+### 11.3 网关侧：透传口上唯一「看懂内容」的路径（`aetherhub-gateway/src/intercept.rs`、`wire.rs`）
 
 只对 `/aiserver.v1.InferenceService/Stream` 解 body，其余路径照旧盲转发（`passthrough.rs` 模块文档的「做不到」对它们仍成立）。
 
@@ -837,7 +837,7 @@ agent-host `main.js`，锚点符号也跟着换了一轮），或服务端对 St
 
 > 状态：**三种形态都在真机 3.19.13 的 `main.js` 上过了 `node --check`**（`examples/check_main_syntax.rs`），
 > Box Relay 已在真机 Agent 面板跑通；直连与「经本机网关」的协议链路分别用 `gateway/scripts/probe-grokbot-header-tolerance.mjs`
-> 与 `nexus-grokbot/examples/live_mint.rs` 对真上游验证过，Agent 面板端到端待用户验收。
+> 与 `aetherhub-grokbot/examples/live_mint.rs` 对真上游验证过，Agent 面板端到端待用户验收。
 
 ### 12.1 动机与两个坑
 
@@ -872,7 +872,7 @@ Agent 面板 70 秒超时）就是 `format!("…{}…", iife)` 把 IIFE 里的 `
 
 Python 侧：`SAND_GROKBOT_AUTH=box_relay|direct|off`（旧 `SAND_GROKBOT_STREAM_AUTH=0` 等价 off）。
 
-### 12.3 凭证：`nexus-grokbot`（纯 Rust，去掉 node 依赖）
+### 12.3 凭证：`aetherhub-grokbot`（纯 Rust，去掉 node 依赖）
 
 Grok Bot 是 Electron 应用，`sand-secrets.json` / `gateway-descriptor.json` 里的字段是 safeStorage 加密：钥匙串取口令 →
 pbkdf2-sha1(1003, 16) → AES-128-CBC（IV 16 个空格）。早先靠 `node -e` 解，GUI 版拿不到 shell 的 PATH（nvm）就直接失败——现在全在 Rust 里。
@@ -889,12 +889,12 @@ pbkdf2-sha1(1003, 16) → AES-128-CBC（IV 16 个空格）。早先靠 `node -e`
 关键事实：**只凭 Box descriptor 就能读到 `sbi_*`**，不需要 EnsureSandBox、不需要 session token 参与任何 api2 调用；续期又免鉴权——
 所以直连模式的凭证链完全由 Nexus 自主完成，Bot 端零改动。`sbi_*` 在 pod 生命周期内稳定，grokBotToken 约 10 分钟。
 
-**它不是账号系统**：Cursor 账号仍在 `nexus-accounts`。一份 `GrokBotService` 实例由 AppState / Sand / 网关共用（钥匙串口令只弹一次）。
+**它不是账号系统**：Cursor 账号仍在 `aetherhub-accounts`。一份 `GrokBotService` 实例由 AppState / Sand / 网关共用（钥匙串口令只弹一次）。
 `service.install` 选了某形态而前提不在（relay 文件 / 直连凭证）会当场去拿，拿不到才报错——不让用户装完发现 Agent 面板报 16。
 
 ### 12.4 与端点改道的组合：网关侧的 Grok 开关
 
-`nexus-gateway::grokbot::GrokBotStreamAuth`：透传口对 **`InferenceService/Stream`** 这一条路径，开关开着就不用接力队里的号，改用
+`aetherhub-gateway::grokbot::GrokBotStreamAuth`：透传口对 **`InferenceService/Stream`** 这一条路径，开关开着就不用接力队里的号，改用
 `fresh_stream_credential()` 的 grokBotToken（`client_type` 钉 `sand`，`machine_id` 钉 Grok Bot 的），不回报 Lane、不参与接力 / 冷却；
 别的路径（`agent.v1.*`、`/auth/*`、其它 aiserver 方法）照旧。设置 `gateway.grokbot_stream`，热生效；开的瞬间没凭证会 `mint_direct()`。
 

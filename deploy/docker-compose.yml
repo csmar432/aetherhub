@@ -2,17 +2,17 @@
 # 对外只需要 80 / 443（Caddy）。配对、密文中继和出借隧道（GET /v2/mesh/tunnel，协议升级成长连接）
 # 都走 443，不需要放行别的端口，也不需要把证书交给 broker。
 services:
-  nexus-broker:
+  aetherhub-broker:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    container_name: nexus-broker
+    container_name: aetherhub-broker
     restart: unless-stopped
     ports:
       # 只映射给宿主机本机（健康检查、排错用）；对外由 Caddy 提供 HTTPS
       - "127.0.0.1:8790:8790"
     environment:
-      - NEXUS_PORT_HTTP=8790
+      - AETHERHUB_PORT_HTTP=8790
       - NEXUS_HTTP_BIND=0.0.0.0
       # Caddy 在另一个容器里，直连方不是本机回环，所以显式声明信任它传来的 X-Forwarded-For
       - NEXUS_TRUST_PROXY=1
@@ -26,13 +26,13 @@ services:
       - "443:443"
     environment:
       - NEXUS_DOMAIN=${DOMAIN:-nexus.roviix.com}
-      - NEXUS_UPSTREAM=nexus-broker:8790
+      - NEXUS_UPSTREAM=aetherhub-broker:8790
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
-      - nexus-broker
+      - aetherhub-broker
 volumes:
   caddy_data:
   caddy_config:

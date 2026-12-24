@@ -6,11 +6,8 @@ import { ConnectPage } from "./pages/ConnectPage";
 import { ModelsPage } from "./pages/ModelsPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { PlaygroundPage } from "./pages/PlaygroundPage";
-import { CursorPanelPage } from "./pages/CursorPanelPage";
-import { ChannelsPage } from "./pages/ChannelsPage";
 import { PreflightModal } from "./pages/settings/PreflightModal";
 import { getCachedAppStatus, setCachedAppStatus, SettingsPage } from "./pages/SettingsPage";
-import { SwitcherPage } from "./pages/SwitcherPage";
 import { go, NAV_GROUPS, navOwns, parseRoute, routeHash, sectionMeta, type Route } from "./shell/nav";
 import { ShellIcon } from "./shell/ShellIcon";
 import { installGroupArrows } from "./ui/a11y";
@@ -23,7 +20,7 @@ import { UpdateNotice } from "./UpdateNotice";
 import { GatewayPod } from "./shell/GatewayPod";
 import { LiveActivityDrawer } from "./shell/LiveActivityDrawer";
 import { CommandPalette } from "./shell/CommandPalette";
-import { Mark } from "./ui/Mark";
+import { Mark, Wordmark } from "./ui/Mark";
 
 export function App() {
   return <Shell />;
@@ -143,6 +140,15 @@ function Shell() {
 
           <button
             type="button"
+            className="sidebar-brand"
+            aria-label="AetherHub 灵枢网关 · 返回概览"
+            onClick={() => navigate(go("overview"))}
+          >
+            <Wordmark />
+          </button>
+
+          <button
+            type="button"
             className="sidebar-search"
             onClick={() => setCmdOpen(true)}
             aria-label="搜索页面、通道或模型 (⌘K)"
@@ -196,15 +202,15 @@ function Shell() {
       {/* 主视图画布（直接拉满到顶） */}
       <div className="workspace-container">
         <main className={`main${route.section === "playground" ? " main-flush" : ""}`}>
-          {route.section === "overview" ? <OverviewPage onGo={navigate} cursorMissing={broken} /> : null}
-          {route.section === "channels" ? <ChannelsPage route={route} onGo={navigate} /> : null}
+          {route.section === "overview" || route.section === "gateway" ? <OverviewPage onGo={navigate} cursorMissing={broken} /> : null}
+          {route.section === "accounts" || route.section === "switcher" || route.section === "panel" ? (
+            <AccountsPage route={route} onGo={navigate} />
+          ) : null}
+          {route.section === "connect" || route.section === "channels" ? (
+            <ConnectPage route={route} onGo={navigate} />
+          ) : null}
           {route.section === "models" ? <ModelsPage route={route} onGo={navigate} /> : null}
           {route.section === "playground" ? <PlaygroundPage route={route} onGo={navigate} /> : null}
-          {route.section === "connect" ? <ConnectPage route={route} onGo={navigate} /> : null}
-          {route.section === "gateway" ? <OverviewPage onGo={navigate} cursorMissing={broken} /> : null}
-          {route.section === "accounts" ? <AccountsPage route={route} onGo={navigate} /> : null}
-          {route.section === "switcher" ? <SwitcherPage route={route} onGo={navigate} /> : null}
-          {route.section === "panel" ? <CursorPanelPage route={route} onGo={navigate} /> : null}
           {route.section === "settings" ? <SettingsPage route={route} onGo={navigate} /> : null}
         </main>
       </div>

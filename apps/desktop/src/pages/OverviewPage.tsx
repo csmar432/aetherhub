@@ -6,10 +6,11 @@
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { accounts, meshGetStatus } from "../ipc/api";
-import type { Account, MeshStatus, UsageSummary } from "../ipc/types";
+import type { Account, ChannelSnapshot, MeshStatus, UsageSummary } from "../ipc/types";
 import { setGatewayRunning } from "../relay/gatewayBus";
 import { useRelay } from "../relay/useRelay";
-import { localChannels } from "../gateway/channels";
+import { localChannels, usableCandidate } from "../gateway/channels";
+import { routeForChannel } from "../registry/channels";
 import { go, type Route } from "../shell/nav";
 import { summarize } from "../ui/accounts";
 import { Banner, Icon, Switch } from "../ui/primitives";
@@ -18,6 +19,7 @@ import { toast } from "../ui/toast";
 import { UsagePanel, type UsageRange } from "./overview/UsagePanel";
 import { RequestStreamTable } from "./overview/RequestStreamTable";
 import { GatewayInspectorModal } from "../shell/GatewayPod";
+import { usePlatformCounts } from "./accounts/platformCounts";
 import "./overview/overview.css";
 
 interface Snapshot {
@@ -28,6 +30,10 @@ interface Snapshot {
 let cachedOverviewSnap: Snapshot | null = null;
 let cachedOverviewUsage: UsageSummary | null = null;
 
+function routeForHealthChannel(ch: ChannelSnapshot): Route {
+  return routeForChannel(String(ch.platform ?? ""), String(ch.id ?? ""));
+}
+
 export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void; cursorMissing: boolean }) {
   const [snap, setSnap] = useState<Snapshot | null>(() => cachedOverviewSnap);
   const [busy, setBusy] = useState(false);
@@ -36,6 +42,7 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
   const [tick, setTick] = useState(0);
   const [usageData, setUsageData] = useState<UsageSummary | null>(() => cachedOverviewUsage);
   const relay = useRelay({ catalogs: true, pollMs: 8000 });
+  const platformCounts = usePlatformCounts();
 
   const onUsageLoaded = useCallback((usage: UsageSummary) => {
     cachedOverviewUsage = usage;
@@ -59,7 +66,25 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
   const live = useMemo(() => (snap?.accounts ?? []).filter((a) => !a.archivedAt), [snap?.accounts]);
   const summary = useMemo(() => summarize(live), [live]);
   const needsLogin = live.filter((a) => a.status === "needs_login").length;
-  const usable = (summary.by.long_lived ?? 0) + (summary.by.session ?? 0);
+  const usable = (summary.by.long_lived ?? 0) + (summary.by.ide_session ?? 0) + (summary.by.web_session ?? 0);
+  const { totalAccounts, activePlatformCount, otherAccountsCount } = useMemo(() => {
+    let total = 0;
+    let activePlatforms = 0;
+    let others = 0;
+    for (const [k, v] of Object.entries(platformCounts)) {
+      if (typeof v === "number" && v > 0) {
+        total += v;
+        activePlatforms += 1;
+        if (k !== "cursor") others += v;
+      }
+    }
+    if (snap?.accounts && platformCounts.cursor == null) {
+      total += summary.total;
+      if (summary.total > 0) activePlatforms += 1;
+    }
+    return { totalAccounts: total, activePlatformCount: activePlatforms, otherAccountsCount: others };
+  }, [platformCounts, snap?.accounts, summary.total]);
+  const hasAnyCount = snap?.accounts != null || Object.keys(platformCounts).length > 0;
 
   // 走 gatewayBus：开关完广播一声，侧栏底座和别的页立刻同步，本页的 useRelay 也跟着重读。
   // 失败说出来（端口被占、权限不够），不吞 —— 以前开关拨回去了却一声不吭，用户只当没点上。
@@ -78,7 +103,10 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
   const g = relay.gateway;
   const running = Boolean(g?.running);
   // 用量那张卡空着时的四步引导看这两样；本页已经读着，不让它另读一遍。
-  const setupFacts = useMemo(() => ({ gateway: g, cursorAccounts: live.length }), [g, live.length]);
+  const setupFacts = useMemo(
+    () => ({ gateway: g, cursorAccounts: live.length, totalAccounts }),
+    [g, live.length, totalAccounts],
+  );
 
   // 目录：按类型数。
   const catalog = useMemo(() => {
@@ -92,13 +120,18 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
     return acc;
   }, [relay.local]);
 
-  // 通道：本地就绪的（Cursor 号池算一条）+ 接进来的 Mesh 设备。
-  const localReady = (g?.channels ?? []).filter((c) => c.ready).length + (g?.lane?.candidates?.length ? 1 : 0);
+  // 通道：本地就绪的（Cursor 号池须有可用候选才计入）+ 接进来的 Mesh 设备。
+  const localReady =
+    (g?.channels ?? []).filter((c) => c.ready).length +
+    ((g?.lane?.candidates ?? []).some((c) => c.state && usableCandidate(c)) ? 1 : 0);
   const remote = snap?.mesh?.peers?.length ?? 0;
 
-  // 请求记录里的通道写名字（「Cursor」「Grok Build」），不写账本里的 id。
+  // 请求记录里的通道写名字（「Cursor」「ChatGPT」），不写账本里的 id。
   const channelNames = useMemo(() => new Map(localChannels(g).map((c) => [String(c.id), c.label])), [g]);
   const channelLabel = useCallback((id: string) => channelNames.get(id) ?? id, [channelNames]);
+
+  const channels = useMemo(() => g?.channels ?? [], [g?.channels]);
+  const readyChannelCount = useMemo(() => channels.filter((c) => c.ready).length, [channels]);
 
   const modelsSub =
     relay.local == null
@@ -150,22 +183,27 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
         </div>
 
         {/* 只数此刻能接请求的：通道页的「全部」还包括没号可用的，两处的数不是一回事，标签得说清。 */}
-        <CellLink label="可用通道" value={g ? String(localReady + remote) : "—"} sub={g ? `本地 ${localReady} · 远端 ${remote}` : "读取中…"} onClick={() => onGo(go("channels"))} />
+        <CellLink
+          label="可用通道"
+          value={g ? String(localReady + remote) : "—"}
+          sub={g ? `本地 ${localReady} · 远端 ${remote}` : "读取中…"}
+          onClick={() => onGo(go("connect", { connectTab: "pool" }))}
+        />
 
         <CellLink
-          label="Cursor 账号"
-          value={snap?.accounts ? String(summary.total) : "—"}
+          label="全平台账号"
+          value={hasAnyCount ? String(totalAccounts) : "—"}
           sub={
-            !snap ? (
+            !hasAnyCount ? (
               "读取中…"
-            ) : !snap.accounts ? (
-              "暂时读不到账号"
-            ) : summary.total === 0 ? (
+            ) : totalAccounts === 0 ? (
               "还没有账号"
             ) : (
               <>
-                {usable} 个可用
-                {needsLogin > 0 ? <span className="is-warn"> · {needsLogin} 个待登录</span> : null}
+                {activePlatformCount > 0 ? `${activePlatformCount} 个平台` : null}
+                {summary.total > 0 ? `${activePlatformCount > 0 ? " · " : ""}Cursor ${usable} 可用` : null}
+                {otherAccountsCount > 0 && summary.total === 0 ? ` · ${otherAccountsCount} 个号源` : null}
+                {needsLogin > 0 ? <span className="is-warn"> · {needsLogin} 待登录</span> : null}
               </>
             )
           }
@@ -174,6 +212,45 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
 
         <CellLink label="模型" value={relay.local == null ? "—" : String(catalog.total)} sub={modelsSub} onClick={() => onGo(go("models"))} />
       </section>
+
+      {channels.length > 0 ? (
+        <section className="ovw-channels-strip" aria-label="实时通道健康">
+          <div className="ovw-channels-head">
+            <span className="ovw-channels-title">实时通道健康</span>
+            <span className="ovw-channels-fraction num">
+              {readyChannelCount} / {channels.length} 就绪
+            </span>
+          </div>
+          <div className="ovw-channels-pills">
+            {channels.map((ch) => {
+              const candidates = ch.lane?.candidates ?? [];
+              const missingCount = ch.lane?.missing?.length ?? 0;
+              const totalCount = candidates.length + missingCount || ch.members?.length || 0;
+              const cooledCount = candidates.filter((c) => c.state?.kind === "cooled").length;
+              const readyCount = candidates.filter(
+                (c) => c.state?.kind === "ready" || c.state?.kind === "current",
+              ).length;
+              const tone = !ch.ready ? "is-bad" : cooledCount > 0 ? "is-warn" : "is-ok";
+              const countText =
+                cooledCount > 0 && readyCount === 0 ? "冷却中" : `${readyCount}/${totalCount}`;
+              const tip = `${ch.label}（${ch.id}/）· ${ch.ready ? "就绪" : "不可用"} · 可用 ${readyCount}/${totalCount}${cooledCount > 0 ? ` · ${cooledCount} 冷却中` : ""}`;
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  className={`ovw-ch-pill ${tone}`}
+                  title={tip}
+                  onClick={() => onGo(routeForHealthChannel(ch))}
+                >
+                  <i className={`ovw-ch-dot ${tone}`} aria-hidden />
+                  <span className="ovw-ch-name truncate">{ch.label}</span>
+                  <span className="ovw-ch-count mono">{countText}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
 
       <UsagePanel
         range={range}

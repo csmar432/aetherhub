@@ -281,14 +281,32 @@ function CreateSubKeyModal({
 
   async function submit() {
     if (!label.trim()) return;
+    let quotaMicros: number | null = null;
+    if (quota.trim() !== "") {
+      const qVal = Number(quota.trim());
+      if (!Number.isFinite(qVal) || qVal < 0) {
+        setError("总额度必须是非负数字（留空表示不限）");
+        return;
+      }
+      quotaMicros = Math.round(qVal * 1_000_000);
+    }
+    let rpmLimit: number | null = null;
+    if (rpm.trim() !== "") {
+      const rVal = Number(rpm.trim());
+      if (!Number.isInteger(rVal) || rVal < 0) {
+        setError("RPM 上限必须是非负整数（留空表示不限）");
+        return;
+      }
+      rpmLimit = rVal;
+    }
     setBusy(true);
     setError(null);
     try {
       const input: SubKeyInput = {
         label: label.trim(),
         multiplierBps: Math.round((multiplier || 1.0) * 10000),
-        quotaMicros: quota ? Math.round(parseFloat(quota) * 1_000_000) : null,
-        rpmLimit: rpm ? parseInt(rpm, 10) : null,
+        quotaMicros,
+        rpmLimit,
       };
       const res = await gatewayApi.subKeyCreate(input);
       onCreated(res);
@@ -462,6 +480,24 @@ function EditSubKeyModal({
 
   async function submit() {
     if (!label.trim()) return;
+    let quotaMicros = -1;
+    if (quota.trim() !== "") {
+      const qVal = Number(quota.trim());
+      if (!Number.isFinite(qVal) || qVal < 0) {
+        setError("总额度必须是非负数字（留空表示不限）");
+        return;
+      }
+      quotaMicros = Math.round(qVal * 1_000_000);
+    }
+    let rpmLimit = 0;
+    if (rpm.trim() !== "") {
+      const rVal = Number(rpm.trim());
+      if (!Number.isInteger(rVal) || rVal < 0) {
+        setError("RPM 上限必须是非负整数（留空表示不限）");
+        return;
+      }
+      rpmLimit = rVal;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -469,8 +505,8 @@ function EditSubKeyModal({
         label: label.trim(),
         enabled,
         multiplierBps: Math.round((multiplier || 1.0) * 10000),
-        quotaMicros: quota ? Math.round(parseFloat(quota) * 1_000_000) : -1,
-        rpmLimit: rpm ? parseInt(rpm, 10) : 0,
+        quotaMicros,
+        rpmLimit,
       };
       await gatewayApi.subKeyUpdate(subKey.id, patch);
       toast.ok("子密钥已更新");
@@ -786,13 +822,14 @@ function CursorRemoteConnectModal({
 
   const isWin = typeof navigator !== "undefined" && /win/i.test(navigator.userAgent);
   const pyBin = isWin ? "python" : "python3";
+  const hasPublicUrl = Boolean(publicUrl?.trim());
   const endpoint = publicUrl?.trim() || "http://<网关地址>:8787";
-  const cliCmd = `nexusd cursor connect --url "${endpoint}" --jwt "${jwt || "<JWT>"}" --shim`;
+  const cliCmd = `aetherhub cursor connect --url "${endpoint}" --jwt "${jwt || "<JWT>"}" --shim`;
   const rawCmd = `cursor "--test-backend-url=${endpoint}"`;
   const pythonCmd = `${pyBin} -c "import sqlite3, os, sys, shutil, subprocess; u='${endpoint}'; t='${jwt || ""}'; h=os.path.expanduser('~'); p=os.path.join(h, 'Library/Application Support/Cursor/User/globalStorage/state.vscdb') if sys.platform=='darwin' else (os.path.join(os.environ.get('APPDATA') or os.path.join(h, 'AppData', 'Roaming'), 'Cursor', 'User', 'globalStorage', 'state.vscdb') if sys.platform=='win32' else os.path.join(h, '.config/Cursor/User/globalStorage/state.vscdb')); os.makedirs(os.path.dirname(p), exist_ok=True); c=sqlite3.connect(p); c.execute('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)'); c.executemany('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)', [('cursorAuth/accessToken', t), ('cursorAuth/refreshToken', t), ('cursorAuth/stripeMembershipType', 'pro'), ('cursorAuth/stripeSubscriptionStatus', 'active')]); c.commit(); c.close(); b=shutil.which('cursor'); cmd=[b, '--test-backend-url=' + u] if b else ([os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs', 'cursor', 'Cursor.exe'), '--test-backend-url=' + u] if sys.platform=='win32' else (['open', '-a', 'Cursor', '--args', '--test-backend-url=' + u] if sys.platform=='darwin' else ['cursor', '--test-backend-url=' + u])); subprocess.Popen(cmd)"`;
 
   async function launchDirectly() {
-    if (!jwt) return;
+    if (!jwt || !hasPublicUrl) return;
     setLaunching(true);
     try {
       await crsr.directLaunchRemote(endpoint, jwt);
@@ -822,7 +859,13 @@ function CursorRemoteConnectModal({
       footer={
         <>
           {isTauri ? (
-            <button type="button" className="ti-key" disabled={!jwt || launching} onClick={() => void launchDirectly()}>
+            <button
+              type="button"
+              className="ti-key"
+              disabled={!jwt || !hasPublicUrl || launching}
+              title={hasPublicUrl ? "使用当前公网/局域网地址直连启动本机 Cursor" : "请先在「本地网关 → 设置」配置公网或局域网地址"}
+              onClick={() => void launchDirectly()}
+            >
               {launching ? <Spinner /> : null}
               {launching ? "正在启动…" : "本机一键启动 Cursor"}
             </button>

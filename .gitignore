@@ -2,7 +2,7 @@
 node_modules/
 /dist-packages
 /dist/
-/nexus-broker
+/aetherhub-broker
 /apps/desktop/dist
 /apps/desktop/dist-web
 /apps/desktop/src-tauri/gen

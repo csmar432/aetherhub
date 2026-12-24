@@ -27,7 +27,7 @@ describe("channel prefixes", () => {
     expect(slugProblem("claude", "claude", []), "自己平台的名字能用").toBeNull();
     expect(slugProblem("codex", "chatgpt", []), "自己平台的别名也能用").toBeNull();
     expect(slugProblem("kiro", "claude", [], () => "Kiro")).toContain("Kiro 的前缀");
-    expect(slugProblem("xai", "claude", [])).toContain("前缀");
+    expect(slugProblem("glm", "claude", [])).toContain("前缀");
     expect(slugProblem("cursor", "claude", [])).toContain("保留");
     expect(slugProblem("a/b", "claude", [])).toContain("小写字母");
     expect(slugProblem("中文", "claude", [])).toContain("小写字母");

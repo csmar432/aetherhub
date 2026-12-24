@@ -31,15 +31,79 @@ export function routeBlockReason(c: LocalChannel): string | null {
   return null;
 }
 
+const BUILTIN_LOGOS: Record<string, { path: string; fill: string }> = {
+  // Amazon Quick：AWS 橙几何闪电
+  "amazon-quick": {
+    path: "M13.6 2 4.8 13.4h6.1L9.6 22l9.6-11.6h-6.2L13.6 2Z",
+    fill: "#FF9900",
+  },
+  // Trae IDE：几何 T 字标 + 右下像素点
+  trae: {
+    path: "M3.5 4h17v4.2h-6.2V20H9.7V8.2H3.5V4Zm12.2 11.4h4.8V20h-4.8v-4.6Z",
+    fill: "#F43F5E",
+  },
+  // Loomy：几何 L 折角 + 菱形微光点
+  loomy: {
+    path: "M4.5 4h4.2v11.8h10.8V20h-15V4Zm10.5 0h4.5v4.5H15V4Z",
+    fill: "#38BDF8",
+  },
+  // QuWork：几何 Q 环形切尾
+  quwork: {
+    path: "M11.6 3.5a8.1 8.1 0 1 0 4.9 14.5l2.5 2.5 2.1-2.1-2.5-2.5a8.1 8.1 0 0 0-7-12.4Zm0 3.5a4.6 4.6 0 1 1 0 9.2 4.6 4.6 0 0 1 0-9.2Z",
+    fill: "#14B8A6",
+  },
+  // 商汤小浣熊：极简几何小浣熊双耳面罩
+  raccoon: {
+    path: "M4.5 4.8 9.2 8a8 8 0 0 1 5.6 0l4.7-3.2 1 6.7a8.5 8.5 0 0 1-17 0l1-6.7ZM9.2 12a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2Zm5.6 0a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2Z",
+    fill: "#A855F7",
+  },
+  // 华为 CodeArts：双尖括号代码菱标
+  codearts: {
+    path: "M8.6 6.2 2.8 12l5.8 5.8 2.2-2.2L7.2 12l3.6-3.6-2.2-2.2Zm6.8 0-2.2 2.2L16.8 12l-3.6 3.6 2.2 2.2L21.2 12l-5.8-5.8Z",
+    fill: "#EF4444",
+  },
+  // Kimi Code：几何 K 字 + 月相圆点
+  kimicode: {
+    path: "M4.5 4h3.6v6.8L14.6 4h4.5l-6.6 7.3L19.4 20h-4.6l-6.7-7.4V20H4.5V4Zm13.3 0a2.2 2.2 0 1 1 0 4.4 2.2 2.2 0 0 1 0-4.4Z",
+    fill: "#6366F1",
+  },
+  // 美团 CatPaw：极简几何猫爪
+  catpaw: {
+    path: "M6.2 9.8a2.1 2.1 0 1 1 0-4.2 2.1 2.1 0 0 1 0 4.2ZM12 7.8a2.2 2.2 0 1 1 0-4.4 2.2 2.2 0 0 1 0 4.4Zm5.8 2a2.1 2.1 0 1 1 0-4.2 2.1 2.1 0 0 1 0 4.2ZM12 11c-3.4 0-6 2.2-6 5.1 0 2 1.5 3.4 3.5 3.4 1.1 0 1.8-.4 2.5-.4s1.4.4 2.5.4c2 0 3.5-1.4 3.5-3.4 0-2.9-2.6-5.1-6-5.1Z",
+    fill: "#F59E0B",
+  },
+  // WorkBuddy：几何双峰 W 字标
+  workbuddy: {
+    path: "M2.5 5.5h3.8l2.5 8.5 2.4-6.8h1.6l2.4 6.8 2.5-8.5h3.8L17 18.5h-3.4L12 12.6l-1.6 5.9H7L2.5 5.5Z",
+    fill: "#0EA5E9",
+  },
+  // 豆包：圆润微笑豆荚标
+  doubao: {
+    path: "M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9Zm-3 7.5a1.5 1.5 0 1 1 1.5-1.5A1.5 1.5 0 0 1 9 10.5Zm6 0a1.5 1.5 0 1 1 1.5-1.5 1.5 1.5 0 0 1-1.5 1.5Zm-3 6.2a4.4 4.4 0 0 1-4-2.6l2-.9a2.2 2.2 0 0 0 4 0l2 .9a4.4 4.4 0 0 1-4 2.6Z",
+    fill: "#3B82F6",
+  },
+};
+
 /**
  * 通道卡上的标。供应商画 key 图标，Mesh 画网络节点。按**平台**画：用户建的通道 id 随用户起
  * （`claude-work`），平台才说明它是谁家的。
  */
 export function ChannelLogo({ id, size = 13 }: { id: string; size?: number }) {
-  if (id === "provider") return <Icon name="key" size={size} />;
+  const builtin = BUILTIN_LOGOS[id];
+  if (builtin) {
+    return (
+      <svg viewBox="0 0 24 24" width={size} height={size} fill="currentColor" aria-hidden style={{ flex: "none", fill: builtin.fill }}>
+        <path d={builtin.path} />
+      </svg>
+    );
+  }
+  if (id === "provider" || id === "copilot") {
+    return <Icon name="key" size={size} />;
+  }
   if (id === "mesh") return <Icon name="mesh" size={size} />;
   const vendor: Record<string, Parameters<typeof VendorLogo>[0]["vendor"]> = {
     cursor: "cursor",
+    grokbot: "cursor",
     chatgpt: "openai",
     grok: "xai",
     kiro: "kiro",
@@ -47,7 +111,6 @@ export function ChannelLogo({ id, size = 13 }: { id: string; size?: number }) {
     qoder: "qoder",
     claude: "anthropic",
     antigravity: "google",
-    "gemini-web": "google",
   };
   const v = vendor[id];
   if (v) return <VendorLogo vendor={v} size={size} />;
@@ -114,7 +177,7 @@ export function ChannelCard({
 
 /** 一条通道卡上的文字与状态：几个号能接、状态、模型数。 */
 function localCard(ch: LocalChannel, gateway: GatewayStatus | null, peer?: MeshPeer): { statusText: string; tone: ToneKey; aside?: string } {
-  if (ch.vendor === "nexus-mesh") {
+  if (ch.vendor === "aetherhub-mesh") {
     const models = modelsOf(ch).length;
     const aside = peer?.latency_ms ? `${peer.latency_ms}ms` : models ? `${models} 模型` : undefined;
     return {
@@ -203,8 +266,8 @@ export function ChannelSelect({
   );
   const currentCard = current ? localCard(current, gateway, activePeer) : null;
 
-  const localList = locals.filter((c) => c.vendor !== "nexus-mesh");
-  const meshList = locals.filter((c) => c.vendor === "nexus-mesh");
+  const localList = locals.filter((c) => c.vendor !== "aetherhub-mesh");
+  const meshList = locals.filter((c) => c.vendor === "aetherhub-mesh");
 
   /** 不可用的那条：压暗、右边写「不可用」，原因放在悬停提示里（下面的状态条会完整说）。 */
   const optMeta = (ch: LocalChannel, c: { tone: ToneKey; statusText: string }, isSelected: boolean) => {

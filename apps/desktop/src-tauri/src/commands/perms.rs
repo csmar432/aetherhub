@@ -15,9 +15,9 @@
 //! 点「重新申请」会得到新结论。
 
 use crate::state::AppState;
-use nexus_core::Result;
-use nexus_cursor::CursorControl;
-use nexus_store::settings;
+use aetherhub_core::Result;
+use aetherhub_cursor::CursorControl;
+use aetherhub_store::settings;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tauri::{AppHandle, State};
@@ -76,7 +76,7 @@ fn remember(state: &AppState, id: &str, status: PermStatus) {
         &format!("perms.{id}"),
         &Remembered {
             status,
-            at: nexus_core::now_iso(),
+            at: aetherhub_core::now_iso(),
         },
     );
 }
@@ -188,7 +188,8 @@ fn cursor_app(state: &AppState, probe: bool) -> PermItem {
                 (
                     PermStatus::Denied,
                     Some(
-                        "系统没有放行：在系统设置 → 隐私与安全性 → App 管理 里允许 AetherHub。".into(),
+                        "系统没有放行：在系统设置 → 隐私与安全性 → App 管理 里允许 AetherHub。"
+                            .into(),
                     ),
                 )
             } else {
@@ -292,9 +293,9 @@ fn cursor_automation(state: &AppState, probe: bool) -> PermItem {
         Some(r) => PermItem {
             status: r.status,
             detail: match r.status {
-                PermStatus::Denied => {
-                    Some("在系统设置 → 隐私与安全性 → 自动化 里，允许 AetherHub 控制 Cursor。".into())
-                }
+                PermStatus::Denied => Some(
+                    "在系统设置 → 隐私与安全性 → 自动化 里，允许 AetherHub 控制 Cursor。".into(),
+                ),
                 _ => None,
             },
             can_request: running,
@@ -423,7 +424,7 @@ pub fn perms_open_settings(app: AppHandle, id: String) -> Result<()> {
         "cursor_automation" => URL_AUTOMATION,
         "full_disk_access" => URL_FULL_DISK_ACCESS,
         _ => {
-            return Err(nexus_core::AppError::invalid(
+            return Err(aetherhub_core::AppError::invalid(
                 "这一项没有对应的系统设置页。",
             ))
         }
@@ -439,7 +440,7 @@ pub fn perms_open_settings(app: AppHandle, id: String) -> Result<()> {
     use tauri_plugin_opener::OpenerExt;
     app.opener()
         .open_url(url, None::<&str>)
-        .map_err(|e| nexus_core::AppError::internal(format!("打不开系统设置：{e}")))
+        .map_err(|e| aetherhub_core::AppError::internal(format!("打不开系统设置：{e}")))
 }
 
 #[cfg(test)]

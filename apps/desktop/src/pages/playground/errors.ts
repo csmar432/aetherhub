@@ -15,13 +15,13 @@ export interface FormattedError {
   code?: string;
 }
 
-/** 网关把上游原文接在这几个字后面（nexus-gateway `images::clarify_permission`）。 */
+/** 网关把上游原文接在这几个字后面（aetherhub-gateway `images::clarify_permission`）。 */
 const UPSTREAM_RAW = "上游原话：";
 
 /**
  * 认得的内部码 → 人话。键一律小写；查表前去掉 `ERROR_` 前缀和网关的「 error」尾巴
  * （网关把上游错误写成 `rate_limit error: …`）。
- * 来源：Cursor 的错误枚举（`ERROR_*`）、网关的分类（nexus-gateway `UpstreamKind`）、
+ * 来源：Cursor 的错误枚举（`ERROR_*`）、网关的分类（aetherhub-gateway `UpstreamKind`）、
  * OpenAI / Anthropic 兼容口的 `error.type` / `error.code`。
  */
 const CODE_TITLES: Record<string, string> = {

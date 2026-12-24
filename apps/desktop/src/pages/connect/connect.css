@@ -461,3 +461,53 @@
   font-size: 12px;
   color: var(--color-ink-2);
 }
+
+/* ── 接入页统一兼容网关总控条与一级子 Tab ──────────────────────────────── */
+
+.connect-gw-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  min-width: 0;
+}
+
+.connect-gw-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.connect-gw-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.connect-gw-addr {
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+.connect-gw-acts {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+}
+
+.connect-hub-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+}

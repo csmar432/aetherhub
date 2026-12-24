@@ -52,15 +52,23 @@ export function applyQuotaFilter<T extends Pick<Account, "usage">>(list: T[], fi
 export type AvailFilter = "all" | Availability;
 
 export const AVAIL_LABEL: Record<Availability, string> = {
-  long_lived: "可用",
-  session: "仅会话",
+  long_lived: "长期可用",
+  ide_session: "IDE 会话",
+  web_session: "网页会话",
   api_key: "仅 API Key",
   logged_out: "掉登录",
   dead: "已失效",
 };
 
 /** 从好到坏。分布条与图例按这个顺序画。 */
-export const AVAIL_ORDER: Availability[] = ["long_lived", "session", "api_key", "logged_out", "dead"];
+export const AVAIL_ORDER: Availability[] = [
+  "long_lived",
+  "ide_session",
+  "web_session",
+  "api_key",
+  "logged_out",
+  "dead",
+];
 
 export function applyAvailFilter<T extends Pick<Account, "availability">>(list: T[], filter: AvailFilter): T[] {
   if (filter === "all") return list;
@@ -158,9 +166,20 @@ export function hasLiveAccess(a: Pick<Account, "hasAccess" | "accessExpiresAt">,
   return Number.isFinite(at) && at > now + 60_000;
 }
 
-/** 只靠 session token 撑着、没有 refresh 的号。到期就得重新粘一份。 */
-export function sessionOnly(a: Pick<Account, "hasRefresh" | "hasAccess">): boolean {
+/** 只靠 session token（桌面 IDE 或网页会话）撑着、没有 refresh 的号。到期就得重新粘一份或转长期号。 */
+export function sessionOnly(
+  a: Pick<Account, "hasRefresh" | "hasAccess"> & Partial<Pick<Account, "availability">>,
+): boolean {
+  if (a.availability === "ide_session" || a.availability === "web_session") return true;
   return !a.hasRefresh && a.hasAccess;
+}
+
+export function isIdeSession(a: Pick<Account, "availability">): boolean {
+  return a.availability === "ide_session";
+}
+
+export function isWebSession(a: Pick<Account, "availability">): boolean {
+  return a.availability === "web_session";
 }
 
 /**
@@ -290,7 +309,14 @@ export interface AccountSummary {
 }
 
 export function summarize(list: Account[]): AccountSummary {
-  const by: Record<Availability, number> = { long_lived: 0, session: 0, api_key: 0, logged_out: 0, dead: 0 };
+  const by: Record<Availability, number> = {
+    long_lived: 0,
+    ide_session: 0,
+    web_session: 0,
+    api_key: 0,
+    logged_out: 0,
+    dead: 0,
+  };
   const quota: Record<QuotaState, number> = { ok: 0, warn: 0, full: 0, unknown: 0 };
   let refreshable = 0;
   for (const a of list) {

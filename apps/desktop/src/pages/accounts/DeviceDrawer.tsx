@@ -41,6 +41,7 @@ import { Tabs } from "../../ui/Segmented";
 import { toast } from "../../ui/toast";
 import { meterColor, meterWidth, pctText } from "../../ui/usage";
 import { NoteLine } from "./AccountDrawer";
+import { AccountRiskSection } from "./AccountRiskSection";
 import { channelsOfAccount, isCurrentIn } from "./channelPlacement";
 import { DrawerChannels, DrawerFoot, DrawerSection } from "./ChatGptProviderParts";
 import { deviceProblem, deviceRejected, deviceUsable, pct100, stampText } from "./DeviceListParts";
@@ -342,13 +343,23 @@ export function DeviceDrawer({
           <>
             {channels}
             <Tabs<Tab> size="sm" value={tab} items={TABS} onChange={setTab} label="账号详情分页" className="cgp-tabs" />
-            <div className="cgp-pane">{tab === "usage" ? overview(ctx) : config(ctx)}</div>
+            <div className="cgp-pane">
+              {tab === "usage" ? (
+                overview(ctx)
+              ) : (
+                <>
+                  {config(ctx)}
+                  <AccountRiskSection platform={platform} accountId={a.id} accountLabel={title} />
+                </>
+              )}
+            </div>
           </>
         ) : (
           // 只有一页：通道和下面的分区排在同一列里，之间照样一道发丝线。
           <div className="cgp-pane">
             {channels}
             {overview(ctx)}
+            <AccountRiskSection platform={platform} accountId={a.id} accountLabel={title} />
           </div>
         )}
       </div>

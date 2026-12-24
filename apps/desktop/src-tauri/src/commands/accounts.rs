@@ -2,16 +2,16 @@
 
 use crate::commands::events;
 use crate::state::AppState;
-use nexus_accounts::{
+use aetherhub_accounts::{
     Account, AccountBilling, AccountPatch, AccountUsage, ActiveSession, KickOutcome,
     MintedApiKeyInfo, NewAccount, OauthSession, OauthState, ProvisionPlan, ProvisionReport,
     UsageEventsReport,
 };
-use nexus_core::{AccountId, AppError, Clock, ErrorCode, Result};
-use nexus_cursor::AuthBundle;
-use nexus_store::activity;
-use nexus_store::keys::AccountSecret;
-use nexus_switcher::SwitchProfile;
+use aetherhub_core::{AccountId, AppError, Clock, ErrorCode, Result};
+use aetherhub_cursor::AuthBundle;
+use aetherhub_store::activity;
+use aetherhub_store::keys::AccountSecret;
+use aetherhub_switcher::SwitchProfile;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,25 +52,72 @@ pub fn accounts_set_archived(
     Ok(out)
 }
 
+/// 按解析后的代理地址构造出站 HTTP 客户端（遵循 Fail-Closed 隔离策略，绝不走裸 `reqwest::Client::new()`）。
+fn build_http_client_for_proxy(proxy_url: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(30));
+    match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => {
+            let mut proxy = reqwest::Proxy::all(url)
+                .map_err(|e| AppError::invalid(format!("代理地址格式无效：{e}")))?;
+            if let Some(no_proxy) =
+                reqwest::NoProxy::from_string(aetherhub_gateway::outbound::BYPASS_LOCAL)
+            {
+                proxy = proxy.no_proxy(Some(no_proxy));
+            }
+            builder = builder.no_proxy().proxy(proxy);
+        }
+        None => {
+            builder = builder.no_proxy();
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| AppError::internal(format!("初始化 HTTP 客户端失败：{e}")))
+}
+
+/// 判断批量文本中是否存在需要联网反查邮箱的裸 Token / `crsr_` 行。
+fn has_bare_token_lines(text: &str) -> bool {
+    text.lines().any(|raw_line| {
+        let line = raw_line.trim();
+        if line.is_empty() || line.contains('@') {
+            return false;
+        }
+        let cleaned = line
+            .strip_prefix("WorkosCursorSessionToken=")
+            .unwrap_or(line)
+            .trim();
+        aetherhub_accounts::token::normalize_access(cleaned).is_ok()
+            || aetherhub_accounts::token::looks_like_user_api_key(cleaned)
+    })
+}
+
 /// 尝试从裸凭证（session / refresh JWT 或 `crsr_` API Key）自动识别邮箱。
 async fn resolve_email_from_creds(
     state: &AppState,
     refresh_token: Option<&str>,
     access_token: Option<&str>,
     api_key: Option<&str>,
+    proxy_url: Option<&str>,
 ) -> Result<String> {
-    let http = reqwest::Client::new();
+    let http = build_http_client_for_proxy(proxy_url)?;
     for cand in [access_token, refresh_token].into_iter().flatten() {
         let trimmed = cand.trim();
         if !trimmed.is_empty() {
-            if let Ok(email) = nexus_accounts::token::resolve_email_from_token(&http, trimmed).await {
+            if let Ok(email) =
+                aetherhub_accounts::token::resolve_email_from_token(&http, trimmed).await
+            {
                 return Ok(email);
             }
         }
     }
-    if let Some(key) = api_key.map(str::trim).filter(|s| nexus_accounts::token::looks_like_user_api_key(s)) {
-        let jwt = nexus_accounts::token::exchange_api_key(&http, key).await?;
-        if let Some(uid) = nexus_accounts::token::extract_user_id(&jwt) {
+    if let Some(key) = api_key
+        .map(str::trim)
+        .filter(|s| aetherhub_accounts::token::looks_like_user_api_key(s))
+    {
+        let jwt = aetherhub_accounts::token::exchange_api_key(&http, key).await?;
+        if let Some(uid) = aetherhub_accounts::token::extract_user_id(&jwt) {
             if let Ok(existing) = state.accounts.repo.list() {
                 if let Some(found) = existing
                     .into_iter()
@@ -82,14 +129,23 @@ async fn resolve_email_from_creds(
             return Ok(format!("{uid}@cursor.api"));
         }
     }
-    Err(nexus_core::AppError::invalid(
+    Err(aetherhub_core::AppError::invalid(
         "未能从凭证中自动识别邮箱，请检查 Token 是否有效或手动填写邮箱。",
     ))
 }
 
 /// 预处理批量粘贴文本：把不含邮箱的裸 Token / `WorkosCursorSessionToken=` / `crsr_` 行
 /// 自动在线识别邮箱并补成 `email----token`，其余行原样保留。
-async fn enrich_bare_token_lines(state: &AppState, text: &str) -> String {
+async fn enrich_bare_token_lines(
+    state: &AppState,
+    text: &str,
+    proxy_url: Option<&str>,
+) -> Result<String> {
+    if !has_bare_token_lines(text) {
+        return Ok(text.to_string());
+    }
+    // 先校验代理配置可构建客户端，避免静默忽略无效代理
+    let _ = build_http_client_for_proxy(proxy_url)?;
     let mut out = Vec::new();
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -101,13 +157,13 @@ async fn enrich_bare_token_lines(state: &AppState, text: &str) -> String {
             .strip_prefix("WorkosCursorSessionToken=")
             .unwrap_or(line)
             .trim();
-        let is_token = nexus_accounts::token::normalize_access(cleaned).is_ok();
-        let is_key = nexus_accounts::token::looks_like_user_api_key(cleaned);
+        let is_token = aetherhub_accounts::token::normalize_access(cleaned).is_ok();
+        let is_key = aetherhub_accounts::token::looks_like_user_api_key(cleaned);
         if is_token || is_key {
             let resolved = if is_key {
-                resolve_email_from_creds(state, None, None, Some(cleaned)).await
+                resolve_email_from_creds(state, None, None, Some(cleaned), proxy_url).await
             } else {
-                resolve_email_from_creds(state, None, Some(cleaned), None).await
+                resolve_email_from_creds(state, None, Some(cleaned), None, proxy_url).await
             };
             if let Ok(email) = resolved {
                 out.push(format!("{email}----{cleaned}"));
@@ -116,7 +172,7 @@ async fn enrich_bare_token_lines(state: &AppState, text: &str) -> String {
         }
         out.push(raw_line.to_string());
     }
-    out.join("\n")
+    Ok(out.join("\n"))
 }
 
 /// 手工添加一个号。支持只粘 Token / `crsr_` API Key 留空邮箱，后端自动识别真实邮箱。
@@ -134,6 +190,8 @@ pub async fn accounts_add(
     api_key: Option<String>,
     note: Option<String>,
     tag: Option<String>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
 ) -> Result<Account> {
     let cleaned_access = access_token.map(|s| {
         s.trim()
@@ -141,12 +199,25 @@ pub async fn accounts_add(
             .unwrap_or(s.trim())
             .to_string()
     });
-    let resolved_email = if email.trim().is_empty() {
+    let raw_proxy_node = proxy_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let wants_proxy = raw_proxy_node.is_some();
+    let needs_online_email = email.trim().is_empty();
+    let (resolved_node_id, proxy_url) = if wants_proxy || needs_online_email {
+        resolve_login_proxy(&state, raw_proxy_node.clone(), "添加 Cursor 账号")?
+    } else {
+        (None, None)
+    };
+    let resolved_email = if needs_online_email {
         resolve_email_from_creds(
             &state,
             refresh_token.as_deref(),
             cleaned_access.as_deref(),
             api_key.as_deref(),
+            proxy_url.as_deref(),
         )
         .await?
     } else {
@@ -169,6 +240,15 @@ pub async fn accounts_add(
         source: None,
         tags,
     })?;
+    if resolved_node_id.is_some() || wants_proxy || auto_pin_machine_id == Some(true) {
+        let _ = state.gateway.apply_account_isolation(
+            "cursor",
+            account.id.as_str(),
+            &account.email,
+            resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+            auto_pin_machine_id.unwrap_or(true),
+        );
+    }
     activity::info(&state.db, "accounts", Some(&account.email), "已添加账号");
     Ok(account)
 }
@@ -178,9 +258,22 @@ pub async fn accounts_add(
 pub async fn accounts_parse_dump(
     state: State<'_, AppState>,
     text: String,
-) -> Result<nexus_accounts::ImportPreview> {
-    let enriched = enrich_bare_token_lines(&state, &text).await;
-    Ok(nexus_accounts::preview_import(&enriched).1)
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
+) -> Result<aetherhub_accounts::ImportPreview> {
+    let _ = auto_pin_machine_id;
+    let raw_proxy_node = proxy_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (_, proxy_url) = if raw_proxy_node.is_some() || has_bare_token_lines(&text) {
+        resolve_login_proxy(&state, raw_proxy_node, "解析 Cursor 凭证")?
+    } else {
+        (None, None)
+    };
+    let enriched = enrich_bare_token_lines(&state, &text, proxy_url.as_deref()).await?;
+    Ok(aetherhub_accounts::preview_import(&enriched).1)
 }
 
 #[derive(Debug, Serialize)]
@@ -204,9 +297,22 @@ pub async fn accounts_import_dump(
     state: State<'_, AppState>,
     text: String,
     tag: Option<String>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
 ) -> Result<ImportOutcome> {
-    let enriched = enrich_bare_token_lines(&state, &text).await;
-    let (accepted, report) = nexus_accounts::preview_import(&enriched);
+    let raw_proxy_node = proxy_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let wants_proxy = raw_proxy_node.is_some();
+    let (resolved_node_id, proxy_url) = if wants_proxy || has_bare_token_lines(&text) {
+        resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 Cursor 凭证")?
+    } else {
+        (None, None)
+    };
+    let enriched = enrich_bare_token_lines(&state, &text, proxy_url.as_deref()).await?;
+    let (accepted, report) = aetherhub_accounts::preview_import(&enriched);
     let mut outcome = ImportOutcome {
         imported: 0,
         skipped: report.rejected_count,
@@ -214,6 +320,13 @@ pub async fn accounts_import_dump(
         ids: Vec::new(),
     };
     let tag = tag.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let node_for_isolation = if raw_proxy_node.as_deref() == Some("__auto__") {
+        Some("__auto__")
+    } else {
+        resolved_node_id.as_deref()
+    };
+    let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+    let auto_pin = auto_pin_machine_id.unwrap_or(true);
 
     for parsed in accepted {
         let email = parsed.email.clone();
@@ -223,6 +336,15 @@ pub async fn accounts_import_dump(
         }
         match state.accounts.repo.upsert(new_account) {
             Ok(account) => {
+                if should_isolate {
+                    let _ = state.gateway.apply_account_isolation(
+                        "cursor",
+                        account.id.as_str(),
+                        &account.email,
+                        node_for_isolation,
+                        auto_pin,
+                    );
+                }
                 outcome.imported += 1;
                 outcome.ids.push(account.id.to_string());
             }
@@ -294,8 +416,8 @@ pub struct ExportOutcome {
 pub fn accounts_export_dump(state: State<'_, AppState>) -> Result<ExportOutcome> {
     let export = state.accounts.repo.export_dump()?;
     let path = state.exports_dir.join(format!(
-        "nexus-accounts-{}.json",
-        nexus_core::file_stamp(nexus_core::SystemClock.now())
+        "aetherhub-accounts-{}.json",
+        aetherhub_core::file_stamp(aetherhub_core::SystemClock.now())
     ));
     super::backup::write_private(&path, export.json.as_bytes())?;
     activity::warn(
@@ -474,7 +596,7 @@ pub async fn accounts_refresh_all(
 // ── 自动配置 ────────────────────────────────────────────────────────────────
 
 /// 给一个号跑一遍自动配置：铸 `crsr_` Key → 换桌面 session → 开按需（不封顶）→ 开数据保留 → 刷用量。
-/// 哪几步跑、为什么跳过，见 `nexus_accounts::provision`。
+/// 哪几步跑、为什么跳过，见 `aetherhub_accounts::provision`。
 ///
 /// 返回的报告里每一步都有结论（做了 / 跳过了为什么 / 失败了什么话），因为这几步的失败多半
 /// 是**正当的**：Apple 内购的号开不了按需、团队成员号只有管理员能改。把它们当整体错误抛出来，
@@ -585,6 +707,62 @@ pub struct OauthStarted {
     pub opened_private: bool,
 }
 
+/// 统一解析登录 / 导入期选定的代理节点（支持 `"__auto__"` 按最小负载均衡分配与强隔离守卫检查）。
+pub(crate) fn resolve_login_proxy(
+    state: &AppState,
+    proxy_node_id: Option<String>,
+    action_label: &str,
+) -> Result<(Option<String>, Option<String>)> {
+    let raw_node = proxy_node_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let chosen_node_id = if raw_node.as_deref() == Some("__auto__") {
+        let nodes: Vec<_> = aetherhub_store::proxy_nodes::list_nodes(&state.db)
+            .into_iter()
+            .filter(|n| n.enabled)
+            .collect();
+        if nodes.is_empty() {
+            if aetherhub_store::proxy_nodes::strict_isolation_enabled(&state.db) {
+                return Err(AppError::invalid(
+                    "已开启「强隔离守卫」，但代理节点池中没有已启用的节点，请先在「线路与体检」中添加并启用代理节点。",
+                ));
+            }
+            None
+        } else {
+            let bindings = aetherhub_store::proxy_nodes::list_bindings(&state.db);
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for b in bindings {
+                *counts.entry(b.node_id).or_insert(0) += 1;
+            }
+            nodes
+                .into_iter()
+                .min_by_key(|n| counts.get(&n.id).copied().unwrap_or(0))
+                .map(|n| n.id)
+        }
+    } else {
+        raw_node
+    };
+
+    let proxy_url = if let Some(ref nid) = chosen_node_id {
+        let resolved =
+            aetherhub_store::proxy_nodes::resolved_node_url(&state.db, nid).ok_or_else(|| {
+                AppError::invalid(
+                    "所选代理节点不存在或已停用，请先在「线路与体检」中检查节点状态。",
+                )
+            })?;
+        Some(resolved)
+    } else if aetherhub_store::proxy_nodes::strict_isolation_enabled(&state.db) {
+        return Err(AppError::invalid(format!(
+            "已开启「强隔离守卫」：为避免多号共用本机直连 IP，请先选择专属代理节点（或选「自动分配均衡节点」）再{action_label}。"
+        )));
+    } else {
+        state.gateway.settings().proxy_url
+    };
+
+    Ok((chosen_node_id, proxy_url))
+}
+
 /// 开一次 OAuth：生成 PKCE、优先用隐私窗口打开登录页、后台开始轮询。
 ///
 /// **弹窗关掉不影响收 token** —— 轮询是后台任务，跟窗口没关系（§2.3）。
@@ -593,11 +771,19 @@ pub async fn accounts_start_oauth(
     app: AppHandle,
     state: State<'_, AppState>,
     email: String,
+    proxy_node_id: Option<String>,
+    open_browser: Option<bool>,
 ) -> Result<OauthStarted> {
+    let (resolved_node_id, proxy_url) =
+        resolve_login_proxy(&state, proxy_node_id, "发起 Cursor 授权")?;
     let session = Arc::new(OauthSession::start());
     let handle = session.handle();
 
-    let opened_private = open_in_browser(&app, &handle.login_url)?;
+    let opened_private = if open_browser.unwrap_or(true) {
+        open_in_browser(&app, &handle.login_url)?
+    } else {
+        false
+    };
     state
         .oauth
         .lock()
@@ -605,6 +791,7 @@ pub async fn accounts_start_oauth(
         .insert(handle.uuid.clone(), session.clone());
 
     let accounts = state.accounts.clone();
+    let gateway = state.gateway.clone();
     let db = state.db.clone();
     let emitter = app.clone();
     let uuid = handle.uuid.clone();
@@ -612,9 +799,14 @@ pub async fn accounts_start_oauth(
     tauri::async_runtime::spawn(async move {
         let http = accounts.http().clone();
         let result = session
-            .poll(&http, nexus_accounts::DEFAULT_TIMEOUT, &|st: OauthState| {
-                let _ = emitter.emit(events::OAUTH_STATE, st);
-            })
+            .poll_with_proxy(
+                &http,
+                aetherhub_accounts::DEFAULT_TIMEOUT,
+                proxy_url.as_deref(),
+                &|st: OauthState| {
+                    let _ = emitter.emit(events::OAUTH_STATE, st);
+                },
+            )
             .await;
 
         // 无论成败都从进行中列表里摘掉，否则这张表只增不减。
@@ -625,9 +817,22 @@ pub async fn accounts_start_oauth(
             .expect("oauth lock")
             .remove(&uuid);
 
+        let log_email = (!email.trim().is_empty()).then_some(email.trim());
         match result {
-            Ok(tokens) => match accounts.complete_oauth(&email, &tokens).await {
+            Ok(tokens) => match accounts
+                .complete_oauth_with_proxy(&email, &tokens, proxy_url.as_deref())
+                .await
+            {
                 Ok(account) => {
+                    if resolved_node_id.is_some() {
+                        let _ = gateway.apply_account_isolation(
+                            "cursor",
+                            account.id.as_str(),
+                            &account.email,
+                            resolved_node_id.as_deref(),
+                            true,
+                        );
+                    }
                     activity::info(
                         &db,
                         "accounts",
@@ -646,7 +851,7 @@ pub async fn accounts_start_oauth(
                     activity::error(
                         &db,
                         "accounts",
-                        Some(&email),
+                        log_email,
                         format!("授权后落库失败：{}", err.message),
                     );
                     let _ = emitter.emit(
@@ -663,7 +868,7 @@ pub async fn accounts_start_oauth(
                 activity::warn(
                     &db,
                     "accounts",
-                    Some(&email),
+                    log_email,
                     format!("授权未完成：{}", err.message),
                 );
             }
@@ -865,7 +1070,7 @@ pub fn accounts_set_secret(
 
 /// 「加入切号本」。
 ///
-/// **这是 `nexus-accounts` 与 `nexus-switcher` 之间唯一的数据通路**（ARCHITECTURE R1）。
+/// **这是 `aetherhub-accounts` 与 `aetherhub-switcher` 之间唯一的数据通路**（ARCHITECTURE R1）。
 /// 两个 crate 互不依赖，拷贝发生在这里、由用户点击触发、一次一个号。
 ///
 /// 收三类号：有 refresh 的、有一把活着的**桌面 session** JWT 的、以及只有一把活着的**网站 web**
@@ -959,7 +1164,7 @@ pub fn accounts_open_url_incognito(app: AppHandle, url: String) -> Result<bool> 
 pub async fn accounts_launch_isolated(
     state: State<'_, AppState>,
     id: String,
-) -> Result<nexus_cursor::IsolatedProfileLaunch> {
+) -> Result<aetherhub_cursor::IsolatedProfileLaunch> {
     let id = AccountId::from_raw(id);
     let account = state.accounts.repo.get(&id)?;
     if !account.can_write_cursor_login() {
@@ -968,7 +1173,9 @@ pub async fn accounts_launch_isolated(
             format!("{} 不能直接用于独立窗口多开。", account.email),
         );
         return Err(if account.web_session_only() {
-            err.with_hint("这是网站会话（type=web）。请先点击「转成桌面会话」或重新授权获取桌面凭证。")
+            err.with_hint(
+                "这是网站会话（type=web）。请先点击「转成桌面会话」或重新授权获取桌面凭证。",
+            )
         } else {
             err.with_hint("需要 refresh token 或未过期的桌面 session（type=session）。")
         });
@@ -1013,7 +1220,7 @@ pub async fn accounts_launch_isolated(
         .join("User/settings.json");
 
     let launch = crate::commands::switcher::run_blocking(move || {
-        nexus_cursor::launch_isolated_profile(
+        aetherhub_cursor::launch_isolated_profile(
             app_dir.as_deref(),
             &profile_dir,
             Some(&ext_dir),

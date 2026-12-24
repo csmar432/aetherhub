@@ -1,8 +1,8 @@
 //! Nexus Mesh 命令 (去中心化对等网络与住宅出口通道共享)。
 
 use crate::state::AppState;
-use nexus_core::Result;
-use nexus_mesh::{HostChannel, MeshConfig, MeshPeer, MeshStatus, PairingCodeInfo};
+use aetherhub_core::Result;
+use aetherhub_mesh::{HostChannel, MeshConfig, MeshPeer, MeshStatus, PairingCodeInfo};
 use tauri::State;
 
 #[tauri::command]
@@ -40,7 +40,7 @@ pub async fn mesh_generate_pairing_code(
     } else {
         state.mesh.generate_pairing_code().await
     };
-    res.map_err(nexus_core::AppError::network)
+    res.map_err(aetherhub_core::AppError::network)
 }
 
 #[tauri::command]
@@ -53,7 +53,7 @@ pub async fn mesh_pair_device(
         .mesh
         .pair_device(&code, peer_name)
         .await
-        .map_err(nexus_core::AppError::invalid)
+        .map_err(aetherhub_core::AppError::invalid)
 }
 
 #[tauri::command]
@@ -102,7 +102,7 @@ pub async fn mesh_sync_peer(state: State<'_, AppState>, peer_node_id: String) ->
         .mesh
         .sync_peer_catalog(&peer_node_id)
         .await
-        .map_err(nexus_core::AppError::network)
+        .map_err(aetherhub_core::AppError::network)
 }
 
 #[tauri::command]

@@ -1,9 +1,9 @@
 /**
  * 我的账号（ARCHITECTURE §5.1）。
  *
- * 顶部按**平台**分页签：Cursor、ChatGPT、Grok Build、Kiro、ZCode、Qoder，外加供应商（API Key）。号形状不同（Cursor 的能切进 IDE、
+ * 顶部按**平台**分页签：Cursor、ChatGPT、Kiro、ZCode、Qoder、Claude、Antigravity，外加供应商（API Key）。号形状不同（Cursor 的能切进 IDE、
  * 进三种池；其余只喂本机网关），混在一列里两边都看不懂，所以各占一页签。
- * 地址是 `#accounts` / `#accounts/chatgpt` / `#accounts/grok` / `#accounts/kiro`。
+ * 地址是 `#accounts` / `#accounts/chatgpt` / `#accounts/kiro`。
  *
  * Cursor 那一页签：一列账号卡负责「扫」，右侧抽屉负责「看」。几十个号的时候，用户进来通常带着一个
  * 具体问题 ——「哪个还能用」「哪个快重置了」「哪些掉了登录」—— 所以工具栏（`AccountsToolbar`）左边是
@@ -15,10 +15,10 @@
  * 归档：多选几个号「归档」，它们就从默认列表消失、不进网关候选；切到「已归档」还能看、
  * 能取回、也能刷用量。凭证一个字节不动。
  *
- * 动作的结果一律是 toast（归档 / 取回、放进网关号池都带 5 秒「撤销」）；页面上的横幅只留三种：
- * 列表读不出来、刚导出的文件里是明文凭证、Grok Bot 登着一个库里没有的号。
+ * 动作的结果一律是 toast（归档 / 取回、放进网关号池都带 5 秒「撤销」）；页面上的横幅只留两种：
+ * 列表读不出来、刚导出的文件里是明文凭证。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AccountCard } from "../accounts/AccountCard";
 import { AccountInspector } from "../accounts/AccountInspector";
 import { createCursorAccountView } from "../accounts/model";
@@ -34,7 +34,6 @@ import {
   accounts,
   backup,
   gateway,
-  grokbot,
   onAccountProvisioned,
   onAccountRefreshed,
   onOauthState,
@@ -43,12 +42,14 @@ import {
 import type {
   Account,
   ExportOutcome,
-  GrokBotStatus,
+  KeepaliveStatus,
   ProvisionPlan,
   ProvisionReport,
 } from "../ipc/types";
-import { ACCOUNT_PLATFORMS, go, type AccountPlatform, type Route } from "../shell/nav";
+import { go, type AccountPlatform, type CursorSubTab, type ProviderCategory, type Route } from "../shell/nav";
 import { ProviderAccounts } from "./accounts/ProviderAccounts";
+import { CursorPanelPage } from "./CursorPanelPage";
+import { SwitcherPage } from "./SwitcherPage";
 import {
   isDefaultView,
   loadSavedViews,
@@ -89,179 +90,490 @@ import {
 import { Banner, Empty, ErrorNote, Icon, Spinner } from "../ui/primitives";
 import { Select } from "../ui/Select";
 import { toast } from "../ui/toast";
-import { gatewayChanged } from "../relay/gatewayBus";
+import { gatewayChanged, onGatewayChanged } from "../relay/gatewayBus";
 import { ChannelLogo } from "../relay/ChannelPicker";
 import { AccountsToolbar, FilterRow, type MenuItem, type StatusPillItem } from "./accounts/AccountsToolbar";
-import { Popover } from "./accounts/Popover";
 import { SkeletonCards } from "./accounts/ChatGptProviderParts";
 import { CursorSaveViewModal } from "./accounts/CursorSaveViewModal";
 import { AddAccountModal } from "./accounts/AddAccountModal";
 import { AuthorizeModal } from "./accounts/AuthorizeModal";
 import { CopySelectedModal } from "./accounts/CopySelectedModal";
 import { BundleModal } from "./accounts/BundleModal";
+import { KeepaliveModal } from "./accounts/KeepaliveModal";
 import { ProxyNodesModal } from "./accounts/ProxyNodesModal";
 import { LookupModal } from "./accounts/LookupModal";
 import { ProvisionModal } from "./accounts/ProvisionModal";
 import { ChatGptAccounts } from "./accounts/ChatGptAccounts";
-import { ClaudeAccounts, GrokAccounts, KiroAccounts, QoderAccounts, ZcodeAccounts } from "./accounts/DeviceAccounts";
+import { ClaudeAccounts, KiroAccounts, QoderAccounts, ZcodeAccounts } from "./accounts/DeviceAccounts";
 import { AntigravityAccounts } from "./accounts/AntigravityAccounts";
-import { GeminiWebAccounts } from "./accounts/GeminiWebAccounts";
-import { accountsChanged, usePlatformCounts } from "./accounts/platformCounts";
-import { Tabs } from "../ui/Segmented";
+import { accountsChanged, useAccountCounts } from "./accounts/platformCounts";
+import { AccountRiskBadges, useAccountRiskMap } from "./accounts/RiskPreselectRow";
+import {
+  ALL_BRANDS,
+  BRAND_GROUPS,
+  type BrandTabMeta,
+  type ChannelGroupId as BrandGroupId,
+} from "../registry/channels";
+import { Segmented } from "../ui/Segmented";
 import { shownEmail, useEmailMask } from "../ui/privacy";
 import "./accounts/accounts.css";
 import "./accounts/acct-cursor.css";
 
 const SORTS: AccountSort[] = ["added", "reset", "botReset", "checked"];
+const RAIL_STORAGE_KEY = "aetherhub:acct-rail-collapsed";
 
-/**
- * 页头只有一行：平台页签站在标题的位置，每枚只在该平台有号时显示计数（消除满排 0 的视觉噪音）；
- * 一旦用户已在至少一个平台绑了号，主栏只摆「已有号的平台 + 当前选中的平台」，其余空平台收拢进
- * 「其他平台」轻菜单，一眼聚焦常用号源，同时任意平台一键可达。
- */
+function loadRailCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(RAIL_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+interface IsolationShieldState {
+  strictOn: boolean;
+  unboundCount: number;
+  hasBindings: boolean;
+}
+
 export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
   const platform: AccountPlatform = route.platform ?? "cursor";
-  const counts = usePlatformCounts();
+  const providerCategory: ProviderCategory | undefined = platform === "provider" ? (route.category ?? "presets") : undefined;
+  const activeBrand: BrandTabMeta["id"] =
+    platform === "provider" ? `brand:${providerCategory ?? "presets"}` : platform;
+  const activePlatformId =
+    providerCategory && providerCategory !== "presets" ? providerCategory : platform;
+  const cursorSub: CursorSubTab =
+    platform === "cursor"
+      ? route.section === "switcher"
+        ? "switcher"
+        : route.section === "panel"
+          ? "panel"
+          : (route.accountTab ?? "library")
+      : "library";
+  const { counts, providerCats } = useAccountCounts();
   const [masked, setMasked] = useEmailMask();
-  const [moreOpen, setMoreOpen] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(loadRailCollapsed);
+  const [brandQuery, setBrandQuery] = useState("");
+  const [groupOpen, setGroupOpen] = useState<Record<BrandGroupId, boolean>>({
+    subscriptions: true,
+    pools: true,
+    api: true,
+  });
+  const [keepaliveOpen, setKeepaliveOpen] = useState(false);
   const [bundleOpen, setBundleOpen] = useState(false);
   const [proxyNodesOpen, setProxyNodesOpen] = useState(false);
   const [bundleSeq, setBundleSeq] = useState(0);
-  const moreBtn = useRef<HTMLButtonElement | null>(null);
-  const tabs = null;
+  const [kaStatus, setKaStatus] = useState<KeepaliveStatus | null>(null);
+  const [shield, setShield] = useState<IsolationShieldState>({
+    strictOn: false,
+    unboundCount: 0,
+    hasBindings: false,
+  });
 
-  const hasAny = ACCOUNT_PLATFORMS.some((p) => (counts[p.id] ?? 0) > 0);
-  const visiblePlatforms = hasAny
-    ? ACCOUNT_PLATFORMS.filter((p) => (counts[p.id] ?? 0) > 0 || p.id === platform)
-    : ACCOUNT_PLATFORMS;
-  const collapsedPlatforms = hasAny
-    ? ACCOUNT_PLATFORMS.filter((p) => (counts[p.id] ?? 0) === 0 && p.id !== platform)
-    : [];
+  const refreshShield = useCallback(async () => {
+    try {
+      const [policy, pools, bindings] = await Promise.all([
+        gateway.getRoutingPolicy().catch(() => null),
+        gateway.poolOverview().catch(() => []),
+        gateway.accountProxyBindingsList().catch(() => []),
+      ]);
+      const strictOn = Boolean(policy?.strictProxyIsolation);
+      const bindingSet = new Set(
+        bindings.map((b) => `${b.platform.toLowerCase()}:${b.accountId}`),
+      );
+      let unboundCount = 0;
+      for (const pool of pools) {
+        const plat = pool.platform.toLowerCase();
+        for (const acct of pool.accounts) {
+          if (!acct.enabled) continue;
+          const hasProxy =
+            Boolean(acct.boundProxyNodeId) ||
+            bindingSet.has(`${plat}:${acct.id}`) ||
+            bindingSet.has(`provider:${acct.id}`);
+          if (!hasProxy) unboundCount += 1;
+        }
+      }
+      setShield({
+        strictOn,
+        unboundCount,
+        hasBindings: bindings.length > 0,
+      });
+    } catch {
+      // 保持上一次状态，避免顶栏闪烁
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshShield();
+  }, [refreshShield, bundleSeq]);
+
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      void gateway
+        .keepaliveStatus()
+        .then((st) => {
+          if (alive) setKaStatus(st);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 30_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [bundleSeq]);
+
+  useEffect(() => {
+    const offGateway = onGatewayChanged(() => void refreshShield());
+    const onAccounts = () => void refreshShield();
+    window.addEventListener("aetherhub:accounts-changed", onAccounts);
+    return () => {
+      offGateway();
+      window.removeEventListener("aetherhub:accounts-changed", onAccounts);
+    };
+  }, [refreshShield]);
+
+  const openCircuitPlatforms = useMemo(() => {
+    const set = new Set<string>();
+    for (const ch of kaStatus?.channels ?? []) {
+      if (ch.circuitBreaker?.state === "open") {
+        set.add(ch.platform.toLowerCase());
+      }
+    }
+    return set;
+  }, [kaStatus]);
+
+  const countOfBrand = (b: BrandTabMeta): number => {
+    if (b.category) return providerCats[b.category] ?? 0;
+    return counts[b.platform] ?? 0;
+  };
+
+  const activeBrandMeta = useMemo(
+    () => ALL_BRANDS.find((b) => b.id === activeBrand) ?? ALL_BRANDS[0]!,
+    [activeBrand],
+  );
+  const activeBrandCount = countOfBrand(activeBrandMeta);
+
+  const filteredGroups = useMemo(() => {
+    const q = brandQuery.trim().toLowerCase();
+    if (!q) return BRAND_GROUPS;
+    return BRAND_GROUPS.map((g) => ({
+      ...g,
+      items: g.items.filter(
+        (b) =>
+          b.label.toLowerCase().includes(q) ||
+          b.id.toLowerCase().includes(q) ||
+          (b.keywords?.toLowerCase().includes(q) ?? false),
+      ),
+    })).filter((g) => g.items.length > 0);
+  }, [brandQuery]);
+
+  function toggleRail() {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(RAIL_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }
+
+  function toggleGroup(id: BrandGroupId) {
+    setGroupOpen((prev) => ({ ...prev, [id]: !prev[id] }));
+  }
+
+  function goBrand(b: BrandTabMeta) {
+    if (b.platform === "cursor") {
+      onGo(go("accounts"));
+    } else if (b.platform === "provider") {
+      onGo(go("accounts", { platform: "provider", category: b.category }));
+    } else {
+      onGo(go("accounts", { platform: b.platform }));
+    }
+  }
 
   return (
     <div className="acct-page">
-      <div className="page-head acct-head">
-        <div className="acct-tabs-row">
-          <Tabs<AccountPlatform>
-            value={platform}
-            label="账号平台"
-            items={visiblePlatforms.map((p) => {
-              const n = counts[p.id];
-              return { value: p.id, label: p.label, count: n && n > 0 ? n : null };
-            })}
-            onChange={(id) => onGo(go("accounts", { platform: id === "cursor" ? undefined : id }))}
-          />
-          {collapsedPlatforms.length > 0 ? (
-            <>
-              <span className="ti-tabs-sep" aria-hidden />
+      <div className="acct-shell">
+        {!railCollapsed ? (
+          <aside className="acct-brand-rail" aria-label="账号品牌导航">
+            <div className="acct-rail-search">
+              <Icon name="search" size={12} className="acct-rail-search-ico" />
+              <input
+                type="text"
+                className="acct-rail-search-input"
+                value={brandQuery}
+                onChange={(e) => setBrandQuery(e.target.value)}
+                placeholder="搜索品牌…"
+                aria-label="搜索品牌"
+                spellCheck={false}
+              />
+              {brandQuery ? (
+                <button
+                  type="button"
+                  className="acct-rail-search-clear"
+                  aria-label="清空品牌搜索"
+                  onClick={() => setBrandQuery("")}
+                >
+                  <Icon name="close" size={11} />
+                </button>
+              ) : null}
+            </div>
+            <div className="acct-rail-groups">
+              {filteredGroups.length === 0 ? (
+                <div className="acct-rail-empty">无匹配品牌</div>
+              ) : (
+                filteredGroups.map((group) => {
+                  const isOpen = brandQuery.trim() !== "" || groupOpen[group.id];
+                  const groupTotal = group.items.reduce((sum, b) => sum + countOfBrand(b), 0);
+                  return (
+                    <div key={group.id} className="acct-rail-group">
+                      <button
+                        type="button"
+                        className="acct-rail-group-hd"
+                        aria-expanded={isOpen}
+                        onClick={() => toggleGroup(group.id)}
+                      >
+                        <Icon
+                          name="chevron"
+                          size={10}
+                          className={`acct-rail-chev${isOpen ? " is-open" : ""}`}
+                        />
+                        <span className="acct-rail-group-title">{group.label}</span>
+                        {groupTotal > 0 ? (
+                          <span className="acct-rail-group-n">{groupTotal}</span>
+                        ) : null}
+                      </button>
+                      {isOpen ? (
+                        <div className="acct-rail-list" role="tablist" aria-label={group.label}>
+                          {group.items.map((b) => {
+                            const n = countOfBrand(b);
+                            const isActive = b.id === activeBrand;
+                            const kaKey = (
+                              b.category && b.category !== "presets" ? b.category : b.platform
+                            ).toLowerCase();
+                            const circuitOpen = openCircuitPlatforms.has(kaKey);
+                            return (
+                              <button
+                                key={b.id}
+                                type="button"
+                                role="tab"
+                                aria-selected={isActive}
+                                className={`acct-rail-item${isActive ? " is-active" : ""}`}
+                                onClick={() => goBrand(b)}
+                              >
+                                <span className="acct-rail-logo">
+                                  <ChannelLogo id={b.logoId} size={15} />
+                                </span>
+                                <span className="acct-rail-label truncate" title={b.label}>
+                                  {b.label}
+                                </span>
+                                {circuitOpen || n > 0 ? (
+                                  <span className="acct-rail-meta">
+                                    {circuitOpen ? (
+                                      <span
+                                        className="acct-rail-circuit-dot"
+                                        title="保活已熔断"
+                                        aria-label="保活已熔断"
+                                      />
+                                    ) : (
+                                      <span className="acct-rail-dot" aria-hidden />
+                                    )}
+                                    {n > 0 ? <span className="acct-rail-count">{n}</span> : null}
+                                  </span>
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        ) : null}
+
+        <div className="acct-main-pane">
+          <div className="page-head acct-head">
+            <div className="acct-head-brand">
               <button
-                ref={moreBtn}
                 type="button"
-                className={`ti-tab acct-more-tab${moreOpen ? " is-open" : ""}`}
-                aria-haspopup="menu"
-                aria-expanded={moreOpen}
-                onClick={() => setMoreOpen((v) => !v)}
+                className="ti-key is-icon is-quiet acct-rail-toggle"
+                aria-expanded={!railCollapsed}
+                aria-label={railCollapsed ? "展开品牌导航栏" : "收起品牌导航栏"}
+                data-tip={railCollapsed ? "展开品牌栏" : "收起品牌栏"}
+                onClick={toggleRail}
               >
-                <span>其他平台</span>
-                <span className="ti-tab-n">{collapsedPlatforms.length}</span>
-                <Icon name="chevron" size={11} className="acct-more-chev" />
+                <Icon name="list" size={14} />
               </button>
-              <Popover
-                anchor={moreBtn}
-                open={moreOpen}
-                onClose={() => setMoreOpen(false)}
-                align="start"
-                width={200}
-                role="menu"
-                label="其他平台"
+              <span className="acct-active-logo">
+                <ChannelLogo id={activeBrandMeta.logoId} size={18} />
+              </span>
+              <span className="acct-active-title truncate">{activeBrandMeta.label}</span>
+              {activeBrandCount > 0 ? (
+                <span className="acct-active-count">{activeBrandCount}</span>
+              ) : null}
+            </div>
+            <div className="acct-head-actions">
+              <button
+                type="button"
+                className={`ti-key acct-bundle-btn acct-shield-pill${
+                  (kaStatus?.openCircuitCount ?? 0) > 0
+                    ? " is-bad"
+                    : kaStatus?.enabled
+                      ? " is-ok"
+                      : " is-quiet"
+                }`}
+                title="全渠道个性化后台保活守护与每日签到：临期静默续期、滑动心跳、自动签到领奖、免打扰时段与自动熔断保护"
+                onClick={() => setKeepaliveOpen(true)}
               >
-                <div className="acct-menu">
-                  {collapsedPlatforms.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      role="menuitem"
-                      className="acct-menu-item acct-platform-opt"
-                      onClick={() => {
-                        setMoreOpen(false);
-                        onGo(go("accounts", { platform: p.id === "cursor" ? undefined : p.id }));
-                      }}
-                    >
-                      <span className="acct-menu-ico">
-                        <ChannelLogo id={p.id} size={14} />
-                      </span>
-                      <span className="acct-menu-text">
-                        <span className="truncate">{p.label}</span>
-                      </span>
-                    </button>
-                  ))}
+                {kaStatus?.sweeping ? (
+                  <Spinner />
+                ) : (
+                  <Icon
+                    name={(kaStatus?.openCircuitCount ?? 0) > 0 ? "alert" : "shield"}
+                    size={13}
+                  />
+                )}
+                <span>
+                  {kaStatus?.sweeping
+                    ? "保活巡检中…"
+                    : (kaStatus?.openCircuitCount ?? 0) > 0
+                      ? `保活 · ${kaStatus!.openCircuitCount} 熔断`
+                      : kaStatus?.enabled
+                        ? (kaStatus.todayCheckinsDone ?? 0) > 0
+                          ? `保活守护 · 已签 ${kaStatus.todayCheckinsDone}`
+                          : "保活守护中"
+                        : "保活已暂停"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`ti-key acct-bundle-btn acct-shield-pill${
+                  shield.strictOn
+                    ? shield.unboundCount > 0
+                      ? " is-warn"
+                      : " is-ok"
+                    : " is-quiet"
+                }`}
+                title="管理代理节点池、强隔离策略、账号固定出口线路与出口 IP 风控体检"
+                onClick={() => setProxyNodesOpen(true)}
+              >
+                <Icon name={shield.strictOn ? "shield" : "gateway"} size={13} />
+                <span>
+                  {shield.strictOn
+                    ? shield.unboundCount > 0
+                      ? `强隔离 · ${shield.unboundCount} 号未绑线路`
+                      : "强隔离已保护"
+                    : "线路与体检"}
+                </span>
+                {!shield.strictOn && shield.hasBindings ? (
+                  <span className="acct-shield-dot" aria-hidden />
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="ti-key is-quiet acct-bundle-btn"
+                title="本机收割雷达、离线防封号 JSON 导入与跨平台导出"
+                onClick={() => setBundleOpen(true)}
+              >
+                <Icon name="export" size={13} />
+                <span>导入 / 导出</span>
+              </button>
+              <button
+                type="button"
+                className="ti-key is-icon acct-mask tip-end"
+                aria-pressed={masked}
+                data-tip={masked ? "显示邮箱" : "隐藏邮箱"}
+                aria-label={masked ? "显示邮箱" : "隐藏邮箱"}
+                onClick={() => setMasked(!masked)}
+              >
+                <Icon name={masked ? "eyeOff" : "eye"} size={15} />
+              </button>
+            </div>
+          </div>
+
+          <div key={bundleSeq}>
+            {platform === "chatgpt" ? (
+              <ChatGptAccounts />
+            ) : platform === "kiro" ? (
+              <KiroAccounts onGo={onGo} />
+            ) : platform === "zcode" ? (
+              <ZcodeAccounts onGo={onGo} />
+            ) : platform === "qoder" ? (
+              <QoderAccounts onGo={onGo} />
+            ) : platform === "claude" ? (
+              <ClaudeAccounts onGo={onGo} />
+            ) : platform === "antigravity" ? (
+              <AntigravityAccounts tabs={null} onGo={onGo} />
+            ) : platform === "provider" ? (
+              <ProviderAccounts initialCategory={providerCategory ?? "presets"} onGo={onGo} />
+            ) : (
+              <>
+                <div className="acct-cursor-subbar">
+                  <Segmented<CursorSubTab>
+                    label="Cursor 账号与工具"
+                    value={cursorSub}
+                    onChange={(next) =>
+                      onGo(
+                        go("accounts", {
+                          platform: "cursor",
+                          accountTab: next === "library" ? undefined : next,
+                        }),
+                      )
+                    }
+                    items={[
+                      { value: "library", label: "账号库" },
+                      { value: "switcher", label: "IDE 切号" },
+                      { value: "panel", label: "API 注入" },
+                    ]}
+                  />
+                  <span className="acct-cursor-subhint">
+                    {cursorSub === "library"
+                      ? "管理 Cursor / Grok Bot 同号一体凭证与额度"
+                      : cursorSub === "switcher"
+                        ? "热切 / 冷切本机 Cursor IDE 登录态与机器码"
+                        : "管理 CRSR 本地计费补丁与一键无损回退"}
+                  </span>
                 </div>
-              </Popover>
-            </>
-          ) : null}
+                {cursorSub === "switcher" ? (
+                  <SwitcherPage route={route} onGo={onGo} embedded />
+                ) : cursorSub === "panel" ? (
+                  <CursorPanelPage route={route} onGo={onGo} embedded />
+                ) : (
+                  <CursorAccounts onGo={onGo} />
+                )}
+              </>
+            )}
+          </div>
         </div>
-        <button
-          type="button"
-          className="ti-key is-quiet acct-bundle-btn"
-          title="管理代理节点池并为各平台账号绑定或一键均衡分配出口节点"
-          onClick={() => setProxyNodesOpen(true)}
-        >
-          <Icon name="gateway" size={13} />
-          <span>节点分配</span>
-        </button>
-        <button
-          type="button"
-          className="ti-key is-quiet acct-bundle-btn"
-          title="统一 JSON 导入 / 导出（兼容 sub2api / CLIProxyAPI / auth.json）"
-          onClick={() => setBundleOpen(true)}
-        >
-          <Icon name="export" size={13} />
-          <span>JSON 导入 / 导出</span>
-        </button>
-        <button
-          type="button"
-          className="ti-key is-icon acct-mask tip-end"
-          aria-pressed={masked}
-          data-tip={masked ? "显示邮箱" : "隐藏邮箱"}
-          aria-label={masked ? "显示邮箱" : "隐藏邮箱"}
-          onClick={() => setMasked(!masked)}
-        >
-          <Icon name={masked ? "eyeOff" : "eye"} size={15} />
-        </button>
       </div>
-      <div key={bundleSeq}>
-      {platform === "chatgpt" ? (
-        <ChatGptAccounts tabs={tabs} />
-      ) : platform === "grok" ? (
-        <GrokAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "kiro" ? (
-        <KiroAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "zcode" ? (
-        <ZcodeAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "qoder" ? (
-        <QoderAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "claude" ? (
-        <ClaudeAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "antigravity" ? (
-        <AntigravityAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "gemini-web" ? (
-        <GeminiWebAccounts tabs={tabs} onGo={onGo} />
-      ) : platform === "provider" ? (
-        <ProviderAccounts tabs={tabs} onGo={onGo} />
-      ) : (
-        <CursorAccounts tabs={tabs} onGo={onGo} />
-      )}
-      </div>
+
+      {keepaliveOpen ? (
+        <KeepaliveModal
+          initialChannel={activePlatformId}
+          onClose={() => setKeepaliveOpen(false)}
+          onUpdated={(st) => setKaStatus(st)}
+        />
+      ) : null}
       {bundleOpen ? (
         <BundleModal
-          currentPlatform={platform}
+          currentPlatform={activePlatformId}
+          initialTab="import"
           onClose={() => setBundleOpen(false)}
           onImported={() => setBundleSeq((n) => n + 1)}
         />
       ) : null}
       {proxyNodesOpen ? (
         <ProxyNodesModal
-          currentPlatform={platform}
+          currentPlatform={activePlatformId}
           onClose={() => setProxyNodesOpen(false)}
         />
       ) : null}
@@ -282,7 +594,7 @@ type StatusValue = AvailFilter | "archived";
  */
 const CARD_HEIGHT = 235;
 
-function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
+function CursorAccounts({ onGo }: { onGo: (r: Route) => void }) {
   // 打码是全应用一份开关（页头右上角那枚眼睛），这里只读。
   const [masked] = useEmailMask();
   const [list, setList] = useState<Account[]>(() => cachedCursorAccounts ?? []);
@@ -377,12 +689,7 @@ function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void })
   const [authorizing, setAuthorizing] = useState<Account | null>(null);
   /** 切号池 / 网关号池的名单：卡片末行那几枚「所在池」小标靠它。 */
   const pools = usePools();
-  /**
-   * Grok Bot 客户端登着谁（只读缓存 / 凭证文件里的 email，不弹钥匙串）。它登的是 Cursor 账号——
-   * 不在库里就给一键收进来，refresh token 和 OAuth 拿到的是同一种东西。
-   */
-  const [grok, setGrok] = useState<GrokBotStatus | null>(null);
-  const [importingGrok, setImportingGrok] = useState(false);
+  const risk = useAccountRiskMap();
 
   const reload = useCallback(async () => {
     try {
@@ -406,34 +713,8 @@ function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void })
     } catch {
       setInCursor(null);
     }
-    try {
-      setGrok(await grokbot.status());
-    } catch {
-      setGrok(null);
-    }
     await pools.reload();
   }, [pools.reload]);
-
-  /** Grok Bot 登着、库里却没有的那个号（email 已知时才判断得出来）。 */
-  const grokMissing = useMemo(() => {
-    const email = grok?.activeEmail?.toLowerCase();
-    if (!email || !grok?.app.installed) return null;
-    return list.some((a) => a.email.toLowerCase() === email) ? null : email;
-  }, [grok, list]);
-
-  async function importFromGrok() {
-    setImportingGrok(true);
-    try {
-      const a = await grokbot.importActiveAccount();
-      await reload();
-      accountsChanged();
-      toast.ok(`已把 Grok Bot 登着的 ${shownEmail(a.email, masked)} 收进账号库`);
-    } catch (err) {
-      toast.error("没能收进账号库", { detail: err });
-    } finally {
-      setImportingGrok(false);
-    }
-  }
 
   useEffect(() => {
     void reload();
@@ -1173,46 +1454,28 @@ function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void })
       ) : null}
 
       <ErrorNote error={error} onRetry={() => void reload()} />
-      {exported || grokMissing ? (
+      {exported ? (
         <div className="cur-notes">
-          {exported ? (
-            <Banner
-              tone="warn"
-              title={`已导出 ${exported.count} 个账号，文件里是明文凭证`}
-              hint={
-                <>
-                  <span className="cur-export-path mono selectable">{exported.path}</span>
-                  含 refresh_token 和密码，只有你这个用户能读。用完删掉，或放进密码管理器。
-                </>
-              }
-              action={
-                <span className="row" style={{ gap: 6 }}>
-                  <button type="button" className="btn btn-sm" onClick={() => void revealExport(exported.path)}>
-                    显示文件
-                  </button>
-                  <button type="button" className="btn btn-sm btn-quiet" onClick={() => setExported(null)}>
-                    知道了
-                  </button>
-                </span>
-              }
-            />
-          ) : null}
-          {grokMissing ? (
-            <Banner
-              title={
-                <>
-                  Grok Bot 登着 <span className="mono">{shownEmail(grokMissing, masked)}</span>，账号库里还没有它
-                </>
-              }
-              hint="收进来后能查用量、切号、进切号池和网关号池。"
-              action={
-                <button type="button" className="btn btn-sm" disabled={importingGrok} onClick={() => void importFromGrok()}>
-                  {importingGrok ? <Spinner /> : null}
-                  收进账号库
+          <Banner
+            tone="warn"
+            title={`已导出 ${exported.count} 个账号，文件里是明文凭证`}
+            hint={
+              <>
+                <span className="cur-export-path mono selectable">{exported.path}</span>
+                含 refresh_token 和密码，只有你这个用户能读。用完删掉，或放进密码管理器。
+              </>
+            }
+            action={
+              <span className="row" style={{ gap: 6 }}>
+                <button type="button" className="btn btn-sm" onClick={() => void revealExport(exported.path)}>
+                  显示文件
                 </button>
-              }
-            />
-          ) : null}
+                <button type="button" className="btn btn-sm btn-quiet" onClick={() => setExported(null)}>
+                  知道了
+                </button>
+              </span>
+            }
+          />
         </div>
       ) : null}
 
@@ -1262,6 +1525,9 @@ function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void })
                 highlighted={selecting ? picked : a.id === openId}
                 current={usingCursor}
                 onOpen={selecting ? () => toggleSelect(a.id) : () => setOpenId(a.id)}
+                riskBadge={
+                  <AccountRiskBadges {...risk.getRiskInfo("cursor", a.id, a.email)} />
+                }
                 chips={
                   <span className="acct-chips" aria-label="所在池">
                     {/* 批量查找把两堆混在一列里了，归档的那几个得标出来。 */}

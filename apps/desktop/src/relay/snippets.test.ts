@@ -181,7 +181,7 @@ describe("OpenCode / Grok CLI / Pi", () => {
     expect(json.provider.openai).toBeUndefined();
     expect(json.provider.nexus).toEqual({
       npm: "@ai-sdk/openai-compatible",
-      name: "Nexus",
+      name: "AetherHub",
       options: {
         baseURL: "https://relay.example.com/v1",
         apiKey: "nx-1",

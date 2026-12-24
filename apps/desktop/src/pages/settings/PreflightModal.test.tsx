@@ -37,9 +37,9 @@ function pendingReport(status: "unknown" | "denied" = "unknown"): PermReport {
       {
         id: "cursor_app",
         title: "修改 Cursor 安装",
-        usedBy: "Sand 补丁",
+        usedBy: "CRSR 补丁",
         status,
-        detail: status === "denied" ? "在系统设置 → 隐私与安全性 → App 管理 里允许 Nexus。" : "还没申请过。",
+        detail: status === "denied" ? "在系统设置 → 隐私与安全性 → App 管理 里允许 AetherHub。" : "还没申请过。",
         canRequest: true,
         settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
         required: false,

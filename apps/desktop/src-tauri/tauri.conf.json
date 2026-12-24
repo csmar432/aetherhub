@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AetherHub",
-  "version": "0.11.2",
+  "version": "0.12.0",
   "identifier": "com.aetherhub.app",
   "build": {
     "beforeDevCommand": "npm run dev:vite",
@@ -27,8 +27,8 @@
       "csp": {
         "default-src": "'self'",
         "style-src": "'self' 'unsafe-inline'",
-        "img-src": "'self' asset: data: nexus-image: http://nexus-image.localhost",
-        "connect-src": "'self' ipc: http://ipc.localhost https://nexus.roviix.com http://127.0.0.1:* http://localhost:*",
+        "img-src": "'self' asset: data: aetherhub-image: http://aetherhub-image.localhost",
+        "connect-src": "'self' ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:*",
         "frame-src": "blob:",
         "object-src": "'none'"
       },
@@ -50,7 +50,7 @@
     "copyright": "© 2026 AetherHub",
     "category": "DeveloperTool",
     "shortDescription": "灵枢网关 · 多厂商统一 AI 路由与号池中枢",
-    "longDescription": "将 Cursor / ChatGPT / Grok / Grok Bot 反代 / WorkBuddy / 豆包 / Kiro 等多厂商号池聚合成统一单 Key 本地 AI 网关，支持同名模型优先级路由与跨通道自动容灾。",
+    "longDescription": "将 Cursor、ChatGPT/Codex、Antigravity、Claude、Kiro、Qoder、ZCode 及 WorkBuddy/CodeBuddy、豆包、Trae、华为 CodeArts、Loomy、QuWork、商汤小浣熊、美团 CatPaw、Kimi Code、Amazon Quick 等 17 大通道与自定义 API 聚合成统一单 Key 本地 AI 网关，支持同名模型优先级容灾、Clash 多端口节点分级分配、实时配额签到账本与多账号隔离。",
     "macOS": {
       "minimumSystemVersion": "10.15"
     },
@@ -68,7 +68,7 @@
   "plugins": {
     "deep-link": {
       "desktop": {
-        "schemes": ["nexus", "kiro"]
+        "schemes": ["aetherhub", "kiro"]
       }
     },
     "updater": {

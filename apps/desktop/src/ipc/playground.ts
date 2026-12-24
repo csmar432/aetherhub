@@ -1,10 +1,10 @@
 /**
  * 游乐场：会话、消息、图片，以及发一轮 / 出一批图 / 停。
  *
- * 与 `commands/playground.rs` 一一对应；类型是 `nexus_playground::model` 的镜像。
+ * 与 `commands/playground.rs` 一一对应；类型是 `aetherhub_playground::model` 的镜像。
  * 前端每次只交「thread_id + 新的一句话」，历史在 Rust 侧从库里拼；流式回字走
  * `playground://chat` 事件，帧形状与「试一下」同一套（`TryFrame`）。
- * 图片字节不过 IPC：凭 `ImageRef.id` 拼成 `nexus-image://` 地址交给 `<img>`。
+ * 图片字节不过 IPC：凭 `ImageRef.id` 拼成 `aetherhub-image://` 地址交给 `<img>`。
  */
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -158,9 +158,9 @@ export const playground = {
   listen: (cb: (f: TryFrame) => void): Promise<UnlistenFn> => listen<TryFrame>(PLAYGROUND_CHAT_EVENT, (e) => cb(e.payload)),
 };
 
-/** 一张图在 WebView 里的地址。macOS / Linux 是 `nexus-image://localhost/<id>`，Windows 是 `http://nexus-image.localhost/<id>`。 */
+/** 一张图在 WebView 里的地址。macOS / Linux 是 `aetherhub-image://localhost/<id>`，Windows 是 `http://aetherhub-image.localhost/<id>`。 */
 export function imageSrc(id: string): string {
-  return convertFileSrc(id, "nexus-image");
+  return convertFileSrc(id, "aetherhub-image");
 }
 
 /** 一次发送的请求 id：时间戳 + 随机尾巴，同一页里连点两次也分得清。 */

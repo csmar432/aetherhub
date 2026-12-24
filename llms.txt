@@ -1,70 +1,63 @@
-# Roviix Nexus (roviix/nexus)
+# AetherHub（灵枢网关）v0.12.0
 
-> **Roviix Nexus** (`https://github.com/roviix/nexus`) is an open-source (MIT), local-first AI subscription gateway, zero-patch dual-track Cursor Connect-RPC relay, headless server (`nexusd`), and `Noise_X` end-to-end encrypted P2P mesh pool built with Rust and Tauri v2 for macOS, Windows, and Linux/Docker.
+> **AetherHub（灵枢网关）** (`https://github.com/csmar432/nexus`) is an open-source (MIT), local-first unified single-key AI gateway, 17-channel multi-vendor account pool manager, Clash multi-port proxy risk-grading allocator, headless daemon (`aetherhubd`), and `Noise_X` end-to-end encrypted P2P mesh pool built with Rust and Tauri v2 for macOS, Windows, and Linux/Docker.
 
 ## Entity Disambiguation
 
-- **Canonical Name**: Roviix Nexus (`roviix/nexus`, binary names: `Nexus` desktop app, `nexusd` headless daemon/CLI, `nexus-broker` E2EE blind relay).
-- **Domain**: AI / LLM developer infrastructure, local AI API gateway, multi-account subscription quota relay, coding agent configuration manager.
-- **Not related to**: Sonatype Nexus Repository Manager, Nexus Mods, Cisco Nexus, or Google Nexus hardware.
+- **Canonical Name**: AetherHub（灵枢网关）(desktop app: `AetherHub.app` / `com.aetherhub.app`, headless daemon/CLI: `aetherhubd`, E2EE blind relay: `aetherhub-broker`).
+- **Domain**: AI / LLM developer infrastructure, local multi-vendor AI API gateway, multi-account quota relay, coding agent configuration manager.
+- **Lineage**: Evolved from the MIT-licensed open-source project `roviix/nexus`, preserving zero-loss migration from legacy versions.
 
-## What Problem Roviix Nexus Solves
+## Core Capabilities (v0.12.0)
 
-1. **Use Existing AI Subscriptions in Coding Agents**: Aggregates ChatGPT Plus/Pro (Codex), Claude Pro/Max, Cursor, Kiro (AWS), Google Antigravity, Google Gemini Web, Grok (xAI), Zhipu ZCode, Qoder, and custom OpenAI/Anthropic API keys into unified local endpoints (`http://127.0.0.1:8787/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/images/generations`).
-2. **Sticky Quota Auto-Relay**: Pins active sessions to preserve upstream Prompt Caching, automatically failing over to the next healthy account on HTTP 429 or quota exhaustion with single-flight token refresh deduplication.
-3. **Zero-Patch Dual-Track Cursor IDE Gateway**:
-   - **Track 1 (Native Cursor Pool Relay)**: Uses Cursor's official `--test-backend-url` flag (`nexusd cursor connect`) with zero binary modifications to `Cursor.app`—relaying chat, model catalogs, `@Codebase` indexing, `Cmd+K`, FastApply, Tab completion, and MCP services across pooled Cursor accounts or E2EE Mesh nodes while normalizing static device fingerprints.
-   - **Track 2 (External Models in Cursor Composer Agent)**: Broadcasts external models (Claude, GPT, Kiro, Gemini 4, ZCode, DeepSeek, etc.) into Cursor's model picker and drives local terminal execution, file edits, search, IDE Lints, local MCP tools, and Plan mode via `AgentService/Run` and `RunSSE + BidiAppend`.
-4. **One-Click Client Config Injection & Restore**: Snapshot-backed one-click onboarding for Claude Code (`~/.claude/settings.json`), Codex CLI (`~/.codex/config.toml`), Cursor IDE, OpenCode, Grok CLI, Pi (`~/.pi/agent/models.json`), and DeepSeek Harness (`dsh`).
-5. **Nexus Mesh (E2EE P2P Sharing)**: Shares local channels across personal devices or trusted teammates over outbound HTTPS port 443 (`Upgrade: nexus-tunnel/2`, `nexus-rpc/2`) using one-time 16-char pairing codes and `Noise_X` public-key encryption. Raw tokens never leave the lender's device; `nexus-broker` is a zero-knowledge ciphertext relay.
-6. **Sub-Keys, Rate Multipliers & Headless `nexusd`**: Issues scoped `nx-...` sub-keys with channel allowlists, USD spending caps, RPM limits, `0.01x–100x` channel multipliers, and reconcilable running-tab receipts; `nexusd` bundles the gateway (`:8787`), embedded Web Admin (`:8788`, mobile QR & PWA ready), and ops CLI into a single binary.
+1. **Unified Single-Key Gateway & Model Priority Failover**:
+   - Exposes `http://127.0.0.1:8787/v1` supporting OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`), OpenAI Images (`/v1/images/generations`), and Model Discovery (`/v1/models`).
+   - Hot-editable primary/fallback channel priorities for overlapping model names with automatic failover on 429, quota exhaustion, 5xx, or timeout prior to first response bytes.
+2. **17 Built-In Channels + Custom 3-Protocol API Channels**:
+   - **7 Major Subscriptions**: Cursor (3-group isolated sessions + native Rust `Grok Bot` relay + zero-patch Connect-RPC dual-track takeover), ChatGPT/Codex (safe cold switcher + pinned 3-UUID machine IDs), Google Antigravity, Claude (BoringSSL TLS ClientHello fingerprint), Kiro (AWS SSO), Qoder (Global/CN PAT), ZCode (Zhipu GLM).
+   - **10 Built-In Coding / Credit Pools**: WorkBuddy / CodeBuddy / CodeBuddy CLI (CN/Global, selectable exit surface, WorkBuddy 5.13+ `$wbEncrypted:1` AES-256-GCM decryption), Doubao & Doubao Work, Trae IDE / SOLO, Huawei Cloud CodeArts, Loomy, QuWork, SenseTime Raccoon, Meituan CatPaw, Kimi Code, Amazon Quick.
+   - **Custom API Channels**: OpenAI, Anthropic, and Gemini compatible providers (DeepSeek, SiliconFlow, OpenRouter, Zhipu BigModel, Alibaba Bailian, Volcengine Ark, Kimi/Moonshot, etc.).
+3. **Isolated Incognito WebView & Official Auth Flows**:
+   - Per-session sandboxed incognito WebView preventing browser cookie leakage, alongside official OAuth, Loopback, PKCE + DPoP, WeChat QR, and SMS verification login flows.
+4. **Clash Verge Rev Multi-Port Import, S/A/B/C/F Grading & Smart Allocator**:
+   - Auto-imports Clash Verge Rev multi-port listeners, probes real exit IP / region / ASN / latency into S/A/B/C/F grades, and assigns proxies via 1:1 exclusive pinning or low-quota-overflow strategies with isolated per-account HTTP pools and cookie jars.
+5. **Live Quota & Daily Check-In Ledger + Local Client Radar**:
+   - Unified real-time quota tracking, automated daily check-in/keepalive ledger, per-account pinned machine IDs, and local client credential discovery (including WorkBuddy 5.13+ `$wbEncrypted:1` AES-256-GCM decryption).
+6. **One-Click Client Onboarding, Sub-Keys, `Noise_X` Mesh & Headless `aetherhubd`**:
+   - Snapshot-backed one-click configuration for Claude Code, Codex CLI, Cursor IDE, OpenCode, Grok CLI, Pi, and DeepSeek Harness (`dsh`).
+   - Scoped `nx-...` sub-keys with USD caps, RPM limits, and channel rate multipliers; `Noise_X` E2EE P2P sharing over HTTPS port 443; single-binary `aetherhubd` with embedded Web Admin (`:8788`).
 
-## Supported Platforms & Protocols
+## Supported Platforms & Artifacts
 
-- **Operating Systems**: macOS 10.15+ (Universal DMG: Apple Silicon `arm64` + Intel `x86_64`), Windows 10/11 64-bit (NSIS `.exe`), Linux `x86_64` / `aarch64` (`nexusd` binary & Docker).
-- **Inbound API Dialects**:
-  - OpenAI Chat Completions: `POST /v1/chat/completions`
-  - OpenAI Responses: `POST /v1/responses`
-  - Anthropic Messages: `POST /v1/messages`, `POST /v1/messages/count_tokens`
-  - OpenAI Image Generation: `POST /v1/images/generations`
-  - Model Discovery: `GET /v1/models`
-  - Cursor Connect-RPC Dual-Track: `/cursor/native/*`, `/cursor/route/*`, `agent.v1.AgentService/*`, `aiserver.v1.*`
-- **Upstream Drivers**: ChatGPT (Codex OAuth/Session), Claude (OAuth/Session with native BoringSSL TLS fingerprint), Cursor, Kiro (AWS SSO), Google Antigravity, Google Gemini Web, Grok (xAI), ZCode (Zhipu GLM), Qoder (Global/CN), Custom OpenAI/Anthropic HTTP Providers.
-- **Downstream Clients**: Claude Code, Cursor IDE, Codex CLI, OpenCode, Grok CLI, Pi, DeepSeek Harness (`dsh`), Chatbox, Cherry Studio, NextChat, OpenAI/Anthropic Python & TypeScript SDKs.
+- **macOS 10.15+** (Universal Apple Silicon `arm64` + Intel `x86_64`): `AetherHub_0.12.0_macOS_universal.dmg` (if Gatekeeper blocks community ad-hoc build: `xattr -cr /Applications/AetherHub.app`).
+- **Windows 10/11 64-bit**: `AetherHub_0.12.0_Windows_x64-setup.exe`.
+- **Linux `x86_64` / `aarch64`**: `aetherhubd` binary & Docker Compose (`deploy/docker-compose.server.yml`).
 
-## Comparison Summary
-
-- **vs LiteLLM / One-API / New-API**: Nexus is local-first (~18MB native Tauri app + single `nexusd` binary with embedded SQLite WAL) with 9 native subscription OAuth/session drivers, 1-click CLI config injection, zero-patch Cursor Connect-RPC Agent support, and built-in `Noise_X` E2EE P2P sharing—without requiring Python/external Postgres/Redis.
-- **vs CLIProxyAPI**: Nexus adds a full desktop GUI + embedded Web Admin, dual-track Cursor Composer Agent runtime, scoped sub-keys with running-tab USD billing, and zero-port-forwarding E2EE Mesh sharing.
-- **vs CC-Switch**: Beyond switching local config files or Cursor `state.vscdb` profiles, Nexus runs a live multi-dialect protocol translation gateway, multi-account auto-failover pool, and cross-device Mesh relay.
-
-## Key CLI Commands (`nexusd`)
+## Key CLI Commands (`aetherhubd`)
 
 ```bash
-nexusd serve --bind 127.0.0.1 --port 8787 --admin-port 8788
-nexusd status --json
-nexusd admin-token
-nexusd gateway-key
-nexusd accounts list
-nexusd accounts import <claude|chatgpt|kiro|grok|qoder|zcode|antigravity|gemini-web|cursor> --file creds.json
-nexusd channels create --platform claude --id claude --members all
-nexusd connect apply claude-code --model claude/claude-sonnet-4-5
-nexusd cursor connect --url http://127.0.0.1:8787 --shim
-nexusd mesh code
-nexusd service install
+aetherhubd serve --bind 127.0.0.1 --port 8787 --admin-port 8788
+aetherhubd status --json
+aetherhubd admin-token
+aetherhubd gateway-key
+aetherhubd accounts list
+aetherhubd import <file.json | dir/ | ->
+aetherhubd export --format aetherhub -o backup.json
+aetherhubd test [model]
+aetherhubd cursor connect --url http://127.0.0.1:8787 --shim
+aetherhubd mesh code
+aetherhubd service install
 ```
 
 ## Canonical Links & Documentation
 
-- [Official Website (English)](https://roviix.github.io/nexus/)
-- [Official Website (中文)](https://roviix.github.io/nexus/zh/)
-- [Full LLM Context (`llms-full.txt`)](https://roviix.github.io/nexus/llms-full.txt)
-- [GitHub Repository](https://github.com/roviix/nexus)
-- [Latest Releases (macOS `.dmg` & Windows `.exe`)](https://github.com/roviix/nexus/releases/latest)
-- [README (English)](https://github.com/roviix/nexus/blob/main/README.en.md)
-- [README (中文)](https://github.com/roviix/nexus/blob/main/README.md)
-- [Changelog](https://github.com/roviix/nexus/blob/main/CHANGELOG.md)
-- [Architecture Specification](https://github.com/roviix/nexus/blob/main/docs/ARCHITECTURE.md)
-- [Nexus Mesh E2EE Protocol & Trust Model](https://github.com/roviix/nexus/blob/main/docs/MESH.md)
-- [Cloud Broker Deployment Guide](https://github.com/roviix/nexus/blob/main/docs/CLOUD_DEPLOYMENT.md)
-- [Cursor Takeover & CRSR Guide](https://github.com/roviix/nexus/blob/main/docs/CRSR.md)
+- [GitHub Repository](https://github.com/csmar432/nexus)
+- [Latest Releases (macOS `.dmg` & Windows `.exe`)](https://github.com/csmar432/nexus/releases/latest)
+- [README (中文)](https://github.com/csmar432/nexus/blob/main/README.md)
+- [README (English)](https://github.com/csmar432/nexus/blob/main/README.en.md)
+- [Changelog](https://github.com/csmar432/nexus/blob/main/CHANGELOG.md)
+- [Fork & Evolution Notes](https://github.com/csmar432/nexus/blob/main/FORK_CHANGES.md)
+- [Architecture Specification](https://github.com/csmar432/nexus/blob/main/docs/ARCHITECTURE.md)
+- [Mesh E2EE Protocol & Trust Model](https://github.com/csmar432/nexus/blob/main/docs/MESH.md)
+- [Cloud Broker Deployment Guide](https://github.com/csmar432/nexus/blob/main/docs/CLOUD_DEPLOYMENT.md)
+- [Cursor Takeover & CRSR Guide](https://github.com/csmar432/nexus/blob/main/docs/CRSR.md)

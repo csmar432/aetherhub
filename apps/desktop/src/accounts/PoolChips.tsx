@@ -56,10 +56,10 @@ export function PoolChips({
           className="use-chip"
           title={
             gw === "current"
-              ? "在网关号池里，网关此刻正用它接力"
+              ? "在聚合网关 / Grok Bot 反代号池里（同号一体），网关此刻正用它接力"
               : gw === "skipped"
-                ? "在网关号池里，但此刻拿不到凭证，接力时跳过"
-                : "在网关号池里，额度到线时接力用它"
+                ? "在聚合网关 / Grok Bot 号池里，但此刻拿不到凭证，接力时跳过"
+                : "在聚合网关 / Grok Bot 反代号池里（同号一体），额度到线时接力用它"
           }
         >
           {gw === "current" ? (
@@ -69,7 +69,7 @@ export function PoolChips({
           ) : (
             <Icon name="gateway" size={10} />
           )}
-          网关号池
+          聚合网关 · Bot
         </span>
       ) : null}
       {canAdd ? (
@@ -77,11 +77,11 @@ export function PoolChips({
           type="button"
           className="use-chip is-add"
           disabled={busy}
-          title="放进本地网关的 Cursor 号池，额度到线时接力用它"
+          title="放进本地聚合网关与 Grok Bot 反代号池（同号一体），额度到线时接力用它"
           onClick={() => void enroll()}
         >
           {busy ? <Spinner /> : <Icon name="plus" size={10} />}
-          放进网关号池
+          放进聚合网关
         </button>
       ) : null}
     </>

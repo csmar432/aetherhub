@@ -1,6 +1,6 @@
 /**
  * 游乐场的 fixtures：两个对话会话、一个图片会话，发一句会流式回字，出图会等两秒回两张
- * 占位图。全在内存里，刷新即还原。图片地址走 `convertFileSrc(id, "nexus-image")`，
+ * 占位图。全在内存里，刷新即还原。图片地址走 `convertFileSrc(id, "aetherhub-image")`，
  * 预览里把它换成一张按 id 上色的 SVG。
  */
 import { PLAYGROUND_CHAT_EVENT, type Asset, type ChatAttachment, type ImageRef, type ImageRequest, type Kind, type Message, type Thread, type ThreadDetail, type ThreadSummary } from "../src/ipc/playground";

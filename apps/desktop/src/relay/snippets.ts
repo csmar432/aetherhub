@@ -159,7 +159,7 @@ export function clientEndpoint(ep: Endpoint, client: ClientId): Endpoint {
 
 // ── 各工具的配置 ─────────────────────────────────────────────────────────────
 
-/** 写给 Claude Code 的四个稳定档名。与 Rust `nexus_connect::claude::ALIAS_*` 一致。 */
+/** 写给 Claude Code 的四个稳定档名。与 Rust `aetherhub_connect::claude::ALIAS_*` 一致。 */
 export const CLAUDE_ALIASES = {
   sonnet: "claude-sonnet-4-6",
   opus: "claude-opus-4-8",
@@ -188,7 +188,7 @@ export function roleModel(route: ClientRoute, role: ClaudeRole): string {
 /**
  * Claude Code 接本地网关：四档写稳定档名（网关按档名换成路由里的模型，之后换模型不用再改这份
  * 文件），`*_MODEL_NAME` 写真实模型给菜单显示，`ANTHROPIC_MODEL` 不写（默认档交给 Claude Code）。
- * 与 `nexus-connect` 的 `claude::merge` 是同一份键表。
+ * 与 `aetherhub-connect` 的 `claude::merge` 是同一份键表。
  */
 export function claudeSettings(ep: Endpoint, key: string, route: ClientRoute): string {
   const oneM = (role: ClaudeRole) => (route.context1m && role !== "haiku" ? "[1m]" : "");
@@ -309,7 +309,7 @@ function piLiteral(key: string): string {
 
 /**
  * Pi 的 models.json：加一个自定义供应商 `nexus`（OpenAI Chat 协议），内置的供应商一个不动。
- * 与 Rust `nexus_connect::pi::merge_models` 同一份键表。
+ * 与 Rust `aetherhub_connect::pi::merge_models` 同一份键表。
  */
 export function piModelsJson(ep: Endpoint, key: string, model: string): string {
   model = clientModelId(model);
@@ -354,7 +354,7 @@ function yamlStr(s: string): string {
 /**
  * DeepSeek Harness 的 profile 补丁层（`~/.dsh/profiles/web/cordis.patch.yml`）：`llm-pi-ai` 里加一个
  * OpenAI Chat 协议的自定义供应商，默认模型指过去。口令不在这份文件里，`apiKeyEnv` 只是引用，值在
- * 凭证文件（`dshCredentialsYaml`）。与 Rust `nexus_connect::dsh::merge_patch` 同一份键表。
+ * 凭证文件（`dshCredentialsYaml`）。与 Rust `aetherhub_connect::dsh::merge_patch` 同一份键表。
  */
 export function dshPatchYaml(ep: Endpoint, model: string): string {
   model = yamlStr(clientModelId(model));

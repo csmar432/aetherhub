@@ -1,37 +1,40 @@
 /**
- * 账号 · Grok Build / Kiro / ZCode / Qoder / Claude —— 「号只喂本机网关」的平台共用这一页。
+ * 账号 · Kiro / ZCode / Qoder / Claude —— 「号只喂本机网关」的平台共用这一页。
  * Antigravity 另有一页（多一个本机客户端切号），但列表、卡片、添加弹窗和这里是同一套。
  *
  * 和 ChatGPT 页签同一套心智（号只喂本机网关、凭证不进前端、接力状态来自网关）。列表那一套 ——
- * 工具栏、状态三档、卡片骨架、动作的反馈 —— 写在 `DeviceListParts`，六个平台共用；这里只剩
+ * 工具栏、状态三档、卡片骨架、动作的反馈 —— 写在 `DeviceListParts`，几个平台共用；这里只剩
  * 各平台的说法（`Spec`）、卡片 / 抽屉的分派，和怎么把号弄进来：
  *
- * - Grok / Kiro 走 OIDC **设备码**：浏览器里输入 user_code，没有 Codex 那种
- *   localhost:1455 回调可贴，所以弹窗里最显眼的是那串码而不是「贴地址」。
- *   Kiro 另有 Google / GitHub 社交登录（回调是 `kiro://`，没弹回来时贴地址）。
+ * - Kiro 走 OIDC **设备码**（AWS Builder ID）或 Google / GitHub 社交登录（回调是 `kiro://`，没弹回来时贴地址）。
  * - Claude / Antigravity 走 PKCE：本机回调口在听时同意后自动完成，口被占了再贴回调地址。
  * - ZCode **没有授权登录**：官方客户端登录后把凭证写在本机一个加密 JSON 里，
  *   用户在那边登录一次，这里直接读。`spec.api.loginStart` 缺席就是这个意思，
  *   「授权登录」页签会整个消失。
  * - Qoder 只有「粘贴」：一把 Personal Access Token。
- *
- * Grok Bot（钥匙串里的 grok.com 额度）不是 Grok Build，别混进这一页。
  */
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  accounts as accountsApi,
   antigravity,
   claude,
-  grok,
+  gateway,
   kiro,
   onAntigravityLogin,
   onClaudeLogin,
-  onGrokLogin,
   onKiroLogin,
+  onWebviewLoginUpdate,
   qoder,
   zcode,
 } from "../../ipc/api";
-import type { DeviceAccount, DeviceLoginHandle, DeviceLoginState, GatewayChannelId, GatewayStatus } from "../../ipc/types";
+import type {
+  DailyActionLedgerEntry,
+  DeviceAccount,
+  DeviceLoginHandle,
+  DeviceLoginState,
+  GatewayChannelId,
+  GatewayStatus,
+} from "../../ipc/types";
 import type { Route } from "../../shell/nav";
 import { Banner, CopyButton, Icon, Modal, Spinner } from "../../ui/primitives";
 import { Segmented } from "../../ui/Segmented";
@@ -41,8 +44,6 @@ import { loadAutoPlace, saveAutoPlace } from "./channelPlacement";
 import { ClaudeAccountCard } from "./ClaudeAccountCard";
 import { ClaudeDrawer } from "./ClaudeDrawer";
 import { DeviceList, useDevicePage, type DeviceAdded, type DeviceCardBase } from "./DeviceListParts";
-import { GrokAccountCard } from "./GrokAccountCard";
-import { GrokDrawer } from "./GrokDrawer";
 import { KiroAccountCard } from "./KiroAccountCard";
 import { KiroDrawer } from "./KiroDrawer";
 import { qoderTitle } from "./qoder";
@@ -50,21 +51,38 @@ import { QoderAccountCard } from "./QoderAccountCard";
 import { QoderDrawer } from "./QoderDrawer";
 import { ZcodeAccountCard } from "./ZcodeAccountCard";
 import { ZcodeDrawer } from "./ZcodeDrawer";
+import {
+  applyIsolationBatch,
+  DEFAULT_RISK_PRESELECT,
+  RiskPreselectRow,
+  useAccountRiskMap,
+  type RiskPreselectValue,
+} from "./RiskPreselectRow";
 import "./acct-device.css";
+
+type ImportRiskOpts = { proxyNodeId?: string | null; autoPinMachineId?: boolean };
 
 type DeviceApi = {
   list: () => Promise<DeviceAccount[]>;
   /** 走设备码授权的平台才有。缺席时「授权登录」页签不出现（ZCode）。 */
-  loginStart?: (note?: string) => Promise<DeviceLoginHandle>;
+  loginStart?: (
+    note?: string,
+    opts?: { proxyNodeId?: string | null; openBrowser?: boolean },
+  ) => Promise<DeviceLoginHandle>;
   loginCancel?: (sessionId: string) => Promise<void>;
   /**
-   * 从本机装着的那个客户端导入（Grok CLI / Kiro IDE / ZCode 桌面端）。
+   * 从本机装着的那个客户端导入（Kiro IDE / Claude Code / Antigravity / ZCode 桌面端）。
    *
    * 回值只用来认「一个号都没进来」：进来了哪几个，弹窗在导入前后各读一次列表做差。
    * ZCode 一次能带回好几个号，所以不限定成单个。
    */
-  importLocal?: () => Promise<unknown>;
-  importText: (text: string, note?: string, backend?: string) => Promise<unknown>;
+  importLocal?: (opts?: ImportRiskOpts) => Promise<unknown>;
+  importText: (
+    text: string,
+    note?: string,
+    backend?: string,
+    opts?: ImportRiskOpts,
+  ) => Promise<unknown>;
   remove: (id: string) => Promise<void>;
   setEnabled: (id: string, enabled: boolean) => Promise<DeviceAccount>;
   setNote?: (id: string, note: string | null) => Promise<DeviceAccount>;
@@ -73,14 +91,12 @@ type DeviceApi = {
   /** 有它才有「刷新用量」（ZCode 没有可查的用量）。 */
   refreshQuota?: (id: string) => Promise<DeviceAccount>;
   setMediaOverride?: (id: string, value: boolean | null) => Promise<DeviceAccount>;
-  /** 只有 Grok 有：一把 xAI API Key 也算一个号。 */
-  addApiKey?: (apiKey: string, note?: string) => Promise<DeviceAccount>;
 };
 
 interface Spec {
   id: GatewayChannelId;
   title: string;
-  /** 空态那一句。六个平台同一个句式：「X 都行，凭证只存在这台电脑上，放进通道后……」。 */
+  /** 空态那一句。几个平台同一个句式：「X 都行，凭证只存在这台电脑上，放进通道后……」。 */
   emptyBody: string;
   addSubtitle: string;
   oauthHint: string;
@@ -90,8 +106,6 @@ interface Spec {
   pastePlaceholder: string;
   /** 粘贴时要先选一边（Qoder 国际 / 国内）。没有就不出。 */
   pasteBackends?: { id: string; label: string }[];
-  /** 「API Key」页签的提示；没有就不出这个页签。 */
-  apiKeyHint?: ReactNode;
   labelPrefix: string;
   api: DeviceApi;
   /** 设备码授权的进度事件。和 `api.loginStart` 同进同退。 */
@@ -101,7 +115,10 @@ interface Spec {
    * 口被占了再把地址栏贴回来。和设备码二选一。
    * 返回的地址由弹窗自己打开；取消时调 `api.loginCancel`。
    */
-  prepareOauth?: (note?: string) => Promise<{
+  prepareOauth?: (
+    note?: string,
+    proxyNodeId?: string | null,
+  ) => Promise<{
     authorizeUrl: string;
     loginId?: string;
     callbackListening?: boolean;
@@ -119,33 +136,8 @@ interface Spec {
   callbackExample?: string;
 }
 
-/** 空态那一句的后半截，六个平台一字不差。 */
+/** 空态那一句的后半截，各平台一字不差。 */
 const EMPTY_TAIL = "凭证只存在这台电脑上，放进通道后接入里的客户端就能用它。";
-
-const GROK: Spec = {
-  id: "grok",
-  title: "Grok Build",
-  emptyBody: `Grok Build 订阅号或一把 xAI API Key 都行，${EMPTY_TAIL}`,
-  addSubtitle: "订阅号走 xAI 设备码授权；也可以直接贴一把 xAI API Key。凭证只存在这台电脑上。",
-  oauthHint: "浏览器会打开 xAI 的设备码页。把下面那串码输进去，用 X 账号同意即可——没有回调地址可贴。",
-  waitingHint: "在打开的页面里输入这串码，用 X 账号登录并同意。",
-  cliTab: "从本机 Grok CLI",
-  cliHint: (
-    <>
-      读取本机 <code className="mono">~/.grok/auth.json</code>，也就是 Grok CLI 登录留下的态。文件不动，只把凭证收进 AetherHub。
-    </>
-  ),
-  pastePlaceholder:
-    "四种写法都认：\n· ~/.grok/auth.json 的原文\n· CLIProxyAPI type=xai 的 JSON\n· access_token----refresh_token\n· 一把 xai-… API Key",
-  apiKeyHint: (
-    <>
-      xAI 开发者平台 console.x.ai 上的 API Key，按 Tokens 计费，走 <code className="mono">api.x.ai</code>。和订阅号一样放进通道就能用；生图 / 生视频对它一律放行，按你的余额扣。
-    </>
-  ),
-  labelPrefix: "grok",
-  api: grok,
-  listen: onGrokLogin,
-};
 
 const KIRO: Spec = {
   id: "kiro",
@@ -154,8 +146,8 @@ const KIRO: Spec = {
   // 副标题说「能从哪进来」，渠道下面那行说「哪个渠道对应哪种订阅」，这一句只说「点了之后会发生什么」。
   addSubtitle: "用 Google、GitHub 或 AWS Builder ID 登录，也可以导入本机 Kiro IDE 的登录态。凭证只存在这台电脑上。",
   oauthHint:
-    "浏览器会打开登录页。Google / GitHub 登录完，浏览器问要不要打开 AetherHub 时点「打开」就回到这里；AWS Builder ID 要在页面里输入弹窗给的那串码。",
-  waitingHint: "在打开的页面里输入这串码，用 AWS Builder ID 登录并同意。",
+    "GitHub 与 AWS Builder ID 将在内置隔离代理窗口打开（自动拦截 kiro:// 回调并走所选节点）；Google 授权受 Google 安全策略限制，将自动在系统无痕浏览器打开防串号。",
+  waitingHint: "在隔离窗口里输入这串码，用 AWS Builder ID 登录并同意。",
   cliTab: "从本机 Kiro IDE",
   cliHint: (
     <>
@@ -165,7 +157,19 @@ const KIRO: Spec = {
   pastePlaceholder:
     "五种写法都认：\n· kiro://kiro.kiroAgent/authenticate-success?code=… 重定向链接\n· kiro-auth-token.json 的原文\n· sub2api 导出的 accounts JSON\n· CLIProxyAPI 的 JSON\n· access_token----refresh_token",
   labelPrefix: "kiro",
-  api: kiro,
+  api: {
+    list: kiro.list,
+    loginStart: kiro.loginStart,
+    loginCancel: kiro.loginCancel,
+    importLocal: (opts) => kiro.importLocal(opts),
+    importText: (text, note, _backend, opts) => kiro.importText(text, note, opts),
+    refreshQuota: kiro.refreshQuota,
+    remove: kiro.remove,
+    setEnabled: kiro.setEnabled,
+    setNote: kiro.setNote,
+    setCurrent: kiro.setCurrent,
+    resetLane: kiro.resetLane,
+  },
   listen: onKiroLogin,
   oauthProviders: [
     { id: "Google", label: "Google", desc: "Kiro 官网的 Pro+、Pro、Power 等个人付费订阅，本机不用装 Kiro。" },
@@ -192,9 +196,32 @@ const ZCODE: Spec = {
     </>
   ),
   pastePlaceholder:
-    "三种写法都认：\n· 一行 {apiKeyId}.{apiKeySecret}\n· 一整份 credentials.json 的原文\n· 体验套餐的 JWT",
+    "支持多行批量导入或 JSON 数组，每行一条 Key / 备注----Key：\n· 一行 {apiKeyId}.{apiKeySecret}（或 备注----{apiKeyId}.{apiKeySecret}）\n· 多条组成的 JSON 数组 / 一整份 credentials.json 原文\n· 体验套餐的 JWT",
+  pasteBackends: [
+    { id: "zai", label: "Z.AI 国际" },
+    { id: "bigmodel", label: "智谱国内" },
+  ],
   labelPrefix: "zcode",
-  api: zcode,
+  api: {
+    list: zcode.list,
+    importLocal: (opts) => zcode.importLocal(undefined, opts),
+    importText: (text, note, backend, opts) => zcode.importText(text, note, backend, opts),
+    refreshQuota: async (id: string) => {
+      const rep = await gateway.keepaliveRunDailyNow("zcode", "credits_sync", id);
+      const entry = rep.entries.find((e) => e.accountId === id) ?? rep.entries[0];
+      if (rep.failed > 0 || (rep.done === 0 && rep.alreadyDone === 0)) {
+        throw new Error(entry?.summary || "ZCode 额度同步失败");
+      }
+      const refreshed = (await zcode.list()).find((a) => a.id === id);
+      if (refreshed) return refreshed;
+      throw new Error("未找到刷新后的 ZCode 账号");
+    },
+    remove: zcode.remove,
+    setEnabled: zcode.setEnabled,
+    setNote: zcode.setNote,
+    setCurrent: zcode.setCurrent,
+    resetLane: zcode.resetLane,
+  },
   probeLocal: zcode.probeClient,
 };
 
@@ -213,7 +240,17 @@ const QODER: Spec = {
     { id: "cn", label: "国内版" },
   ],
   labelPrefix: "qoder",
-  api: qoder,
+  api: {
+    list: qoder.list,
+    importText: (text, note, backend, opts) =>
+      qoder.importText(text, note, backend, opts?.proxyNodeId, opts?.autoPinMachineId),
+    refreshQuota: qoder.refreshQuota,
+    remove: qoder.remove,
+    setEnabled: qoder.setEnabled,
+    setNote: qoder.setNote,
+    setCurrent: qoder.setCurrent,
+    resetLane: qoder.resetLane,
+  },
 };
 
 const CLAUDE: Spec = {
@@ -222,8 +259,8 @@ const CLAUDE: Spec = {
   emptyBody: `Claude Pro / Max / Team 订阅或一把 Console API Key 都行，${EMPTY_TAIL}`,
   addSubtitle: "Pro / Max 走 Claude 的授权页；也可以导入本机 Claude Code 的凭证、setup-token，或贴一把 Console API Key。",
   oauthHint:
-    "和 claude 登录走同一条路：系统浏览器里用 Claude 账号同意，授权码会回到本机 54545。54545 被占时，把跳转后的地址栏整条贴回来。",
-  waitingHint: "浏览器已打开。同意之后会自动回到这里。",
+    "默认在内置隔离代理窗口打开 Claude 授权页（独立 Cookie + 所选节点），同意后自动捕获回调并入库；也可切换系统无痕浏览器打开。",
+  waitingHint: "隔离授权窗口已打开。同意之后会自动捕获回调并完成入库。",
   cliTab: "从本机 Claude Code",
   cliHint: (
     <>
@@ -236,8 +273,9 @@ const CLAUDE: Spec = {
   api: {
     list: claude.list,
     loginCancel: claude.loginCancel,
-    importLocal: claude.importLocal,
-    importText: claude.importText,
+    importLocal: (opts) => claude.importLocal(undefined, opts),
+    importText: (text, note, _backend, opts) =>
+      claude.importText(text, note, opts?.proxyNodeId, opts?.autoPinMachineId),
     refreshQuota: claude.refreshQuota,
     remove: claude.remove,
     setEnabled: claude.setEnabled,
@@ -245,7 +283,7 @@ const CLAUDE: Spec = {
     setCurrent: claude.setCurrent,
     resetLane: claude.resetLane,
   },
-  prepareOauth: (note) => claude.loginStart(note),
+  prepareOauth: (note, proxyNodeId) => claude.loginStart(note, proxyNodeId),
   listenPkce: onClaudeLogin,
   callbackPort: 54545,
   callbackExample: "http://localhost:54545/callback?code=…&state=…",
@@ -257,10 +295,10 @@ export const ANTIGRAVITY: Spec = {
   id: "antigravity",
   title: "Antigravity",
   emptyBody: `用 Google 账号授权一次就行，${EMPTY_TAIL}`,
-  addSubtitle: "在浏览器里用 Google 账号授权；也可以导入本机 Antigravity 的登录，或贴一段凭证。",
+  addSubtitle: "在系统无痕浏览器用 Google 账号授权（防多号 Cookie 串号）；也可导入本机 Antigravity 登录态或粘贴凭证。",
   oauthHint:
-    "系统浏览器里用 Google 账号同意，授权码会回到本机 51121。51121 被占时，把跳转后的地址栏整条贴回来。",
-  waitingHint: "浏览器已打开。同意之后会自动回到这里。",
+    "因 Google OAuth 禁止内置 WebView 登录（403 disallowed_useragent），将自动通过系统无痕浏览器打开授权页防多号串号；令牌兑换会走下方所选代理节点。",
+  waitingHint: "系统无痕浏览器已打开。用 Google 账号同意后会自动回到这里。",
   cliTab: "从本机 Antigravity",
   cliHint: (
     <>
@@ -268,13 +306,13 @@ export const ANTIGRAVITY: Spec = {
     </>
   ),
   pastePlaceholder:
-    "这几种都认：\n· 授权完成后地址栏里的整段地址，http://localhost:51121/oauth-callback?code=…\n· 以 1// 开头的 Google refresh token 原文\n· 带 refresh_token / access_token 的 JSON",
+    "支持多行批量导入与 JSON 数组（多号池一次导入）：\n· 多行 1//… Google refresh token（每行一条，支持 备注----1//…）\n· 带 refresh_token / access_token 的单个 JSON 或 JSON 数组\n· 授权完成后地址栏里的回调地址 http://localhost:51121/oauth-callback?code=…",
   labelPrefix: "agy",
   api: {
     list: antigravity.list,
     loginCancel: antigravity.loginCancel,
-    importLocal: antigravity.importLocal,
-    importText: antigravity.importText,
+    importLocal: (opts) => antigravity.importLocal(undefined, opts),
+    importText: (text, note, _backend, opts) => antigravity.importText(text, note, opts),
     refreshQuota: antigravity.refreshQuota,
     remove: antigravity.remove,
     setEnabled: antigravity.setEnabled,
@@ -282,30 +320,26 @@ export const ANTIGRAVITY: Spec = {
     setCurrent: antigravity.setCurrent,
     resetLane: antigravity.resetLane,
   },
-  prepareOauth: (note) => antigravity.loginStart(note),
+  prepareOauth: (note, proxyNodeId) => antigravity.loginStart(note, proxyNodeId),
   listenPkce: onAntigravityLogin,
   callbackPort: 51121,
   callbackExample: "http://localhost:51121/oauth-callback?code=…&state=…",
   probeLocal: antigravity.probeLocal,
 };
 
-export function ClaudeAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
+export function ClaudeAccounts({ tabs, onGo }: { tabs?: ReactNode; onGo: (r: Route) => void }) {
   return <DeviceAccounts spec={CLAUDE} tabs={tabs} onGo={onGo} />;
 }
 
-export function QoderAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
+export function QoderAccounts({ tabs, onGo }: { tabs?: ReactNode; onGo: (r: Route) => void }) {
   return <DeviceAccounts spec={QODER} tabs={tabs} onGo={onGo} />;
 }
 
-export function GrokAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
-  return <DeviceAccounts spec={GROK} tabs={tabs} onGo={onGo} />;
-}
-
-export function ZcodeAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
+export function ZcodeAccounts({ tabs, onGo }: { tabs?: ReactNode; onGo: (r: Route) => void }) {
   return <DeviceAccounts spec={ZCODE} tabs={tabs} onGo={onGo} />;
 }
 
-export function KiroAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
+export function KiroAccounts({ tabs, onGo }: { tabs?: ReactNode; onGo: (r: Route) => void }) {
   return <DeviceAccounts spec={KIRO} tabs={tabs} onGo={onGo} />;
 }
 
@@ -330,16 +364,64 @@ function qoderUsageStale(a: DeviceAccount, now = Date.now()): boolean {
   return !Number.isFinite(t) || now - t > 15 * 60_000;
 }
 
-/** 一张卡多高（量过：带末行通道小标的那种）。骨架照它画，加载完不跳。 */
-const CARD_HEIGHT: Record<string, number> = { grok: 186, kiro: 186, zcode: 161, qoder: 186, claude: 186 };
+/** 从 ZCode 账号对象或每日账本中提取实时余额文本。 */
+function zcodeBalanceOf(
+  a: DeviceAccount,
+  ledger: DailyActionLedgerEntry[],
+): { balance: string | null; summary: string | null } {
+  const ext = a as DeviceAccount & {
+    balanceText?: string | null;
+    creditsAfter?: string | number | null;
+    zcodeUsage?: {
+      balanceText?: string | null;
+      balance?: number | string | null;
+      currency?: string | null;
+      remaining?: number | string | null;
+      summary?: string | null;
+    } | null;
+  };
+  if (ext.balanceText?.trim()) return { balance: ext.balanceText.trim(), summary: null };
+  if (ext.creditsAfter != null && String(ext.creditsAfter).trim()) {
+    return { balance: String(ext.creditsAfter).trim(), summary: null };
+  }
+  if (ext.zcodeUsage) {
+    const u = ext.zcodeUsage;
+    if (u.balanceText?.trim()) return { balance: u.balanceText.trim(), summary: u.summary?.trim() ?? null };
+    if (u.balance != null && String(u.balance).trim()) {
+      const sym = u.currency === "USD" ? "$" : u.currency === "CNY" ? "¥" : "";
+      return { balance: `${sym}${u.balance}`, summary: u.summary?.trim() ?? null };
+    }
+    if (u.remaining != null && String(u.remaining).trim()) {
+      return { balance: `剩余 ${u.remaining}`, summary: u.summary?.trim() ?? null };
+    }
+    if (u.summary?.trim()) return { balance: null, summary: u.summary.trim() };
+  }
+  const aid = a.id.trim().toLowerCase();
+  const alabel = (a.label || a.email || "").trim().toLowerCase();
+  const matched = ledger.filter((e) => {
+    const eid = e.accountId.trim().toLowerCase();
+    const el = e.accountLabel.trim().toLowerCase();
+    return eid === aid || (alabel !== "" && (eid === alabel || el === alabel));
+  });
+  for (const e of matched) {
+    const raw = (e as DailyActionLedgerEntry & { creditsAfter?: string | number | null }).creditsAfter;
+    const bal = (raw != null && String(raw).trim() ? String(raw).trim() : null) ?? e.balanceText?.trim() ?? null;
+    if (bal) return { balance: bal, summary: e.summary?.trim() || null };
+  }
+  return { balance: null, summary: matched.find((e) => e.summary?.trim())?.summary?.trim() ?? null };
+}
 
-function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route) => void }) {
+/** 一张卡多高（量过：带末行通道小标的那种）。骨架照它画，加载完不跳。 */
+const CARD_HEIGHT: Record<string, number> = { kiro: 186, zcode: 161, qoder: 186, claude: 186 };
+
+function DeviceAccounts({ spec }: { spec: Spec; tabs?: ReactNode; onGo: (r: Route) => void }) {
   const [kiroActiveId, setKiroActiveId] = useState<string | null>(null);
+  const [zcodeLedger, setZcodeLedger] = useState<DailyActionLedgerEntry[]>([]);
   const page = useDevicePage({
     platform: spec.id,
     title: spec.title,
     list: spec.api.list,
-    // Kiro：本机 IDE 此刻登着哪个号。读的是本机一个小文件，跟着列表一起读、一起轮询也不贵。
+    // Kiro：本机 IDE 此刻登着哪个号；ZCode：同步最新额度账本。
     also:
       spec.id === "kiro"
         ? async () => {
@@ -349,14 +431,22 @@ function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route
               /* 读不到就当 IDE 没登着这里的号，卡上不标。 */
             }
           }
-        : undefined,
+        : spec.id === "zcode"
+          ? async () => {
+              try {
+                setZcodeLedger(await gateway.keepaliveDailyLedger("zcode"));
+              } catch {
+                /* 读不到账本不影响主列表。 */
+              }
+            }
+          : undefined,
     nameOf: (a) => labelOf(a, spec.labelPrefix),
     titleOf: spec.id === "qoder" ? qoderTitle : undefined,
     api: spec.api,
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  /** 添加弹窗。`reauth`：从卡上 / 抽屉里的「授权」打开的。 */
-  const [adding, setAdding] = useState<{ reauth: boolean } | null>(null);
+  /** 添加弹窗。`reauth`：从卡上 / 抽屉里的「授权」打开的；`reauthAccount` 用于预填该号绑定的代理节点。 */
+  const [adding, setAdding] = useState<{ reauth: boolean; reauthAccount?: DeviceAccount | null } | null>(null);
   /** 打开 Qoder 页时，缺快照或超过一刻钟的号静默问一次。每个挂载只问一轮。 */
   const usageWarmed = useRef(false);
   const alive = useRef(true);
@@ -389,10 +479,11 @@ function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route
   }, [accounts, spec.id, spec.api, reload]);
 
   const selected = page.all.find((a) => a.id === selectedId) ?? null;
-  const openAdd = (reauth: boolean) => setAdding({ reauth });
-  const relogin = () => {
+  const openAdd = (reauth: boolean, reauthAccount?: DeviceAccount | null) =>
+    setAdding({ reauth, reauthAccount: reauthAccount ?? null });
+  const relogin = (account?: DeviceAccount | null) => {
     setSelectedId(null);
-    openAdd(true);
+    openAdd(true, account ?? selected);
   };
 
   function card(a: DeviceAccount) {
@@ -404,15 +495,47 @@ function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route
       refreshing: page.refreshing.has(a.id),
       onOpen: () => setSelectedId(a.id),
       onRefresh: spec.api.refreshQuota ? () => void page.refreshOne(a) : undefined,
-      onRelogin: () => openAdd(true),
+      onRelogin: () => openAdd(true, a),
     };
     switch (spec.id) {
-      case "grok":
-        return <GrokAccountCard key={a.id} {...base} prefix={spec.labelPrefix} />;
       case "kiro":
         return <KiroAccountCard key={a.id} {...base} prefix={spec.labelPrefix} isClientActive={kiroActiveId === a.id} />;
-      case "zcode":
-        return <ZcodeAccountCard key={a.id} {...base} prefix={spec.labelPrefix} />;
+      case "zcode": {
+        const zInfo = zcodeBalanceOf(a, zcodeLedger);
+        const zRefreshing = page.refreshing.has(a.id);
+        return (
+          <ZcodeAccountCard
+            key={a.id}
+            {...base}
+            chips={
+              <span className="prov-card-chips">
+                {base.chips}
+                <span
+                  className={`prov-risk-chip${zInfo.balance ? " is-daily" : ""}`}
+                  title={zInfo.summary || (zInfo.balance ? `ZCode 实时余额：${zInfo.balance}` : "点击「刷新额度」查询实时计费余额")}
+                >
+                  {zInfo.balance ? `额度：${zInfo.balance}` : "额度：未检测"}
+                </span>
+                <button
+                  type="button"
+                  className="ti-key is-sm"
+                  style={{ height: 20, padding: "0 7px", fontSize: 10.5, gap: 4 }}
+                  disabled={zRefreshing || !a.enabled}
+                  title={a.enabled ? "刷新该 ZCode 账号的实时计费余额" : "账号已暂停"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void page.refreshOne(a);
+                  }}
+                >
+                  <Icon name="refresh" size={10} className={zRefreshing ? "is-spinning" : undefined} />
+                  <span>{zRefreshing ? "刷新中" : "刷新额度"}</span>
+                </button>
+              </span>
+            }
+            prefix={spec.labelPrefix}
+          />
+        );
+      }
       case "qoder":
         return <QoderAccountCard key={a.id} {...base} />;
       case "claude":
@@ -425,7 +548,11 @@ function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route
   // 抽屉里的动作都交给 `page`（`drawerProps`）：成败各一句 toast，抽屉不再报第二遍。删除只确认一次 ——
   // 抽屉里的两步删除就是确认，不再弹框；删成了才关抽屉，失败时两步删除停在「再试一次」。
   const base = selected
-    ? page.drawerProps(selected, { prefix: spec.labelPrefix, onClose: () => setSelectedId(null), onRelogin: relogin })
+    ? page.drawerProps(selected, {
+        prefix: spec.labelPrefix,
+        onClose: () => setSelectedId(null),
+        onRelogin: () => relogin(selected),
+      })
     : null;
 
   return (
@@ -438,20 +565,26 @@ function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route
         <KiroDrawer {...base} clientActive={kiroActiveId === selected.id} onSwitchedClient={page.reload} />
       ) : null}
 
-      {base && spec.id === "grok" ? <GrokDrawer {...base} onMediaChanged={page.reload} /> : null}
-
       {base && spec.id === "qoder" ? <QoderDrawer {...base} /> : null}
 
       {base && spec.id === "claude" ? <ClaudeDrawer {...base} /> : null}
 
-      {base && spec.id === "zcode" ? <ZcodeDrawer {...base} /> : null}
+      {base && selected && spec.id === "zcode" ? (
+        <ZcodeDrawer
+          {...base}
+          balanceText={zcodeBalanceOf(selected, zcodeLedger).balance}
+          balanceSummary={zcodeBalanceOf(selected, zcodeLedger).summary}
+        />
+      ) : null}
 
       {adding ? (
         <AddModal
+          key={adding.reauthAccount?.id ?? (adding.reauth ? "reauth" : "add")}
           spec={spec}
           status={page.status}
           known={page.all.map((a) => a.id)}
           reauth={adding.reauth}
+          reauthAccount={adding.reauthAccount ?? null}
           onClose={() => setAdding(null)}
           onAdded={async (result) => {
             setAdding(null);
@@ -465,7 +598,7 @@ function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route
 
 // ── 添加 / 重新授权 ──────────────────────────────────────────────────────────
 
-type Mode = "oauth" | "cli" | "paste" | "apikey";
+type Mode = "oauth" | "cli" | "paste";
 
 /** 授权失败的事件带着一句原因和一句下一步：拼成和别处报错一样的形状交给 toast。 */
 function loginError(message: string, hint?: string | null) {
@@ -494,6 +627,7 @@ export function AddModal({
   status,
   known,
   reauth = false,
+  reauthAccount = null,
   onClose,
   onAdded,
 }: {
@@ -504,10 +638,13 @@ export function AddModal({
   known: string[];
   /** 从卡片 / 抽屉上的「授权」打开：标题照实说，流程和添加一样（凭证按账号合并）。 */
   reauth?: boolean;
+  /** 正在重新授权的具体账号：预填它已绑定的代理出口节点。 */
+  reauthAccount?: DeviceAccount | null;
   onClose: () => void;
   /** 号进来了。`ids` 是这次新进来的（加之前、加之后各读一次列表做差）。 */
   onAdded: (result: DeviceAdded) => Promise<void>;
 }) {
+  const isReauth = Boolean(reauth || reauthAccount);
   const canOauth = (!!spec.api.loginStart && !!spec.listen) || !!spec.prepareOauth;
   const canCli = !!spec.api.importLocal;
   const [mode, setMode] = useState<Mode>(canOauth ? "oauth" : canCli ? "cli" : "paste");
@@ -521,10 +658,37 @@ export function AddModal({
   const [pkceId, setPkceId] = useState<string | null>(null);
   const [oauthProvider, setOauthProvider] = useState<string>(spec.oauthProviders?.[0]?.id ?? "Google");
   const [backend, setBackend] = useState(spec.pasteBackends?.[0]?.id ?? "global");
-  const [apiKey, setApiKey] = useState("");
   const [note, setNote] = useState("");
   const [probe, setProbe] = useState<{ present: boolean; path: string; also?: string | null } | null>(null);
   const [pick, setPick] = useState<ChannelPick>(() => initialChannelPick(status, spec.id, loadAutoPlace()));
+  const riskMap = useAccountRiskMap();
+  const [risk, setRisk] = useState<RiskPreselectValue>(() => {
+    if (reauthAccount) {
+      const bound = riskMap.proxyBindings.find(
+        (b) => b.accountId === reauthAccount.id && b.platform.toLowerCase() === spec.id.toLowerCase(),
+      );
+      if (bound?.nodeId) return { ...DEFAULT_RISK_PRESELECT, proxyNodeId: bound.nodeId };
+    }
+    return DEFAULT_RISK_PRESELECT;
+  });
+  const riskTouchedRef = useRef(false);
+  const [wvActive, setWvActive] = useState(false);
+  const [consoleOpening, setConsoleOpening] = useState(false);
+  const riskRef = useRef(risk);
+  riskRef.current = risk;
+
+  useEffect(() => {
+    if (!reauthAccount || riskTouchedRef.current) return;
+    const bound = riskMap.proxyBindings.find(
+      (b) => b.accountId === reauthAccount.id && b.platform.toLowerCase() === spec.id.toLowerCase(),
+    );
+    if (bound?.nodeId) {
+      setRisk((prev) => (prev.proxyNodeId ? prev : { ...prev, proxyNodeId: bound.nodeId }));
+    }
+  }, [reauthAccount, riskMap.proxyBindings, spec.id]);
+  const wvSessionRef = useRef<string | null>(null);
+  const wvCompletingRef = useRef(false);
+  const resolvedProxyRef = useRef<string | null>(null);
   const handleRef = useRef<DeviceLoginHandle | null>(null);
   handleRef.current = handle;
   const pkceRef = useRef<string | null>(null);
@@ -535,6 +699,45 @@ export function AddModal({
   const before = useRef<Set<string> | null>(null);
   // 重新授权不动备注：那个号原来的备注留着。
   const noteArg = reauth ? undefined : note.trim() || undefined;
+  const noteArgRef = useRef(noteArg);
+  noteArgRef.current = noteArg;
+
+  const closeWebview = useCallback(() => {
+    const sid = wvSessionRef.current;
+    if (sid) {
+      wvSessionRef.current = null;
+      setWvActive(false);
+      void gateway.webviewLoginCancel(sid).catch(() => {});
+    }
+  }, []);
+
+  const openIsolatedWebview = useCallback(
+    async (opts: {
+      platform: string;
+      authorizeUrl?: string | null;
+      realm?: string | null;
+      oauthSessionId?: string | null;
+    }) => {
+      closeWebview();
+      resolvedProxyRef.current = null;
+      const proxyNodeId = riskRef.current.proxyNodeId.trim() || null;
+      const wv = await gateway.webviewLoginStart({
+        platform: opts.platform,
+        authorizeUrl: opts.authorizeUrl ?? null,
+        realm: opts.realm ?? null,
+        proxyNodeId,
+        autoPinMachineId: riskRef.current.autoPinMachineId,
+        oauthSessionId: opts.oauthSessionId ?? null,
+      });
+      if (wv.proxyNodeId?.trim()) {
+        resolvedProxyRef.current = wv.proxyNodeId.trim();
+      }
+      wvSessionRef.current = wv.sessionId;
+      setWvActive(true);
+      return wv;
+    },
+    [closeWebview],
+  );
 
   async function snapshot() {
     try {
@@ -549,13 +752,26 @@ export function AddModal({
    * 只走一次：Kiro 手贴回调完成的同时，`kiro://` 那边的成功事件也可能到，别加两遍、放两遍。
    */
   const finished = useRef(false);
-  const finish = useRef<() => Promise<void>>(async () => undefined);
-  finish.current = async () => {
+  const finish = useRef<(resolvedProxyNodeId?: string | null) => Promise<void>>(async () => undefined);
+  finish.current = async (resolvedProxyNodeId) => {
     if (finished.current) return;
     finished.current = true;
+    closeWebview();
     const was = before.current ?? new Set(known);
     const after = await spec.api.list().catch(() => null);
-    const ids = after ? after.filter((a) => !was.has(a.id)).map((a) => a.id) : [];
+    const added = after ? after.filter((a) => !was.has(a.id)) : [];
+    const ids = added.map((a) => a.id);
+    if (!reauth && added.length > 0) {
+      const effectiveProxy =
+        resolvedProxyNodeId?.trim() ||
+        resolvedProxyRef.current ||
+        riskRef.current.proxyNodeId.trim();
+      await applyIsolationBatch(
+        spec.id,
+        added.map((a) => ({ id: a.id, label: labelOf(a, spec.labelPrefix) })),
+        { ...riskRef.current, proxyNodeId: effectiveProxy },
+      ).catch(() => {});
+    }
     await onAdded({ ids, pick: reauth ? null : pick, reauth });
   };
 
@@ -568,6 +784,7 @@ export function AddModal({
 
   useEffect(() => {
     return () => {
+      closeWebview();
       if (spec.id === "kiro" && pkceIdRef.current) {
         void kiro.socialCancel(pkceIdRef.current).catch(() => {});
       } else if (pkceRef.current) {
@@ -576,7 +793,77 @@ export function AddModal({
       const h = handleRef.current;
       if (h) void spec.api.loginCancel?.(h.sessionId);
     };
-  }, [spec.api, spec.id]);
+  }, [spec.api, spec.id, closeWebview]);
+
+  // 监听隔离 WebView 回调：自动拦截 Claude localhost:54545 与 Kiro GitHub kiro:// 回调并提交
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let alive = true;
+    void onWebviewLoginUpdate((wv) => {
+      if (!alive || !wvSessionRef.current || wv.sessionId !== wvSessionRef.current) return;
+      if (wv.proxyNodeId?.trim()) {
+        resolvedProxyRef.current = wv.proxyNodeId.trim();
+      }
+      if (wv.callbackUrl && !wvCompletingRef.current && !finished.current) {
+        const proxyNodeId =
+          wv.proxyNodeId?.trim() || resolvedProxyRef.current || riskRef.current.proxyNodeId.trim() || null;
+        if (spec.id === "claude") {
+          wvCompletingRef.current = true;
+          wvSessionRef.current = null;
+          setWvActive(false);
+          setWorking(true);
+          void claude
+            .importText(wv.callbackUrl, noteArgRef.current, proxyNodeId, riskRef.current.autoPinMachineId)
+            .then(async (report) => {
+              const why = importedNothing(report);
+              if (why) throw new Error(why);
+              pkceRef.current = null;
+              await finish.current(proxyNodeId);
+            })
+            .catch((err) => {
+              wvCompletingRef.current = false;
+              toast.error("自动完成 Claude 授权失败", { detail: err });
+            })
+            .finally(() => {
+              if (alive) setWorking(false);
+            });
+        } else if (spec.id === "kiro" && pkceIdRef.current) {
+          const sid = pkceIdRef.current;
+          wvCompletingRef.current = true;
+          wvSessionRef.current = null;
+          setWvActive(false);
+          setWorking(true);
+          void kiro
+            .socialComplete(sid, wv.callbackUrl, proxyNodeId)
+            .then(async () => {
+              pkceRef.current = null;
+              await finish.current(proxyNodeId);
+            })
+            .catch((err) => {
+              wvCompletingRef.current = false;
+              toast.error("自动完成 Kiro 授权失败", { detail: err });
+            })
+            .finally(() => {
+              if (alive) setWorking(false);
+            });
+        }
+      } else if (wv.status === "failed") {
+        wvSessionRef.current = null;
+        setWvActive(false);
+        toast.error("隔离窗口异常", { detail: wv.message });
+      } else if (wv.status === "cancelled") {
+        wvSessionRef.current = null;
+        setWvActive(false);
+      }
+    }).then((u) => {
+      if (alive) unlisten = u;
+      else u();
+    });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [spec.id]);
 
   useEffect(() => {
     const p = spec.probeLocal;
@@ -678,6 +965,7 @@ export function AddModal({
 
   /** 导入类的路：报告里一个号都没有时当没成。 */
   async function importing(work: () => Promise<unknown>) {
+    resolvedProxyRef.current = null;
     await snapshot();
     const why = importedNothing(await work());
     if (why) throw new Error(why);
@@ -686,37 +974,104 @@ export function AddModal({
 
   async function startKiroSocial() {
     await snapshot();
-    const started = await kiro.socialStart(oauthProvider, noteArg);
+    wvCompletingRef.current = false;
+    resolvedProxyRef.current = null;
+    const proxyNodeId = risk.proxyNodeId.trim() || null;
+    const started = await kiro.socialStart(oauthProvider, noteArg, {
+      proxyNodeId,
+      openBrowser: false,
+    });
     setPkceUrl(started.authorizeUrl);
     setPkceId(started.sessionId);
+    pkceIdRef.current = started.sessionId;
     setPkceListening(false);
+    // Google OAuth 禁止嵌入式 WebView（403 disallowed_useragent），改走系统无痕浏览器；GitHub 走内置隔离代理窗口
+    if (oauthProvider === "Google") {
+      await accountsApi.openUrlIncognito(started.authorizeUrl);
+    } else {
+      await openIsolatedWebview({
+        platform: "kiro",
+        authorizeUrl: started.authorizeUrl,
+        oauthSessionId: started.sessionId,
+      });
+    }
   }
 
   async function completeKiroSocial() {
-    await kiro.socialComplete(pkceId ?? "", callback);
+    const effectiveProxyNodeId = resolvedProxyRef.current || risk.proxyNodeId.trim() || null;
+    await kiro.socialComplete(pkceId ?? "", callback, effectiveProxyNodeId);
     pkceRef.current = null;
-    await finish.current();
+    await finish.current(effectiveProxyNodeId);
   }
 
   async function startPkce() {
     await snapshot();
-    const started = await spec.prepareOauth!(noteArg);
+    wvCompletingRef.current = false;
+    resolvedProxyRef.current = null;
+    const proxyNodeId = risk.proxyNodeId.trim() || null;
+    const started = await spec.prepareOauth!(noteArg, proxyNodeId);
     setPkceUrl(started.authorizeUrl);
     setPkceId(started.loginId ?? null);
+    pkceIdRef.current = started.loginId ?? null;
     setPkceListening(!!started.callbackListening);
-    await openUrl(started.authorizeUrl);
+    // Google Antigravity 受 Google 禁止 WebView 策略限制，使用系统无痕浏览器；Claude 使用内置隔离代理窗口
+    if (spec.id === "antigravity") {
+      await accountsApi.openUrlIncognito(started.authorizeUrl);
+    } else {
+      await openIsolatedWebview({
+        platform: spec.id,
+        authorizeUrl: started.authorizeUrl,
+        oauthSessionId: started.loginId ?? null,
+      });
+    }
   }
 
   async function completePkce() {
-    await spec.api.importText(callback, noteArg);
+    const effectiveProxyNodeId = resolvedProxyRef.current || risk.proxyNodeId.trim() || null;
+    await spec.api.importText(callback, noteArg, undefined, {
+      proxyNodeId: effectiveProxyNodeId,
+      autoPinMachineId: risk.autoPinMachineId,
+    });
     pkceRef.current = null;
-    await finish.current();
+    await finish.current(effectiveProxyNodeId);
   }
 
   async function startDeviceCode() {
     await snapshot();
+    wvCompletingRef.current = false;
+    resolvedProxyRef.current = null;
     setWaitSecs(0);
-    setHandle(await spec.api.loginStart!(noteArg));
+    const proxyNodeId = risk.proxyNodeId.trim() || null;
+    const h = await spec.api.loginStart!(noteArg, { proxyNodeId, openBrowser: false });
+    setHandle(h);
+    handleRef.current = h;
+    await openIsolatedWebview({
+      platform: spec.id,
+      authorizeUrl: h.authorizeUrl,
+      oauthSessionId: h.sessionId,
+    });
+  }
+
+  async function openAssistedConsole() {
+    setConsoleOpening(true);
+    try {
+      const realm =
+        spec.id === "qoder"
+          ? backend === "cn"
+            ? "cn"
+            : "intl"
+          : backend === "zai"
+            ? "intl"
+            : "cn";
+      await openIsolatedWebview({
+        platform: spec.id,
+        realm,
+      });
+    } catch (err) {
+      toast.error("打开官方隔离控制台失败", { detail: err });
+    } finally {
+      setConsoleOpening(false);
+    }
   }
 
   async function pasteFromClipboard() {
@@ -735,7 +1090,6 @@ export function AddModal({
     ...(canOauth ? [{ value: "oauth" as Mode, label: "授权登录" }] : []),
     ...(canCli ? [{ value: "cli" as Mode, label: spec.cliTab }] : []),
     { value: "paste" as Mode, label: "粘贴凭证" },
-    ...(spec.apiKeyHint && spec.api.addApiKey ? [{ value: "apikey" as Mode, label: "API Key" }] : []),
   ];
   const kiroSocial = spec.id === "kiro" && oauthProvider !== "builder-id";
   const provider = spec.oauthProviders?.find((p) => p.id === oauthProvider);
@@ -744,9 +1098,39 @@ export function AddModal({
   const noteInput = reauth ? null : (
     <input className="input" placeholder="备注，可不填" value={note} onChange={(e) => setNote(e.target.value)} />
   );
+  const isGoogleIncognitoOnly =
+    spec.id === "antigravity" || (spec.id === "kiro" && oauthProvider === "Google");
   const links = (url: string, lead = "没自动打开？") => (
     <div className="dev-add-links">
       <span className="faint tiny">{lead}</span>
+      {!isGoogleIncognitoOnly && !wvActive ? (
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() =>
+            void openIsolatedWebview({
+              platform: spec.id,
+              authorizeUrl: url,
+              oauthSessionId: pkceIdRef.current ?? handleRef.current?.sessionId ?? null,
+            }).catch((err) => toast.error("打开隔离窗口失败", { detail: err }))
+          }
+        >
+          <Icon name="external" size={12} />
+          隔离窗口打开
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="btn btn-sm btn-quiet"
+        onClick={() =>
+          void accountsApi
+            .openUrlIncognito(url)
+            .catch((err) => toast.error("打开无痕浏览器失败", { detail: err }))
+        }
+      >
+        <Icon name="external" size={12} />
+        无痕浏览器打开
+      </button>
       <CopyButton value={url} label="复制授权链接" />
     </div>
   );
@@ -761,7 +1145,7 @@ export function AddModal({
         </PrimaryKey>
       ) : (
         <PrimaryKey busy={working} busyText="正在启动授权…" icon="external" onClick={() => void go("没能打开授权页", startKiroSocial)}>
-          打开浏览器授权
+          {oauthProvider === "Google" ? "无痕浏览器授权" : "打开隔离窗口授权"}
         </PrimaryKey>
       );
     } else if (spec.prepareOauth) {
@@ -772,13 +1156,13 @@ export function AddModal({
           </PrimaryKey>
         ) : pkceUrl ? null : (
           <PrimaryKey busy={working} busyText="正在启动授权…" icon="external" onClick={() => void go("没能打开授权页", startPkce)}>
-            打开浏览器授权
+            {spec.id === "antigravity" ? "无痕浏览器授权" : "打开隔离窗口授权"}
           </PrimaryKey>
         );
     } else if (spec.api.loginStart) {
       primary = (
         <PrimaryKey busy={working} busyText="正在启动授权…" icon="external" onClick={() => void go("没能打开授权页", startDeviceCode)}>
-          打开浏览器授权
+          打开隔离窗口授权
         </PrimaryKey>
       );
     }
@@ -791,7 +1175,16 @@ export function AddModal({
         busyText="正在导入并同步用量…"
         icon="download"
         disabled={probe != null && !probe.present && !probe.also}
-        onClick={() => void go(`没能${spec.cliTab}导入`, () => importing(importLocal))}
+        onClick={() =>
+          void go(`没能${spec.cliTab}导入`, () =>
+            importing(() =>
+              importLocal({
+                proxyNodeId: risk.proxyNodeId.trim() || null,
+                autoPinMachineId: risk.autoPinMachineId,
+              }),
+            ),
+          )
+        }
       >
         导入
       </PrimaryKey>
@@ -804,29 +1197,17 @@ export function AddModal({
         busyText="正在校验导入…"
         disabled={!paste.trim()}
         onClick={() =>
-          void go("没导入成功", () => importing(() => spec.api.importText(paste, noteArg, spec.pasteBackends ? backend : undefined)))
+          void go("没导入成功", () =>
+            importing(() =>
+              spec.api.importText(paste, noteArg, spec.pasteBackends ? backend : undefined, {
+                proxyNodeId: risk.proxyNodeId.trim() || null,
+                autoPinMachineId: risk.autoPinMachineId,
+              }),
+            ),
+          )
         }
       >
         导入
-      </PrimaryKey>
-    );
-  }
-  if (mode === "apikey" && spec.api.addApiKey) {
-    const addApiKey = spec.api.addApiKey;
-    primary = (
-      <PrimaryKey
-        busy={working}
-        busyText="正在校验…"
-        disabled={!apiKey.trim().startsWith("xai-")}
-        onClick={() =>
-          void go("没能添加这把 Key", async () => {
-            await snapshot();
-            await addApiKey(apiKey, noteArg);
-            await finish.current();
-          })
-        }
-      >
-        添加 API Key
       </PrimaryKey>
     );
   }
@@ -886,8 +1267,18 @@ export function AddModal({
         <div className="dev-add-wait">
           <Spinner />
           <div>
-            <p className="dev-add-wait-t">正在等浏览器完成 {oauthProvider === "Github" ? "GitHub" : "Google"} 授权…</p>
-            <p className="faint tiny dev-add-p">浏览器问「要打开 AetherHub 吗」时点「打开」，回到这里就完成了。</p>
+            <p className="dev-add-wait-t">
+              {oauthProvider === "Github"
+                ? wvActive
+                  ? "正在内置隔离代理窗口等待 GitHub 授权…"
+                  : "正在等待完成 GitHub 授权…"
+                : "已在系统无痕浏览器打开 Google 授权页…"}
+            </p>
+            <p className="faint tiny dev-add-p">
+              {oauthProvider === "Github" && wvActive
+                ? "同意授权后将自动拦截 kiro:// 回调并按所选代理节点完成入库，无需手动复制。"
+                : "浏览器问「要打开 AetherHub 吗」时点「打开」，回到这里就完成了。"}
+            </p>
           </div>
         </div>
         <p className="muted tiny dev-add-p">没弹出来的话，把跳转后地址栏里的链接贴到下面。</p>
@@ -978,14 +1369,44 @@ export function AddModal({
 
         {mode === "paste" ? (
           <div className="dev-add-sect">
-            {spec.pasteBackends ? (
-              <Segmented<string>
-                size="sm"
-                value={backend}
-                items={spec.pasteBackends.map((b) => ({ value: b.id, label: b.label, disabled: working }))}
-                onChange={setBackend}
-                label={`${spec.title} 版本`}
-              />
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              {spec.pasteBackends ? (
+                <Segmented<string>
+                  size="sm"
+                  value={backend}
+                  items={spec.pasteBackends.map((b) => ({ value: b.id, label: b.label, disabled: working }))}
+                  onChange={setBackend}
+                  label={`${spec.title} 版本`}
+                />
+              ) : null}
+              {spec.id === "qoder" || spec.id === "zcode" ? (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={working || consoleOpening}
+                    onClick={() => void openAssistedConsole()}
+                  >
+                    {consoleOpening ? <Spinner /> : <Icon name="external" size={12} />}
+                    打开官方控制台（隔离窗口）
+                  </button>
+                  {wvActive ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-quiet"
+                      onClick={closeWebview}
+                    >
+                      关闭窗口
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+            {(spec.id === "qoder" || spec.id === "zcode") && wvActive ? (
+              <p className="faint tiny dev-add-p">
+                已在独立无痕隔离窗口打开官方控制台（走下方所选代理节点，防 Cookie 串号），完成登录后复制{" "}
+                {spec.id === "qoder" ? "Personal Access Token" : "API Key (id.secret)"} 粘贴到下方即可。
+              </p>
             ) : null}
             <textarea
               className="textarea mono"
@@ -999,23 +1420,21 @@ export function AddModal({
           </div>
         ) : null}
 
-        {mode === "apikey" ? (
-          <div className="dev-add-sect">
-            <p className="muted dev-add-p">{spec.apiKeyHint}</p>
-            <input
-              className="input mono"
-              type="password"
-              placeholder="xai-…"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              spellCheck={false}
-              autoComplete="off"
-            />
-            {noteInput}
-          </div>
-        ) : null}
+        <RiskPreselectRow
+          value={risk}
+          onChange={(next) => {
+            riskTouchedRef.current = true;
+            setRisk(next);
+          }}
+          nodes={riskMap.proxyNodes}
+          strictIsolation={riskMap.strictIsolation}
+          disabled={working || !!handle || !!pkceUrl}
+          hideMachinePin={isReauth}
+          title={isReauth ? "授权出口节点" : "防风控预绑定"}
+          compact
+        />
 
-        {reauth ? null : (
+        {isReauth ? null : (
           <ChannelPickRow
             status={status}
             platform={spec.id}

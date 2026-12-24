@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { errorText, gateway as gatewayApi } from "../ipc/api";
 import type { GatewayStatus, UsageSummary } from "../ipc/types";
-import { gatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
+import { gatewayChanged, onGatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
 import { useRelay } from "../relay/useRelay";
 import { pollWhileVisible } from "../ui/pollWhileVisible";
 import { confirm } from "../ui/confirm";
@@ -31,14 +31,24 @@ export function GatewayPod({
   const [busy, setBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  useEffect(() => pollWhileVisible(async (current) => {
-    try {
-      const { today } = await gatewayApi.usage(1);
-      if (current()) setTodayTokens(today.inputTokens + today.outputTokens + today.cacheReadTokens);
-    } catch {
-      if (current()) setTodayTokens(null);
-    }
-  }, 30_000), []);
+  useEffect(() => {
+    let alive = true;
+    const fetchToday = async (current: () => boolean) => {
+      try {
+        const { today } = await gatewayApi.usage(1);
+        if (current()) setTodayTokens(today.inputTokens + today.outputTokens);
+      } catch {
+        if (current()) setTodayTokens(null);
+      }
+    };
+    const stopPoll = pollWhileVisible((current) => fetchToday(() => alive && current()), 30_000);
+    const stopBus = onGatewayChanged(() => void fetchToday(() => alive));
+    return () => {
+      alive = false;
+      stopPoll();
+      stopBus();
+    };
+  }, []);
 
   const running = Boolean(status?.running);
   const port = status?.running ? status.running.addr.split(":").pop() : status?.settings.port;
@@ -216,7 +226,7 @@ export function GatewayInspectorModal({
           bindHost: cleanHost,
           autostart,
           proxyUrl: cleanProxy,
-          publicUrl: cleanPublicUrl || null,
+          publicUrl: cleanPublicUrl,
         });
       }
       if (restartOnSave) {

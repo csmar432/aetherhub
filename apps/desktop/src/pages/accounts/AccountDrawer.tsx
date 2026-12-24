@@ -15,7 +15,7 @@
  * 移出。账号总库是一份、两个使用池是子集（ARCHITECTURE §5.2），以前要走到那两页才知道一个号进了
  * 没进，现在在这个号自己的抽屉里就说清。
  *
- * 然后分四页：概览与用量 / 账单 / 凭证与配置 / Grok Bot。来意不同，一次只有一种。
+ * 然后分三页：概览与用量 / 账单 / 凭证与配置。来意不同，一次只有一种。
  * 账单页拆成两块：上面是 Stripe 订阅实付（标价 / 券 / 发票），下面是用量花费。
  * 「踢掉其它会话」住在凭证页 —— 它管的是这个号的登录态，跟凭证是一回事。
  *
@@ -33,13 +33,14 @@ import { GATEWAY_MEMBERSHIP_LABEL, inGatewayRoster, usePools, type GatewayMember
 import type { Account, AccountUsage, CrsrStatus, KickOutcome, MintedApiKey, SecretKind } from "../../ipc/types";
 import { accounts, crsr, errorText, gateway as gatewayApi, switcher as switcherApi } from "../../ipc/api";
 import { gatewayChanged } from "../../relay/gatewayBus";
+import { go, routeHash } from "../../shell/nav";
 import { confirm } from "../../ui/confirm";
 import { Banner, CopyButton, Drawer, Health, Icon, Spinner, Switch } from "../../ui/primitives";
 import { shownEmail, useEmailMask } from "../../ui/privacy";
 import { Tabs } from "../../ui/Segmented";
 import { toast } from "../../ui/toast";
 import { accountSourceLabel, timeAgo, timeUntil } from "../../ui/format";
-import { canQueryUsage, canUseDashboard, hasLiveAccess, sessionOnly } from "../../ui/accounts";
+import { canQueryUsage, canUseDashboard, hasLiveAccess, isWebSession, sessionOnly } from "../../ui/accounts";
 import {
   canAddToSwitchPool,
   canMintApiKey,
@@ -47,8 +48,8 @@ import {
   switchConsequence,
   switchNeedsWebConversion,
 } from "../../ui/switcher";
-import { GrokBotTab } from "./GrokBotTab";
 import { BillTab } from "./BillTab";
+import { AccountRiskSection } from "./AccountRiskSection";
 import { agoText, DrawerSection } from "./ChatGptProviderParts";
 import { Dot, KvRow, StatusRow, useArmed, type RowState } from "./CursorDrawerParts";
 import "./acct-cursor.css";
@@ -72,15 +73,13 @@ import {
   shortDateTime,
 } from "../../ui/usage";
 
-type Tab = "usage" | "bill" | "creds" | "grokbot";
+type Tab = "usage" | "bill" | "creds";
 
-/** 「概览与用量」「凭证与配置」和别的平台同名（规范 §8.3）；Cursor 多「账单」和「Grok Bot」两页。 */
+/** 「概览与用量」「凭证与配置」和别的平台同名（规范 §8.3）；Cursor 多「账单」一页。 */
 const TABS: Array<{ value: Tab; label: string }> = [
   { value: "usage", label: "概览与用量" },
   { value: "bill", label: "账单" },
   { value: "creds", label: "凭证与配置" },
-  // Bot 通道用这个号的 Grok 额度，顺带可把 Cursor 切到它。
-  { value: "grokbot", label: "Grok Bot" },
 ];
 
 export function AccountDrawer({
@@ -159,11 +158,31 @@ export function AccountDrawer({
         ) : null}
         <span className="dr-meta">
           {problem ? <Health tone={problem.tone}>{problem.label}</Health> : null}
-          {/* 仅会话的号：此刻能用，但到期就掉——把到期时刻摆在最前，这是它最要紧的一件事。 */}
+          {/* IDE 会话 / 网页会话：此刻能用，但到期就掉——把类型与到期时刻摆在最前。 */}
           {sessionOnly(account) && !problem ? (
-            <Health tone={hasLiveAccess(account) ? "warn" : "bad"}>
-              {hasLiveAccess(account) ? `仅会话 · ${timeUntil(Date.parse(account.accessExpiresAt!))}到期` : "会话已过期"}
-            </Health>
+            <span
+              title={
+                isWebSession(account)
+                  ? "网页会话：进 Cursor IDE 前需先到「凭证与配置」点「换成桌面 session」转成长期号"
+                  : `桌面 / IDE 会话：可直接切进 Cursor 客户端，到期后失效${account.hasApiKey ? "（另含 crsr_ API Key）" : ""}`
+              }
+            >
+              <Health
+                tone={
+                  hasLiveAccess(account) || account.availability === "ide_session" || account.availability === "web_session"
+                    ? "warn"
+                    : "bad"
+                }
+              >
+                {hasLiveAccess(account)
+                  ? `${isWebSession(account) ? "网页会话" : "IDE 会话"} · ${timeUntil(Date.parse(account.accessExpiresAt!))}到期`
+                  : account.availability === "web_session"
+                    ? "网页会话"
+                    : account.availability === "ide_session"
+                      ? "IDE 会话"
+                      : "会话已过期"}
+              </Health>
+            </span>
           ) : null}
           <span>{checked == null ? "还没查过用量" : checked === "刚刚" ? "用量刚刚更新" : `用量 ${checked}更新`}</span>
         </span>
@@ -263,7 +282,6 @@ export function AccountDrawer({
         ) : null}
         {tab === "bill" ? <BillTab account={account} onReload={onReload} /> : null}
         {tab === "creds" ? <CredsTab account={account} onChanged={onReload} /> : null}
-        {tab === "grokbot" ? <GrokBotTab account={account} /> : null}
       </div>
     </Drawer>
   );
@@ -619,10 +637,14 @@ function UsedIn({
           action={sceneAt === "switcher" ? placementActions : switcherKey}
         />
         <StatusRow
-          label="网关号池"
-          value={pools.loading ? "…" : GATEWAY_MEMBERSHIP_LABEL[m.gateway]}
+          label="聚合网关 / Grok Bot"
+          value={pools.loading ? "…" : `${GATEWAY_MEMBERSHIP_LABEL[m.gateway]}${gwIn ? " · 同号一体" : ""}`}
           state={pools.loading ? "none" : GATEWAY_ROW_STATE[m.gateway]}
-          title={m.gateway === "skipped" ? "名单里有它，但此刻拿不到凭证，接力时跳过" : undefined}
+          title={
+            m.gateway === "skipped"
+              ? "名单里有它，但此刻拿不到凭证，接力时跳过"
+              : "加入后同一账号自动同时用于本地聚合网关与 Grok Bot 原生反代（grokbot/）"
+          }
           action={sceneAt === "gateway" ? placementActions : gatewayKey}
         />
       </div>
@@ -1467,6 +1489,8 @@ function CredsTab({ account, onChanged }: { account: Account; onChanged: () => P
           </div>
         </DrawerSection>
       ) : null}
+
+      <AccountRiskSection platform="cursor" accountId={account.id} accountLabel={account.email} />
     </div>
   );
 }
@@ -1820,16 +1844,29 @@ function CrsrCredRow({ account }: { account: Account }) {
           state={loadError != null ? "warn" : usingThis ? "live" : cred ? "in" : "none"}
           title={loadError != null ? errorText(loadError) : undefined}
           action={
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={busy}
-              title={st && !st.complete ? "先到「CRSR 通道」安装补丁；指定这个号不必等装完" : undefined}
-              onClick={() => void use()}
-            >
-              {busy ? <Spinner /> : null}
-              {usingThis ? "再兑一次" : "用作 CRSR 通道"}
-            </button>
+            <div className="row" style={{ gap: 6 }}>
+              {st && !st.complete ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-quiet"
+                  onClick={() => {
+                    window.location.hash = routeHash(go("accounts", { platform: "cursor", accountTab: "panel", mode: "crsr" }));
+                  }}
+                >
+                  去 API 注入
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                title={st && !st.complete ? "先到「账号 → Cursor → API 注入」安装补丁；指定这个号不必等装完" : undefined}
+                onClick={() => void use()}
+              >
+                {busy ? <Spinner /> : null}
+                {usingThis ? "再兑一次" : "用作 CRSR 通道"}
+              </button>
+            </div>
           }
         />
       </div>

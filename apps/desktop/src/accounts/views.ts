@@ -97,7 +97,7 @@ export function matchView(spec: ViewSpec, saved: SavedView[]): SavedView | null 
 const SPEC_KEY = "nexus.accounts.view";
 const SAVED_KEY = "nexus.accounts.savedViews";
 
-const AVAILS = new Set<AvailFilter>(["all", "long_lived", "session", "api_key", "logged_out", "dead"]);
+const AVAILS = new Set<AvailFilter>(["all", "long_lived", "ide_session", "web_session", "api_key", "logged_out", "dead"]);
 const QUOTAS = new Set<QuotaFilter>(["all", "ok", "warn", "full", "unknown"]);
 const POOLS = new Set<PoolFilter>(["any", "switcher", "gateway", "unpooled"]);
 const PLANS = new Set<PlanFilter>(["all", "paid", "ultra", "proplus", "pro", "team", "free", "unknown"]);
@@ -107,7 +107,7 @@ const SORTS = new Set<AccountSort>(["added", "reset", "botReset", "checked"]);
 const LEGACY_CRED: Record<string, AvailFilter> = {
   any: "all",
   authorized: "long_lived",
-  session: "session",
+  session: "ide_session",
   needsAuth: "logged_out",
   dead: "dead",
 };
@@ -116,15 +116,17 @@ const LEGACY_CRED: Record<string, AvailFilter> = {
  * 盘上的值可能来自旧版本；不认识的字段回退默认，别让一个陈旧的枚举把整页筛成空。
  *
  * 上一版的形状是 `{ filter（额度）, pool, plan, cred（凭证）, sort }`：`filter` 对到 `quota`、
- * `cred` 对到 `avail`，存过的视图静默升级。撤掉的排序（`status` / `headroom`）也走这条：落回「添加时间」。
+ * `cred` 对到 `avail`，旧版 `avail: "session"` / `cred: "session"` 静默升级为 `ide_session`。
+ * 撤掉的排序（`status` / `headroom`）也走这条：落回「添加时间」。
  */
 export function normalizeSpec(raw: unknown): ViewSpec {
   const r = (raw ?? {}) as Record<string, unknown>;
   const pick = <T extends string>(v: unknown, ok: Set<T>, dflt: T): T =>
     typeof v === "string" && ok.has(v as T) ? (v as T) : dflt;
   const legacyAvail = typeof r.cred === "string" ? LEGACY_CRED[r.cred] : undefined;
+  const rawAvail = r.avail === "session" ? "ide_session" : r.avail;
   return {
-    avail: pick(r.avail ?? legacyAvail, AVAILS, DEFAULT_VIEW.avail),
+    avail: pick(rawAvail ?? legacyAvail, AVAILS, DEFAULT_VIEW.avail),
     quota: pick(r.quota ?? r.filter, QUOTAS, DEFAULT_VIEW.quota),
     pool: pick(r.pool, POOLS, DEFAULT_VIEW.pool),
     plan: pick(r.plan, PLANS, DEFAULT_VIEW.plan),

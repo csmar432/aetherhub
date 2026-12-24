@@ -44,6 +44,471 @@ dependencies = [
 ]
 
 [[package]]
+name = "aetherhub-accounts"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "aetherhub-store",
+ "base64 0.23.1",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-antigravity"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "aetherhub-store",
+ "base64 0.23.1",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-chatgpt"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "aetherhub-store",
+ "axum",
+ "base64 0.23.1",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-claude"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "aetherhub-store",
+ "base64 0.23.1",
+ "boring2",
+ "brotli",
+ "flate2",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "tokio-boring2",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
+name = "aetherhub-connect"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "saphyr-parser",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "toml_edit 0.25.13+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
+name = "aetherhub-core"
+version = "0.12.0"
+dependencies = [
+ "rand 0.10.2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "time",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "aetherhub-crsr"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-accounts",
+ "aetherhub-core",
+ "aetherhub-cursor",
+ "aetherhub-sand",
+ "aetherhub-store",
+ "base64 0.23.1",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "aetherhub-cursor"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "aetherhub-desktop"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-accounts",
+ "aetherhub-antigravity",
+ "aetherhub-chatgpt",
+ "aetherhub-claude",
+ "aetherhub-connect",
+ "aetherhub-core",
+ "aetherhub-crsr",
+ "aetherhub-cursor",
+ "aetherhub-gateway",
+ "aetherhub-gemini-web",
+ "aetherhub-kiro",
+ "aetherhub-mesh",
+ "aetherhub-playground",
+ "aetherhub-qoder",
+ "aetherhub-store",
+ "aetherhub-switcher",
+ "aetherhub-zcode",
+ "base64 0.23.1",
+ "core-foundation 0.10.1",
+ "log",
+ "reqwest 0.12.28",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-deep-link",
+ "tauri-plugin-log",
+ "tauri-plugin-opener",
+ "tauri-plugin-process",
+ "tauri-plugin-updater",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-gateway"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-accounts",
+ "aetherhub-antigravity",
+ "aetherhub-chatgpt",
+ "aetherhub-claude",
+ "aetherhub-core",
+ "aetherhub-cursor",
+ "aetherhub-gemini-web",
+ "aetherhub-kiro",
+ "aetherhub-mesh",
+ "aetherhub-qoder",
+ "aetherhub-store",
+ "aetherhub-zcode",
+ "axum",
+ "base64 0.23.1",
+ "boring2",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "image",
+ "prost",
+ "prost-types",
+ "rand 0.10.2",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-boring2",
+ "tokio-rustls",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
+name = "aetherhub-gemini-web"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "aetherhub-store",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-grokbot"
+version = "0.12.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "aetherhub-core",
+ "base64 0.23.1",
+ "cbc",
+ "pbkdf2",
+ "prost",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-kiro"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "aetherhub-store",
+ "base64 0.23.1",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-mesh"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "rand 0.10.2",
+ "rcgen",
+ "reqwest 0.12.28",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "snow",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "aetherhub-playground"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "aetherhub-gateway",
+ "aetherhub-store",
+ "base64 0.23.1",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-qoder"
+version = "0.12.0"
+dependencies = [
+ "aes",
+ "aetherhub-core",
+ "aetherhub-store",
+ "base64 0.23.1",
+ "cbc",
+ "cipher",
+ "md-5",
+ "reqwest 0.12.28",
+ "rsa",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-sand"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "aetherhub-cursor",
+ "aetherhub-grokbot",
+ "aetherhub-store",
+ "base64 0.23.1",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "aetherhub-server"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-accounts",
+ "aetherhub-antigravity",
+ "aetherhub-chatgpt",
+ "aetherhub-claude",
+ "aetherhub-connect",
+ "aetherhub-core",
+ "aetherhub-cursor",
+ "aetherhub-gateway",
+ "aetherhub-gemini-web",
+ "aetherhub-kiro",
+ "aetherhub-mesh",
+ "aetherhub-playground",
+ "aetherhub-qoder",
+ "aetherhub-store",
+ "aetherhub-zcode",
+ "axum",
+ "bytes",
+ "futures-util",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-store"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "rusqlite",
+ "rusqlite_migration",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aetherhub-switcher"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "aetherhub-cursor",
+ "aetherhub-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "aetherhub-zcode"
+version = "0.12.0"
+dependencies = [
+ "aetherhub-core",
+ "aetherhub-store",
+ "base64 0.23.1",
+ "iana-time-zone",
+ "libc",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3043,494 +3508,6 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
-
-[[package]]
-name = "nexus-accounts"
-version = "0.11.2"
-dependencies = [
- "base64 0.23.1",
- "nexus-core",
- "nexus-store",
- "rand 0.10.2",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "time",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-antigravity"
-version = "0.11.2"
-dependencies = [
- "base64 0.23.1",
- "nexus-core",
- "nexus-store",
- "rand 0.10.2",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "time",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-chatgpt"
-version = "0.11.2"
-dependencies = [
- "axum",
- "base64 0.23.1",
- "nexus-core",
- "nexus-store",
- "rand 0.10.2",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "time",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-claude"
-version = "0.11.2"
-dependencies = [
- "base64 0.23.1",
- "boring2",
- "brotli",
- "flate2",
- "nexus-core",
- "nexus-store",
- "rand 0.10.2",
- "reqwest 0.12.28",
- "rusqlite",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "sha2",
- "time",
- "tokio",
- "tokio-boring2",
- "tracing",
- "zstd",
-]
-
-[[package]]
-name = "nexus-connect"
-version = "0.11.2"
-dependencies = [
- "nexus-core",
- "saphyr-parser",
- "serde",
- "serde_json",
- "tempfile",
- "time",
- "toml_edit 0.25.13+spec-1.1.0",
- "tracing",
-]
-
-[[package]]
-name = "nexus-core"
-version = "0.11.2"
-dependencies = [
- "rand 0.10.2",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "time",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "nexus-crsr"
-version = "0.11.2"
-dependencies = [
- "base64 0.23.1",
- "nexus-accounts",
- "nexus-core",
- "nexus-cursor",
- "nexus-sand",
- "nexus-store",
- "regex",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "tempfile",
- "time",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "nexus-cursor"
-version = "0.11.2"
-dependencies = [
- "nexus-core",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "nexus-desktop"
-version = "0.11.2"
-dependencies = [
- "core-foundation 0.10.1",
- "log",
- "nexus-accounts",
- "nexus-antigravity",
- "nexus-chatgpt",
- "nexus-claude",
- "nexus-connect",
- "nexus-core",
- "nexus-crsr",
- "nexus-cursor",
- "nexus-gateway",
- "nexus-gemini-web",
- "nexus-grok",
- "nexus-grokbot",
- "nexus-kiro",
- "nexus-mesh",
- "nexus-playground",
- "nexus-qoder",
- "nexus-sand",
- "nexus-store",
- "nexus-switcher",
- "nexus-zcode",
- "reqwest 0.12.28",
- "rfd",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-deep-link",
- "tauri-plugin-log",
- "tauri-plugin-opener",
- "tauri-plugin-process",
- "tauri-plugin-updater",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "nexus-gateway"
-version = "0.11.2"
-dependencies = [
- "axum",
- "base64 0.23.1",
- "boring2",
- "bytes",
- "flate2",
- "futures-util",
- "image",
- "nexus-accounts",
- "nexus-antigravity",
- "nexus-chatgpt",
- "nexus-claude",
- "nexus-core",
- "nexus-cursor",
- "nexus-gemini-web",
- "nexus-grok",
- "nexus-kiro",
- "nexus-mesh",
- "nexus-qoder",
- "nexus-store",
- "nexus-zcode",
- "prost",
- "prost-types",
- "rand 0.10.2",
- "regex",
- "reqwest 0.12.28",
- "ring",
- "rusqlite",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "time",
- "tokio",
- "tokio-boring2",
- "tokio-rustls",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "zstd",
-]
-
-[[package]]
-name = "nexus-gemini-web"
-version = "0.11.2"
-dependencies = [
- "nexus-core",
- "nexus-store",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-grok"
-version = "0.11.2"
-dependencies = [
- "axum",
- "base64 0.23.1",
- "nexus-core",
- "nexus-store",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "time",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-grokbot"
-version = "0.11.2"
-dependencies = [
- "aes",
- "aes-gcm",
- "base64 0.23.1",
- "cbc",
- "nexus-core",
- "pbkdf2",
- "prost",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-kiro"
-version = "0.11.2"
-dependencies = [
- "base64 0.23.1",
- "nexus-core",
- "nexus-store",
- "rand 0.10.2",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "time",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-mesh"
-version = "0.11.2"
-dependencies = [
- "axum",
- "base64 0.23.1",
- "bytes",
- "futures-util",
- "hyper",
- "hyper-util",
- "nexus-core",
- "rand 0.10.2",
- "rcgen",
- "reqwest 0.12.28",
- "ring",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "snow",
- "thiserror 2.0.20",
- "time",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "nexus-playground"
-version = "0.11.2"
-dependencies = [
- "base64 0.23.1",
- "nexus-core",
- "nexus-gateway",
- "nexus-store",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-qoder"
-version = "0.11.2"
-dependencies = [
- "aes",
- "base64 0.23.1",
- "cbc",
- "cipher",
- "md-5",
- "nexus-core",
- "nexus-store",
- "reqwest 0.12.28",
- "rsa",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "time",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-sand"
-version = "0.11.2"
-dependencies = [
- "base64 0.23.1",
- "nexus-core",
- "nexus-cursor",
- "nexus-grokbot",
- "nexus-store",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "nexus-server"
-version = "0.11.2"
-dependencies = [
- "axum",
- "bytes",
- "futures-util",
- "nexus-accounts",
- "nexus-antigravity",
- "nexus-chatgpt",
- "nexus-claude",
- "nexus-connect",
- "nexus-core",
- "nexus-cursor",
- "nexus-gateway",
- "nexus-gemini-web",
- "nexus-grok",
- "nexus-kiro",
- "nexus-mesh",
- "nexus-playground",
- "nexus-qoder",
- "nexus-store",
- "nexus-zcode",
- "rand 0.10.2",
- "reqwest 0.12.28",
- "ring",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "nexus-store"
-version = "0.11.2"
-dependencies = [
- "nexus-core",
- "rusqlite",
- "rusqlite_migration",
- "serde",
- "serde_json",
- "tempfile",
- "time",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-switcher"
-version = "0.11.2"
-dependencies = [
- "nexus-core",
- "nexus-cursor",
- "nexus-store",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "nexus-zcode"
-version = "0.11.2"
-dependencies = [
- "base64 0.23.1",
- "iana-time-zone",
- "libc",
- "nexus-core",
- "nexus-store",
- "reqwest 0.12.28",
- "ring",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "time",
- "tokio",
- "tracing",
- "uuid",
-]
 
 [[package]]
 name = "nom"

@@ -1,7 +1,7 @@
 /**
  * 假的 `@tauri-apps/api/core`：按命令名回 fixtures。
  *
- * 数据只求形状对、数量够看版式：几种状态的号、开着的网关、装了一半的 Sand、
+ * 数据只求形状对、数量够看版式：几种状态的号、开着的网关、
  * 一份本地网关的模型目录。想看空态，在地址上加 `&empty=1`。
  */
 import { TRY_EVENT, type LocalModel, type TryEvent, type TryFrame } from "../src/ipc/models";
@@ -21,7 +21,6 @@ import type {
   ChannelSnapshot,
   ClientRoute,
   ClientState,
-  CursorRelease,
   DeviceAccount,
   GatewayCandidate,
   GatewayLane,
@@ -31,8 +30,6 @@ import type {
   PlatformAccountView,
   RequestLogEntry,
   Overview,
-  RemoteOverview,
-  SandStatus,
   CrsrStatus,
   SubKeyInput,
   SubKeyPatch,
@@ -215,8 +212,8 @@ export const ACCOUNTS: Account[] = EMPTY
         }),
       }),
       account({ email: "junko.hale@outlook.com", createdAt: iso(2 * D), source: "local", status: "needs_login", hasRefresh: false, availability: "logged_out", usage: null }),
-      // 仅会话的号：此刻能用，到期就掉；卡上不算问题，分布条里单独一段。
-      account({ email: "sunniva.brekke@outlook.com", createdAt: iso(4 * D), hasRefresh: false, hasAccess: true, accessExpiresAt: iso(-2 * D), availability: "session", usage: usage({ totalPercentUsed: 34, apiPercentUsed: 40, autoPercentUsed: 30 }) }),
+      // IDE 会话的号：此刻能用，到期就掉；卡上不算问题，分布条里单独一段。
+      account({ email: "sunniva.brekke@outlook.com", createdAt: iso(4 * D), hasRefresh: false, hasAccess: true, accessTokenType: "session", accessExpiresAt: iso(-2 * D), availability: "ide_session", usage: usage({ totalPercentUsed: 34, apiPercentUsed: 40, autoPercentUsed: 30 }) }),
       // 归档的号：默认不出现，「已归档」视图里能取回。
       account({ email: "old.batch.01@outlook.com", createdAt: iso(15 * D), source: "purchased", status: "dead", availability: "dead", archivedAt: iso(3 * D), usage: usage({ totalPercentUsed: 100, apiPercentUsed: 100, autoPercentUsed: 100 }) }),
       account({ email: "old.batch.02@outlook.com", createdAt: iso(18 * D), source: "purchased", archivedAt: iso(3 * D), usage: usage({ totalPercentUsed: 12 }) }),
@@ -578,30 +575,6 @@ const base = (id: string, email: string, extra: Partial<DeviceAccount>): DeviceA
   ...extra,
 });
 
-const GROK_ACCOUNTS: DeviceAccount[] = EMPTY
-  ? []
-  : [
-      base("g1", "you@x.ai", {
-        subscriptionTier: "SuperGrok",
-        authKind: "oauth",
-        usage: {
-          creditUsagePercent: 37,
-          periodType: "weekly",
-          periodStart: null,
-          periodEnd: new Date(NOW + 4 * D).toISOString(),
-          products: [],
-          subscriptionTier: "SuperGrok",
-          prepaidBalanceCents: null,
-          remainingRequests: null,
-          remainingTokens: null,
-          retryAfterMs: null,
-          checkedAt: iso(5 * 60_000),
-          source: "billing",
-        },
-        mediaEligible: true,
-      }),
-    ];
-
 const KIRO_ACCOUNTS: DeviceAccount[] = EMPTY
   ? []
   : [
@@ -935,7 +908,6 @@ function buildMockStatement(sk: SubKeyView, cnyRate = 7.25): SubKeyStatement {
 
 const MOCK_PLATFORMS: Record<string, { vendor: string; prefixes: string[]; chat: string[]; image?: string[]; video?: string[] }> = {
   chatgpt: { vendor: "openai", prefixes: ["chatgpt/", "codex/", "openai-oauth/"], chat: ["gpt-5.4", "gpt-5.6-sol", "gpt-5.5"], image: ["gpt-image-2"] },
-  grok: { vendor: "xai", prefixes: ["grok/", "xai/"], chat: ["grok-4.6", "grok-4.5"], image: ["grok-imagine-image", "grok-imagine-image-quality"], video: ["grok-imagine-video-1.5"] },
   kiro: { vendor: "aws", prefixes: ["kiro/"], chat: ["kiro-claude-sonnet-4.5"] },
   zcode: { vendor: "zhipu", prefixes: ["zcode/", "glm/"], chat: ["glm-5.2", "glm-4.7"] },
   qoder: { vendor: "qoder", prefixes: ["qoder/"], chat: ["Qwen3.8-Max", "Auto"] },
@@ -950,8 +922,6 @@ function platformAccounts(platform: string): Array<Omit<PlatformAccountView, "ch
   switch (platform) {
     case "chatgpt":
       return CHATGPT_ACCOUNTS.map((a) => ({ id: a.id, label: a.email ?? a.accountRef, enabled: a.enabled, usable: a.enabled && a.status === "active" }));
-    case "grok":
-      return dev(GROK_ACCOUNTS);
     case "kiro":
       return dev(KIRO_ACCOUNTS);
     case "zcode":
@@ -980,7 +950,6 @@ function channelStore(): MockChannel[] {
     ? []
     : [
         { id: "chatgpt", platform: "chatgpt", label: "ChatGPT", members: all("chatgpt") },
-        { id: "grok", platform: "grok", label: "Grok Build", members: all("grok") },
         { id: "kiro", platform: "kiro", label: "Kiro", members: all("kiro") },
         // Qoder 那个掉了登录的号（q3）没放进来：在编辑框里看得到它、能勾上。
         { id: "qoder", platform: "qoder", label: "Qoder", members: all("qoder").slice(0, 2) },
@@ -1116,7 +1085,7 @@ function usageSummary(days: number): UsageSummary {
           { name: "mara.quill@outlook.com", calls: share(0.27), errors: Math.round(w.errors * 0.45), tokens: Math.round((w.inputTokens + w.outputTokens) * 0.3) },
           { name: "pilar.osei@outlook.com", calls: share(0.12), errors: 0, tokens: Math.round((w.inputTokens + w.outputTokens) * 0.1) },
         ],
-    byChannel: EMPTY ? [] : [{ name: "cursor", calls: share(0.7), errors: w.errors, tokens: Math.round((w.inputTokens + w.outputTokens) * 0.7) }, { name: "grok", calls: share(0.3), errors: 0, tokens: Math.round((w.inputTokens + w.outputTokens) * 0.3) }],
+    byChannel: EMPTY ? [] : [{ name: "cursor", calls: share(0.7), errors: w.errors, tokens: Math.round((w.inputTokens + w.outputTokens) * 0.7) }, { name: "chatgpt", calls: share(0.3), errors: 0, tokens: Math.round((w.inputTokens + w.outputTokens) * 0.3) }],
     recent: EMPTY
       ? []
       : [
@@ -1175,159 +1144,12 @@ const PERMS = {
   items: [
     { id: "cursor_data", title: "写入 Cursor 登录态", usedBy: "切号", status: "ok" as const, detail: "/Users/me/Library/Application Support/Cursor/User/globalStorage/state.vscdb", canRequest: true, settingsUrl: null, required: true },
     { id: "client_configs", title: "写入客户端配置", usedBy: "一键接入（Claude Code / Codex）", status: "ok" as const, detail: "/Users/me/.claude · /Users/me/.codex", canRequest: true, settingsUrl: null, required: false },
-    { id: "cursor_app", title: "修改 Cursor 安装", usedBy: "Sand 补丁", status: (DENIED ? "denied" : "unknown") as "denied" | "unknown" | "ok", detail: DENIED ? "在系统设置 → 隐私与安全性 → App 管理 里允许 Nexus。" : "还没申请过。", canRequest: true, settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles", required: false },
-    { id: "cursor_automation", title: "退出与重启 Cursor", usedBy: "冷切换、Sand 补丁", status: "unknown" as "denied" | "unknown" | "ok", detail: "还没申请过。", canRequest: true, settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation", required: false },
+    { id: "cursor_app", title: "修改 Cursor 安装", usedBy: "CRSR 补丁", status: (DENIED ? "denied" : "unknown") as "denied" | "unknown" | "ok", detail: DENIED ? "在系统设置 → 隐私与安全性 → App 管理 里允许 AetherHub。" : "还没申请过。", canRequest: true, settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles", required: false },
+    { id: "cursor_automation", title: "退出与重启 Cursor", usedBy: "冷切换、CRSR 补丁", status: "unknown" as "denied" | "unknown" | "ok", detail: "还没申请过。", canRequest: true, settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation", required: false },
   ],
 };
 
-// ── Sand ───────────────────────────────────────────────────────────────────
-
-const SAND_RELEASE: CursorRelease = {
-  version: "3.19.13",
-  platform: "macos",
-  downloads: [
-    {
-      architecture: "universal",
-      url: "https://downloads.cursor.com/production/90de2327392570a5f5f625c656c6749d228e6437/darwin/universal/Cursor-darwin-universal.dmg",
-    },
-  ],
-};
-
-const MARKERS = {
-  clientType: 23,
-  eligibility: 0,
-  managedLocalRoute: 1,
-  localRuntimeLoad: 1,
-  inferenceStream: 1,
-  agentHostEnablement: 2,
-  agentHostIdentity: 1,
-  agentHostMoveExec: 1,
-  managedSubagentRoute: 0,
-  managedSubagentSession: 0,
-  managedTaskTool: 1,
-  managedActionRoute: 1,
-  subagentResumeMode: 1,
-  subagentCompletionWake: 2,
-  subagentInteractionBubble: 1,
-  subagentModelVariants: 2,
-  contextWindow: 1,
-  inferenceEndpoint: 0,
-  grokbotStreamAuth: 0,
-};
-
-/**
- * 远程主机（remote SSH）预览：一台走网关、已装好、隧道已连；一台走代理、代理设置已配；
- * 一台连不上。第一台盘上还留着旧版「经本机网关」的改道——预览里要能看到那条红横幅。
- */
-const REMOTE_OVERVIEW: RemoteOverview = {
-  localCommit: "dd066f332fcea7382764400fde902f61920648d0",
-  detectedProxyPort: 7890,
-  hosts: EMPTY
-    ? []
-    : [
-        {
-          host: { host: "devbox-01", label: "公司工作站", route: "proxy", remotePort: 41777, proxyPort: null },
-          status: {
-            Ok: {
-              host: "devbox-01",
-              servers: [
-                { commit: "2ba48ff3f7514cc4643c52ca9f7b3173d9b66130", version: "3.18.9", root: "/home/u/.cursor-server/bin/linux-x64/2ba48ff3" },
-                { commit: "dd066f332fcea7382764400fde902f61920648d0", version: "3.19.13", root: "/home/u/.cursor-server/bin/linux-x64/dd066f33" },
-              ],
-              selected: { commit: "dd066f332fcea7382764400fde902f61920648d0", version: "3.19.13", root: "/home/u/.cursor-server/bin/linux-x64/dd066f33" },
-              versionSupported: true,
-              commitMatchesLocal: true,
-              markers: {
-                ...MARKERS,
-                clientType: 2,
-                agentHostEnablement: 0,
-                subagentCompletionWake: 0,
-                subagentModelVariants: 0,
-                inferenceEndpoint: 2,
-              },
-              patchedFiles: [
-                "out/vs/workbench/api/node/extensionHostProcess.js",
-                "extensions/cursor-agent-host/dist/main.js",
-                "extensions/cursor-agent-host/dist/4884.js",
-              ],
-              inferenceEndpoint: "http://127.0.0.1:41777",
-              complete: true,
-            },
-          },
-          tunnel: { spec: { host: "devbox-01", remotePort: 41777, localPort: 7890 }, phase: "connected", reconnects: 1, lastError: null, streams: 2 },
-          localPort: 7890,
-          proxyConfigured: "http://127.0.0.1:41777",
-          localListening: true,
-        },
-        {
-          // 代理模式：不改端点，Cursor 设置里的 HTTP_PROXY 指着隧道的远程口。隧道此刻在重连。
-          host: { host: "lab-2", label: "实验室", route: "proxy", remotePort: 21890, proxyPort: null },
-          status: {
-            Ok: {
-              host: "lab-2",
-              servers: [{ commit: "dd066f332fcea7382764400fde902f61920648d0", version: "3.19.13", root: "/home/u/.cursor-server/bin/linux-x64/dd066f33" }],
-              selected: { commit: "dd066f332fcea7382764400fde902f61920648d0", version: "3.19.13", root: "/home/u/.cursor-server/bin/linux-x64/dd066f33" },
-              versionSupported: true,
-              commitMatchesLocal: true,
-              markers: {
-                ...MARKERS,
-                clientType: 2,
-                agentHostEnablement: 0,
-                subagentCompletionWake: 0,
-                subagentModelVariants: 0,
-                inferenceEndpoint: 0,
-              },
-              patchedFiles: [
-                "out/vs/workbench/api/node/extensionHostProcess.js",
-                "extensions/cursor-agent-host/dist/main.js",
-              ],
-              inferenceEndpoint: null,
-              complete: true,
-            },
-          },
-          tunnel: {
-            spec: { host: "lab-2", remotePort: 21890, localPort: 7890 },
-            phase: "reconnecting",
-            reconnects: 2,
-            lastError: "远程端口被别的程序占着（中继起不来）。给这台主机换一个远程端口。",
-            streams: 0,
-          },
-          localPort: 7890,
-          proxyConfigured: "http://127.0.0.1:21890",
-          localListening: true,
-        },
-        {
-          host: { host: "gpu-box", label: "", route: "direct", remotePort: 41777, proxyPort: null },
-          status: { Err: "ssh gpu-box 失败（退出码 255）：Connection timed out during banner exchange\n连不上 gpu-box：确认网络 / VPN / ~/.ssh/config 里的 ProxyCommand。" },
-          tunnel: { spec: null, phase: "stopped", reconnects: 0, lastError: null, streams: 0 },
-          localPort: null,
-          proxyConfigured: null,
-          localListening: false,
-        },
-      ],
-};
-
-const SAND: SandStatus = {
-  cursorVersion: "3.19.13",
-  supportedVersion: "3.19.13",
-  versionSupported: true,
-  installed: !EMPTY,
-  complete: !EMPTY,
-  markers: EMPTY ? { ...MARKERS, clientType: 0 } : MARKERS,
-  remainingIde: 0,
-  foreignMarkers: 0,
-  legacyMarkers: 0,
-  patchedFiles: EMPTY ? [] : ["workbench.desktop.main.js", "4884.js", "main.js"],
-  dryRun: null,
-  backups: 2,
-  // 预览里模拟「老安装：自摘要关」——正是这一页要提示用户重新安装切到新默认的状态。
-  selfSummary: EMPTY ? null : false,
-  grok45ViaCua: EMPTY ? null : false,
-  inferenceEndpoint: null,
-  grokbotAuth: EMPTY ? "off" : "box_relay",
-  grokbotRelayConfigured: !EMPTY,
-  grokbotDirectConfigured: !EMPTY,
-};
+// ── CRSR ───────────────────────────────────────────────────────────────────
 
 const CRSR: CrsrStatus = {
   cursorVersion: "3.19.13",
@@ -1386,13 +1208,10 @@ const LOCAL_MODELS: LocalModel[] = [
   local("chatgpt/gpt-5.4", "chatgpt/gpt-5.4", "standard", "openai", "OpenAI"),
   local("chatgpt/gpt-5.5", "chatgpt/gpt-5.5", "standard", "openai", "OpenAI"),
   local("chatgpt/gpt-5.6-sol", "chatgpt/gpt-5.6-sol", "standard", "openai", "OpenAI"),
-  local("grok/grok-4.6", "grok/grok-4.6", "standard", "xai", "xAI"),
-  local("grok/grok-4.5", "grok/grok-4.5", "standard", "xai", "xAI"),
   local("provider/deepseek-v4-pro", "provider/deepseek-v4-pro", "standard", "provider", "供应商"),
   local("provider/deepseek-v4-flash", "provider/deepseek-v4-flash", "standard", "provider", "供应商"),
   local("provider/kimi-k3", "provider/kimi-k3", "standard", "provider", "供应商"),
   local("provider/qwen3.8-max", "provider/qwen3.8-max", "standard", "provider", "供应商"),
-  { ...local("grok/grok-imagine-image", "grok/grok-imagine-image", "standard", "xai", "xAI", [], "免费档没有额度，付费档按订阅计。"), modality: "image" },
   { ...local("chatgpt/gpt-image-2", "chatgpt/gpt-image-2", "standard", "openai", "OpenAI"), modality: "image" },
   { ...local("antigravity/gemini-3.1-flash-image", "antigravity/gemini-3.1-flash-image", "standard", "google", "Google", [], "按所选规格的画幅出图，确切像素由上游定。"), modality: "image" },
   { ...local("gemini-web/gemini-image", "gemini-web/gemini-image", "standard", "google", "Google", [], "尺寸由 Gemini 自己定；只做文生图，不能改图。"), modality: "image", fixedSize: "auto" },
@@ -1492,7 +1311,7 @@ export class Channel<T = unknown> {
 
 /** 真 Tauri 里把路径 / id 变成 WebView 能加载的地址；预览里只有游乐场的图会走它。 */
 export function convertFileSrc(filePath: string, protocol = "asset"): string {
-  return protocol === "nexus-image" ? fakeImageSrc(filePath) : `${protocol}://localhost/${encodeURIComponent(filePath)}`;
+  return protocol === "aetherhub-image" ? fakeImageSrc(filePath) : `${protocol}://localhost/${encodeURIComponent(filePath)}`;
 }
 
 export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -1694,7 +1513,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       return v(ACCOUNTS.length);
     case "accounts_export_dump":
       return v({
-        path: "/Users/me/.roviix/exports/nexus-accounts-20260903T080000Z.json",
+        path: "/Users/me/.roviix/exports/aetherhub-accounts-20260903T080000Z.json",
         count: ACCOUNTS.length,
       });
     case "accounts_copy_selected": {
@@ -1704,7 +1523,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       const hit = ACCOUNTS.filter((a) => ids.has(a.id));
       if (format === "json") {
         const entries = hit.map((a) => ({ email: a.email, ...(info[a.id]?.trim() ? { info: info[a.id] } : {}) }));
-        return delay(JSON.stringify({ format: "nexus-accounts/1", accounts: entries }, null, 2) as T, 200);
+        return delay(JSON.stringify({ format: "aetherhub-accounts/1", accounts: entries }, null, 2) as T, 200);
       }
       const tail =
         format === "email_password"
@@ -2094,17 +1913,6 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
     case "claude_import_text":
     case "claude_import_local":
       return delay({ accounts: [], skipped: [] } as T, 200);
-    case "grok_list":
-      return delay(GROK_ACCOUNTS.map((a) => ({ ...a })) as T, 120);
-    case "grok_set_media_override": {
-      // 手动放行 / 关掉生图生视频；null 改回自动探测。生效的资格 = 覆盖 > 探测。
-      const a = GROK_ACCOUNTS.find((x) => x.id === args?.id);
-      if (!a) return Promise.reject({ code: "invalid", message: "这个号已经不在了。" });
-      const value = (args?.value ?? null) as boolean | null;
-      a.mediaOverride = value;
-      a.mediaEligible = value ?? a.mediaProbe ?? null;
-      return delay({ ...a } as T, 200);
-    }
     case "kiro_list":
       return delay(KIRO_ACCOUNTS.map((a) => ({ ...a })) as T, 120);
     case "zcode_list":
@@ -2131,12 +1939,6 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
     case "perms_open_settings":
       return v(undefined);
 
-    case "sand_release":
-      return v(SAND_RELEASE);
-    case "sand_status":
-      return v(SAND);
-    case "sand_backups":
-      return v([]);
     case "crsr_status":
       return v(CRSR);
     case "crsr_backups":
@@ -2192,57 +1994,6 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
         } as T,
         300,
       );
-    case "sand_remote_overview":
-      return delay(REMOTE_OVERVIEW as T, 500);
-    case "sand_remote_hosts":
-      return v(REMOTE_OVERVIEW.hosts.map((h) => h.host));
-    case "sand_remote_tunnel_status": {
-      const h = REMOTE_OVERVIEW.hosts.find((x) => x.host.host === args?.host);
-      return v(h?.tunnel ?? { spec: null, phase: "stopped", reconnects: 0, lastError: null, streams: 0 });
-    }
-    case "sand_remote_tunnel_start": {
-      const h = REMOTE_OVERVIEW.hosts.find((x) => x.host.host === args?.host);
-      const remotePort = h?.host.remotePort ?? 41777;
-      const localPort = h?.localPort ?? 8788;
-      const t = { spec: { host: String(args?.host), remotePort, localPort }, phase: "connecting" as const, reconnects: 0, lastError: null, streams: 0 };
-      if (h) h.tunnel = t;
-      return v(t);
-    }
-    case "sand_remote_tunnel_stop": {
-      const h = REMOTE_OVERVIEW.hosts.find((x) => x.host.host === args?.host);
-      const t = { spec: null, phase: "stopped" as const, reconnects: 0, lastError: null, streams: 0 };
-      if (h) h.tunnel = t;
-      return v(t);
-    }
-    case "sand_remote_update_host": {
-      const next = args?.host as RemoteOverview["hosts"][number]["host"];
-      const slot = REMOTE_OVERVIEW.hosts.find((x) => x.host.host === next?.host);
-      if (slot) {
-        slot.host = next;
-        // 跟着 Rust 侧的语义：切到代理模式才有那份代理设置，切走就摘掉。
-        const local = next.proxyPort ?? REMOTE_OVERVIEW.detectedProxyPort ?? 7890;
-        slot.localPort = next.route === "proxy" ? local : null;
-        slot.proxyConfigured = next.route === "proxy" ? `http://127.0.0.1:${next.remotePort}` : null;
-      }
-      return delay(REMOTE_OVERVIEW.hosts.map((x) => x.host) as T, 400);
-    }
-    // 探针：隧道连着的那台报通，其余照实报断在第一跳——两种结果都要能在预览里看到。
-    case "sand_remote_probe": {
-      const h = REMOTE_OVERVIEW.hosts.find((x) => x.host.host === args?.host);
-      const port = h?.host.remotePort ?? 41777;
-      return delay(
-        (h?.host.route === "proxy" && h.tunnel.phase === "connected"
-          ? { ok: true, stage: "http", status: 404, detail: null, remotePort: port }
-          : {
-              ok: false,
-              stage: "tunnel",
-              status: null,
-              detail: `connect ECONNREFUSED 127.0.0.1:${port}`,
-              remotePort: port,
-            }) as T,
-        2600,
-      );
-    }
 
     // ── Mesh 共享网络 ──────────────────────────────────────────────────────────
     case "mesh_get_status":

@@ -5,22 +5,28 @@
 
 use crate::commands::events;
 use crate::state::AppState;
-use nexus_core::{AppError, Result};
-use nexus_gateway::models::CatalogEntry;
-use nexus_gateway::playground::{self, TryEvent};
-use nexus_gateway::reqlog::LogEntry;
-use nexus_gateway::sub_keys::{
+use aetherhub_core::{AppError, Result};
+use aetherhub_gateway::models::CatalogEntry;
+use aetherhub_gateway::playground::{self, TryEvent};
+use aetherhub_gateway::provider::doubao::{
+    DoubaoQrPoll, DoubaoQrStart, DoubaoSmsLoginResult, DoubaoSmsSendResult,
+};
+use aetherhub_gateway::provider::PoolBatchImportResult;
+use aetherhub_gateway::reqlog::LogEntry;
+use aetherhub_gateway::sub_keys::{
     SubKeyCreated, SubKeyInput, SubKeyPatch, SubKeyStatement, SubKeyView,
 };
-use nexus_gateway::provider::PoolBatchImportResult;
-use nexus_gateway::{
-    local_lan_ipv4s, probe_exit_ip, BundleExportOptions, BundleExportResult, BundleImportOptions,
-    BundleImportResult, ChannelInput, ChannelPatch, ExitIpProbe, GatewaySettings, GatewayStatus,
-    MediaJob, ModelRoutingRow, PlatformAccountView, ProxyTestOutcome, RecentRequest, RoutingPolicy,
-    SettingsPatch, UsageSummary,
+use aetherhub_gateway::{
+    local_lan_ipv4s, probe_exit_ip, AccountIsolationOutcome, AutoPinOutcome, BundleExportOptions,
+    BundleExportResult, BundleImportOptions, BundleImportResult, BundleInspectResult, ChannelInput,
+    ChannelKeepalivePatch, ChannelPatch, DoubaoLocalProbe, ExitIpProbe, GatewaySettings,
+    GatewayStatus, KeepalivePreset, KeepaliveStatus, KeepaliveSweepReport,
+    LocalClientImportOutcome, LocalClientRadarItem, MediaJob, ModelRoutingRow, PlatformAccountView,
+    ProxyTestOutcome, QuietHoursConfig, RecentRequest, RoutingPolicy, SettingsPatch,
+    UnifiedPlatformPool, UsageSummary,
 };
-use nexus_playground::Endpoint;
-use nexus_store::activity;
+use aetherhub_playground::Endpoint;
+use aetherhub_store::activity;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -70,11 +76,31 @@ pub fn gateway_models(state: State<'_, AppState>) -> Vec<CatalogEntry> {
     state.gateway.catalog()
 }
 
+/// 一键刷新 ChatGPT 及全部活跃内置号池的实时模型目录（按区域每池抽 1 个健康号探源并广播写回同组账号）。
+#[tauri::command]
+pub async fn gateway_refresh_all_catalogs(
+    state: State<'_, AppState>,
+) -> Result<aetherhub_gateway::service::CatalogRefreshOutcome> {
+    let out = state.gateway.refresh_all_catalogs().await;
+    activity::info(
+        &state.db,
+        "gateway",
+        None,
+        format!(
+            "全渠道模型目录同步完成：更新 {} 个号池 / {} 个账号（合计 {} 个模型，异常 {}）",
+            out.refreshed_pools,
+            out.refreshed_providers,
+            out.total_models,
+            out.errors.len()
+        ),
+    );
+    Ok(out)
+}
+
 #[tauri::command]
 pub async fn gateway_start(state: State<'_, AppState>) -> Result<GatewayStatus> {
     let proxy = state.gateway.settings().proxy_url;
-    nexus_playground::set_outbound_proxy(proxy.clone());
-    nexus_grokbot::set_outbound_proxy(proxy);
+    aetherhub_playground::set_outbound_proxy(proxy);
     let status = state.gateway.start().await?;
     if let Some(r) = &status.running {
         activity::info(
@@ -100,8 +126,7 @@ pub fn gateway_update_settings(
     patch: SettingsPatch,
 ) -> Result<GatewaySettings> {
     let settings = state.gateway.update_settings(patch)?;
-    nexus_playground::set_outbound_proxy(settings.proxy_url.clone());
-    nexus_grokbot::set_outbound_proxy(settings.proxy_url.clone());
+    aetherhub_playground::set_outbound_proxy(settings.proxy_url.clone());
     Ok(settings)
 }
 
@@ -116,15 +141,15 @@ pub async fn gateway_test_proxy(
 #[tauri::command(async)]
 pub fn gateway_proxy_nodes_list(
     state: State<'_, AppState>,
-) -> Vec<nexus_store::proxy_nodes::ProxyNode> {
+) -> Vec<aetherhub_store::proxy_nodes::ProxyNode> {
     state.gateway.list_proxy_nodes()
 }
 
 #[tauri::command(async)]
 pub fn gateway_proxy_node_upsert(
     state: State<'_, AppState>,
-    input: nexus_store::proxy_nodes::ProxyNodeInput,
-) -> Result<nexus_store::proxy_nodes::ProxyNode> {
+    input: aetherhub_store::proxy_nodes::ProxyNodeInput,
+) -> Result<aetherhub_store::proxy_nodes::ProxyNode> {
     state.gateway.upsert_proxy_node(input)
 }
 
@@ -136,7 +161,7 @@ pub fn gateway_proxy_node_delete(state: State<'_, AppState>, node_id: String) ->
 #[tauri::command(async)]
 pub fn gateway_account_proxy_bindings_list(
     state: State<'_, AppState>,
-) -> Vec<nexus_store::proxy_nodes::AccountProxyBinding> {
+) -> Vec<aetherhub_store::proxy_nodes::AccountProxyBinding> {
     state.gateway.list_account_proxy_bindings()
 }
 
@@ -146,7 +171,7 @@ pub fn gateway_account_proxy_bind(
     platform: String,
     account_id: String,
     node_id: Option<String>,
-) -> Result<Vec<nexus_store::proxy_nodes::AccountProxyBinding>> {
+) -> Result<Vec<aetherhub_store::proxy_nodes::AccountProxyBinding>> {
     state
         .gateway
         .bind_account_proxy(&platform, &account_id, node_id.as_deref())
@@ -156,8 +181,8 @@ pub fn gateway_account_proxy_bind(
 pub fn gateway_account_proxy_auto_assign(
     state: State<'_, AppState>,
     platform: String,
-    mode: Option<nexus_store::proxy_nodes::AutoAssignMode>,
-) -> Result<nexus_store::proxy_nodes::AutoAssignOutcome> {
+    mode: Option<aetherhub_store::proxy_nodes::AutoAssignMode>,
+) -> Result<aetherhub_store::proxy_nodes::AutoAssignOutcome> {
     state
         .gateway
         .auto_assign_account_proxies(&platform, mode.unwrap_or_default())
@@ -167,7 +192,7 @@ pub fn gateway_account_proxy_auto_assign(
 pub fn gateway_set_route(
     state: State<'_, AppState>,
     client: String,
-    route: Option<nexus_gateway::routes::ClientRoute>,
+    route: Option<aetherhub_gateway::routes::ClientRoute>,
 ) -> Result<GatewayStatus> {
     state.gateway.set_route(&client, route, None)?;
     state.gateway.status()
@@ -453,13 +478,41 @@ pub fn gateway_local_ips() -> Vec<String> {
     local_lan_ipv4s()
 }
 
+#[tauri::command(async)]
+pub fn bundle_inspect(
+    state: State<'_, AppState>,
+    text: String,
+    platform: Option<String>,
+    safe_disabled: Option<bool>,
+    protect_existing: Option<bool>,
+    allow_expired: Option<bool>,
+) -> Result<BundleInspectResult> {
+    state.gateway.inspect_bundle(BundleImportOptions {
+        text,
+        platform,
+        note: None,
+        auto_channel: false,
+        safe_disabled: safe_disabled.unwrap_or(true),
+        protect_existing: protect_existing.unwrap_or(true),
+        allow_expired: allow_expired.unwrap_or(false),
+        proxy_node_id: None,
+        auto_pin_machine_id: true,
+    })
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn bundle_import(
     state: State<'_, AppState>,
     text: String,
     platform: Option<String>,
     note: Option<String>,
     auto_channel: Option<bool>,
+    safe_disabled: Option<bool>,
+    protect_existing: Option<bool>,
+    allow_expired: Option<bool>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
 ) -> Result<BundleImportResult> {
     let res = state
         .gateway
@@ -468,6 +521,11 @@ pub async fn bundle_import(
             platform,
             note,
             auto_channel: auto_channel.unwrap_or(true),
+            safe_disabled: safe_disabled.unwrap_or(false),
+            protect_existing: protect_existing.unwrap_or(true),
+            allow_expired: allow_expired.unwrap_or(false),
+            proxy_node_id,
+            auto_pin_machine_id: auto_pin_machine_id.unwrap_or(true),
         })
         .await?;
     activity::info(
@@ -475,8 +533,8 @@ pub async fn bundle_import(
         "accounts",
         None,
         format!(
-            "统一 JSON 导入：成功 {} 个账号（跳过 {}）",
-            res.accepted, res.failed
+            "统一 JSON 导入：成功 {} 个账号（修复 {}，拦截 {}，防降级 {}，跳过 {}）",
+            res.accepted, res.repaired, res.blocked, res.protected, res.failed
         ),
     );
     Ok(res)
@@ -556,8 +614,16 @@ pub fn gateway_set_routing_policy(
         None,
         format!(
             "已更新多厂商路由优先级（统一聚合：{}，跨通道容灾：{}，专属覆盖 {} 个模型）",
-            if saved.unified_bare_routing { "开" } else { "关" },
-            if saved.cross_channel_failover { "开" } else { "关" },
+            if saved.unified_bare_routing {
+                "开"
+            } else {
+                "关"
+            },
+            if saved.cross_channel_failover {
+                "开"
+            } else {
+                "关"
+            },
             saved.model_priorities.len()
         ),
     );
@@ -629,9 +695,331 @@ pub fn pool_preset_batch_import(
     Ok(res)
 }
 
+#[tauri::command(async)]
+pub fn doubao_probe_local(state: State<'_, AppState>) -> DoubaoLocalProbe {
+    state.gateway.probe_local_doubao()
+}
+
+#[tauri::command]
+pub async fn doubao_qr_start(
+    state: State<'_, AppState>,
+    account_name: Option<String>,
+    proxy_node_id: Option<String>,
+) -> Result<DoubaoQrStart> {
+    state
+        .gateway
+        .start_doubao_qr_login(account_name, proxy_node_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn doubao_qr_poll(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<DoubaoQrPoll> {
+    let res = state.gateway.poll_doubao_qr_login(&session_id).await?;
+    if let Some(ref saved) = res.provider {
+        activity::info(
+            &state.db,
+            "accounts",
+            Some(saved.name.as_str()),
+            "已通过内置扫码登录导入豆包账号（并自动锁定独立固定机器码）",
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn doubao_qr_cancel(state: State<'_, AppState>, session_id: String) -> bool {
+    state.gateway.cancel_doubao_qr_login(&session_id)
+}
+
+#[tauri::command]
+pub async fn doubao_sms_send(
+    state: State<'_, AppState>,
+    phone: String,
+    country_code: Option<String>,
+    account_name: Option<String>,
+    proxy_node_id: Option<String>,
+) -> Result<DoubaoSmsSendResult> {
+    state
+        .gateway
+        .send_doubao_sms_code(&phone, country_code.as_deref(), account_name, proxy_node_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn doubao_sms_login(
+    state: State<'_, AppState>,
+    session_id: String,
+    code: String,
+    auto_pin_machine_id: Option<bool>,
+) -> Result<DoubaoSmsLoginResult> {
+    let res = state
+        .gateway
+        .complete_doubao_sms_login(&session_id, &code, auto_pin_machine_id.unwrap_or(true))
+        .await?;
+    activity::info(
+        &state.db,
+        "accounts",
+        Some(res.provider.name.as_str()),
+        "已通过手机验证码登录导入豆包账号",
+    );
+    Ok(res)
+}
+
+#[tauri::command(async)]
+pub fn gateway_account_auto_pin_machine_ids(
+    state: State<'_, AppState>,
+    platform: Option<String>,
+) -> Result<AutoPinOutcome> {
+    let out = state
+        .gateway
+        .auto_pin_missing_machine_ids(platform.as_deref())?;
+    if out.pinned > 0 {
+        activity::info(
+            &state.db,
+            "accounts",
+            platform.as_deref(),
+            format!(
+                "已为 {} 个账号批量生成独立 64 位固定机器码（已有 {} / 共 {}）",
+                out.pinned, out.already_pinned, out.total
+            ),
+        );
+    }
+    Ok(out)
+}
+
+#[tauri::command(async)]
+pub fn gateway_apply_account_isolation(
+    state: State<'_, AppState>,
+    platform: String,
+    account_id: String,
+    account_label: String,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
+) -> Result<AccountIsolationOutcome> {
+    state.gateway.apply_account_isolation(
+        &platform,
+        &account_id,
+        &account_label,
+        proxy_node_id.as_deref(),
+        auto_pin_machine_id.unwrap_or(true),
+    )
+}
+
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub fn pool_builtin_batch_import(
+    state: State<'_, AppState>,
+    platform: String,
+    lines: String,
+    base_url: Option<String>,
+    models: Option<Vec<String>>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
+    safe_disabled: Option<bool>,
+) -> Result<PoolBatchImportResult> {
+    let res = state.gateway.batch_import_builtin_pool_with_isolation(
+        &platform,
+        &lines,
+        base_url.as_deref(),
+        models,
+        proxy_node_id.as_deref(),
+        auto_pin_machine_id.unwrap_or(true),
+        safe_disabled.unwrap_or(false),
+    );
+    if res.imported > 0 {
+        activity::info(
+            &state.db,
+            "accounts",
+            None,
+            format!("{platform} 号池批量导入 {} 个账号", res.imported),
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command(async)]
+pub fn local_clients_scan(state: State<'_, AppState>) -> Result<Vec<LocalClientRadarItem>> {
+    Ok(state.gateway.scan_local_clients())
+}
+
+#[tauri::command]
+pub async fn local_client_import(
+    state: State<'_, AppState>,
+    platform: String,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
+) -> Result<LocalClientImportOutcome> {
+    let out = state
+        .gateway
+        .import_local_client_with_isolation(
+            &platform,
+            proxy_node_id.as_deref(),
+            auto_pin_machine_id.unwrap_or(true),
+        )
+        .await?;
+    if out.imported > 0 {
+        activity::info(
+            &state.db,
+            "accounts",
+            out.names.first().map(String::as_str),
+            &out.message,
+        );
+    }
+    Ok(out)
+}
+
+#[tauri::command(async)]
+pub fn gateway_pool_overview(state: State<'_, AppState>) -> Result<Vec<UnifiedPlatformPool>> {
+    Ok(state.gateway.pool_overview())
+}
+
+#[tauri::command(async)]
+pub fn gateway_pool_set_members(
+    state: State<'_, AppState>,
+    platform: String,
+    account_ids: Vec<String>,
+) -> Result<GatewayStatus> {
+    let count = account_ids.len();
+    let status = state.gateway.pool_set_members(&platform, account_ids)?;
+    activity::info(
+        &state.db,
+        "gateway",
+        None,
+        format!("更新 {platform} 聚合号池参战成员（{count} 个账号）"),
+    );
+    Ok(status)
+}
+
+#[tauri::command(async)]
+pub fn gateway_pool_toggle_account(
+    state: State<'_, AppState>,
+    platform: String,
+    account_id: String,
+    enrolled: bool,
+) -> Result<GatewayStatus> {
+    let status = state
+        .gateway
+        .pool_toggle_account(&platform, &account_id, enrolled)?;
+    activity::info(
+        &state.db,
+        "gateway",
+        Some(account_id.as_str()),
+        format!(
+            "{} {platform} 聚合号池",
+            if enrolled { "加入" } else { "移出" }
+        ),
+    );
+    Ok(status)
+}
+
 #[tauri::command]
 pub async fn gateway_probe_exit_ip(proxy_url: Option<String>) -> Result<ExitIpProbe> {
     probe_exit_ip(proxy_url.as_deref())
         .await
         .map_err(AppError::invalid)
+}
+
+#[tauri::command(async)]
+pub fn keepalive_status(state: State<'_, AppState>) -> Result<KeepaliveStatus> {
+    Ok(state.gateway.keepalive_status())
+}
+
+#[tauri::command(async)]
+pub fn keepalive_set_config(
+    state: State<'_, AppState>,
+    enabled: Option<bool>,
+    auto_resync_local: Option<bool>,
+    interval_secs: Option<u64>,
+    preset: Option<KeepalivePreset>,
+    quiet_hours: Option<QuietHoursConfig>,
+    reset_channels: Option<bool>,
+) -> Result<KeepaliveStatus> {
+    let status = state.gateway.keepalive_set_config(
+        enabled,
+        auto_resync_local,
+        interval_secs,
+        preset,
+        quiet_hours,
+        reset_channels,
+    )?;
+    activity::info(
+        &state.db,
+        "keepalive",
+        None,
+        format!(
+            "更新全渠道保活配置：{}，本机热同步 {}，周期 {}s",
+            if status.enabled {
+                "已开启"
+            } else {
+                "已暂停"
+            },
+            if status.auto_resync_local {
+                "开"
+            } else {
+                "关"
+            },
+            status.interval_secs
+        ),
+    );
+    Ok(status)
+}
+
+#[tauri::command(async)]
+pub fn keepalive_set_channel_config(
+    state: State<'_, AppState>,
+    patch: ChannelKeepalivePatch,
+) -> Result<KeepaliveStatus> {
+    let plat = patch.platform.clone();
+    let status = state.gateway.keepalive_set_channel_config(patch)?;
+    activity::info(
+        &state.db,
+        "keepalive",
+        Some(&plat),
+        format!("已更新 {plat} 渠道个性化保活策略"),
+    );
+    Ok(status)
+}
+
+#[tauri::command(async)]
+pub fn keepalive_reset_circuit(
+    state: State<'_, AppState>,
+    platform: Option<String>,
+) -> Result<KeepaliveStatus> {
+    let status = state.gateway.keepalive_reset_circuit(platform.as_deref());
+    activity::info(
+        &state.db,
+        "keepalive",
+        platform.as_deref(),
+        match platform.as_deref() {
+            Some(p) => format!("已重置 {p} 保活熔断器与退避状态"),
+            None => "已重置全部渠道保活熔断器".to_string(),
+        },
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn keepalive_run_now(
+    state: State<'_, AppState>,
+    platform: Option<String>,
+) -> Result<KeepaliveSweepReport> {
+    let report = state.gateway.keepalive_run_now(platform.as_deref()).await;
+    activity::info(
+        &state.db,
+        "keepalive",
+        platform.as_deref(),
+        format!(
+            "手动保活巡检完成（{}）：检查 {} 个，续期 {}，心跳 {}，本机热同步 {}，异常 {}",
+            platform.as_deref().unwrap_or("全部渠道"),
+            report.checked,
+            report.refreshed,
+            report.heartbeats,
+            report.resynced,
+            report.errors
+        ),
+    );
+    Ok(report)
 }

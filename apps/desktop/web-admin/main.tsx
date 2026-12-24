@@ -131,7 +131,7 @@ function AdminRoot() {
           </div>
 
           <p className="wadmin-desc">
-            输入管理口令以进入控制台。若忘记口令，可在服务器终端运行 <code className="mono">nexusd admin-token</code> 查看或重置。
+            输入管理口令以进入控制台。若忘记口令，可在服务器终端运行 <code className="mono">aetherhubd admin-token</code> 查看或重置。
           </p>
 
           <div className="wadmin-field">

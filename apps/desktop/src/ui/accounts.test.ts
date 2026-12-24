@@ -7,8 +7,11 @@ import {
   applyPlanFilter,
   applyQuotaFilter,
   canServeTraffic,
+  isIdeSession,
+  isWebSession,
   matchesQuery,
   quotaState,
+  sessionOnly,
   sortAccounts,
   summarize,
   type AccountFacets,
@@ -67,22 +70,46 @@ describe("quotaState / filters / summarize", () => {
   });
 
   it("counts every account into exactly one availability so the bar adds up", () => {
+    const ide = acct({ availability: "ide_session", hasRefresh: false, hasAccess: true, accessTokenType: "session", accessExpiresAt: "2099-01-01T00:00:00Z" });
+    const web = acct({ availability: "web_session", hasRefresh: false, hasAccess: true, accessTokenType: "web", accessExpiresAt: "2099-01-01T00:00:00Z" });
+    const keyOnly = acct({ availability: "api_key", hasRefresh: false, hasAccess: false, hasApiKey: true });
     const list = [
       acct({ usage: usage({ totalPercentUsed: 10 }) }),
-      acct({ availability: "session", hasRefresh: false, hasAccess: true, accessExpiresAt: "2099-01-01T00:00:00Z" }),
+      ide,
+      web,
+      keyOnly,
       acct({ availability: "dead" }),
       acct({ availability: "logged_out", hasRefresh: false }),
     ];
     const s = summarize(list);
-    expect(s.by).toEqual({ long_lived: 1, session: 1, api_key: 0, logged_out: 1, dead: 1 });
+    expect(s.by).toEqual({
+      long_lived: 1,
+      ide_session: 1,
+      web_session: 1,
+      api_key: 1,
+      logged_out: 1,
+      dead: 1,
+    });
     expect(Object.values(s.by).reduce((a, b) => a + b, 0)).toBe(s.total);
-    expect(s.quota).toEqual({ ok: 1, warn: 0, full: 0, unknown: 3 });
-    expect(s.refreshable).toBe(3);
+    expect(s.quota).toEqual({ ok: 1, warn: 0, full: 0, unknown: 5 });
+    expect(s.refreshable).toBe(5);
     expect(applyAvailFilter(list, "long_lived")).toHaveLength(1);
+    expect(applyAvailFilter(list, "ide_session").map((a) => a.id)).toEqual([ide.id]);
+    expect(applyAvailFilter(list, "web_session").map((a) => a.id)).toEqual([web.id]);
+    expect(applyAvailFilter(list, "api_key").map((a) => a.id)).toEqual([keyOnly.id]);
     expect(applyAvailFilter(list, "logged_out")).toHaveLength(1);
-    expect(applyAvailFilter(list, "all")).toHaveLength(4);
+    expect(applyAvailFilter(list, "dead")).toHaveLength(1);
+    expect(applyAvailFilter(list, "all")).toHaveLength(6);
     expect(applyQuotaFilter(list, "ok")).toHaveLength(1);
-    expect(applyQuotaFilter(list, "unknown")).toHaveLength(3);
+    expect(applyQuotaFilter(list, "unknown")).toHaveLength(5);
+
+    expect(sessionOnly(ide)).toBe(true);
+    expect(sessionOnly(web)).toBe(true);
+    expect(sessionOnly(keyOnly)).toBe(false);
+    expect(isIdeSession(ide)).toBe(true);
+    expect(isIdeSession(web)).toBe(false);
+    expect(isWebSession(web)).toBe(true);
+    expect(isWebSession(ide)).toBe(false);
   });
 });
 
@@ -330,7 +357,8 @@ describe("resetInShort", () => {
 describe("canServeTraffic", () => {
   it("lets live, session-only and key-only accounts into the gateway pool", () => {
     expect(canServeTraffic(acct())).toBe(true);
-    expect(canServeTraffic(acct({ availability: "session", hasRefresh: false, hasAccess: true }))).toBe(true);
+    expect(canServeTraffic(acct({ availability: "ide_session", hasRefresh: false, hasAccess: true }))).toBe(true);
+    expect(canServeTraffic(acct({ availability: "web_session", hasRefresh: false, hasAccess: true }))).toBe(true);
     expect(canServeTraffic(acct({ availability: "api_key", hasRefresh: false, hasApiKey: true }))).toBe(true);
   });
 

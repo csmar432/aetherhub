@@ -381,7 +381,7 @@ if (want("errors")) {
 }
 
 // ======================================================================
-// D. 提示词缓存：Kiro 不报缓存，网关按实测的规则预测（crates/nexus-gateway/src/kiro/cache.rs）。
+// D. 提示词缓存：Kiro 不报缓存，网关按实测的规则预测（crates/aetherhub-gateway/src/kiro/cache.rs）。
 //    这里核对预测接上了线：同一个会话的后几轮要报出 cache_read，开头改一个字就是冷的，账本记的
 //    和客户端看到的是同一组数。「空闲 5 分钟失效」要等太久，只在单元测试里测。
 //    gpt 系列的上游缓存按会话号路由，会话号是网关从开场白推出来的（inbound::parse::conversation_key），

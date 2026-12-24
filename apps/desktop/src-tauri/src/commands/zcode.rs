@@ -4,10 +4,10 @@
 //! 用户在那边登录一次，这里直接读。所以入口只有两个——从本机客户端导入，或者粘贴一把 key。
 
 use crate::state::AppState;
-use nexus_core::{Result, ZcodeAccountId};
-use nexus_store::activity;
-use nexus_zcode::service::ImportReport;
-use nexus_zcode::{ZcodeAccount, ZcodeProvider};
+use aetherhub_core::{Result, ZcodeAccountId};
+use aetherhub_store::activity;
+use aetherhub_zcode::service::ImportReport;
+use aetherhub_zcode::{ZcodeAccount, ZcodeProvider};
 use serde::Serialize;
 use tauri::State;
 
@@ -37,9 +37,45 @@ pub fn zcode_probe_client(state: State<'_, AppState>) -> Result<ClientProbe> {
 pub fn zcode_import_client(
     state: State<'_, AppState>,
     note: Option<String>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
 ) -> Result<ImportReport> {
     let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let raw_proxy_node = proxy_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let wants_proxy = raw_proxy_node.is_some();
+    let (resolved_node_id, _proxy_url) = if wants_proxy {
+        super::accounts::resolve_login_proxy(
+            &state,
+            raw_proxy_node.clone(),
+            "从本机导入 ZCode 账号",
+        )?
+    } else {
+        (None, None)
+    };
     let report = state.zcode.import_from_client(note.as_deref())?;
+    let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+    if should_isolate {
+        let node_for_isolation =
+            if raw_proxy_node.as_deref() == Some("__auto__") && report.accounts.len() > 1 {
+                Some("__auto__")
+            } else {
+                resolved_node_id.as_deref().or(raw_proxy_node.as_deref())
+            };
+        let auto_pin = auto_pin_machine_id.unwrap_or(true);
+        for a in &report.accounts {
+            let _ = state.gateway.apply_account_isolation(
+                "zcode",
+                a.id.as_str(),
+                &a.label(),
+                node_for_isolation,
+                auto_pin,
+            );
+        }
+    }
     log_import(&state, &report, "从本机 ZCode 客户端导入");
     Ok(report)
 }
@@ -50,13 +86,45 @@ pub fn zcode_import_text(
     text: String,
     provider: Option<String>,
     note: Option<String>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
 ) -> Result<ImportReport> {
     let provider = provider
         .as_deref()
         .map(ZcodeProvider::parse)
         .unwrap_or(ZcodeProvider::Zai);
     let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let raw_proxy_node = proxy_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let wants_proxy = raw_proxy_node.is_some();
+    let (resolved_node_id, _proxy_url) = if wants_proxy {
+        super::accounts::resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 ZCode 凭证")?
+    } else {
+        (None, None)
+    };
     let report = state.zcode.import_text(&text, provider, note.as_deref())?;
+    let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+    if should_isolate {
+        let node_for_isolation =
+            if raw_proxy_node.as_deref() == Some("__auto__") && report.accounts.len() > 1 {
+                Some("__auto__")
+            } else {
+                resolved_node_id.as_deref().or(raw_proxy_node.as_deref())
+            };
+        let auto_pin = auto_pin_machine_id.unwrap_or(true);
+        for a in &report.accounts {
+            let _ = state.gateway.apply_account_isolation(
+                "zcode",
+                a.id.as_str(),
+                &a.label(),
+                node_for_isolation,
+                auto_pin,
+            );
+        }
+    }
     log_import(&state, &report, "已导入 ZCode 账号");
     Ok(report)
 }
@@ -122,4 +190,18 @@ pub fn zcode_set_note(
     state
         .zcode
         .set_note(&ZcodeAccountId::from_raw(id), note.as_deref())
+}
+
+#[tauri::command]
+pub async fn zcode_refresh_quota(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<aetherhub_zcode::ZcodeQuotaSummary> {
+    let summary = state.zcode.refresh_quota(&id).await?;
+    // 同步触发每日账本持久化，确保卡片与代理节点智能分配器立即可见最新余额。
+    let _ = state
+        .gateway
+        .keepalive_run_daily_now(Some("zcode"), Some("credits_sync"), Some(&id))
+        .await;
+    Ok(summary)
 }

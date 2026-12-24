@@ -1,205 +1,170 @@
 /* ============================================================
-   Nexus 设计 token —— 桌面端与配套网站共享的那一层。
-   来源是上游那个网站的 `globals.css` 的 `:root`（`shop/…` 这类路径指向未公开的上游
-   仓库，是出处标注，不是本仓库里缺了文件；见 CONTRIBUTING）。**只放变量，不放组件
-   样式**：两边的组件各自实现（桌面是 SPA，网站是 Next.js），共享 token 零成本，
-   又足以保证观感是一家人（ARCHITECTURE D2）。
-
-   改配色先改这里。
-
-   两套主题：`:root` 是暗色（默认，没打 data-theme 也成立），
-   `:root[data-theme="light"]` 是亮色。组件样式**只许引用变量**，不许写死颜色 ——
-   任何一个 `#1a2024` 都会在亮色里变成一块黑斑。
-   变量按「说的是什么」命名而不是按颜色：`--field-bg` 而不是 `--gray-800`，
-   两套主题各自决定它长什么样。
+   AetherHub（灵枢网关）专属设计 Token：
+   - 暗色主题：曜石灵枢（Obsidian Aether）—— 深空曜石底 + 青蓝星轨 + 暖琥珀灵枢核心
+   - 亮色主题：青瓷灵枢（Porcelain Aether）—— 素瓷白纸 + 深翠青 + 琥珀金点睛
    ============================================================ */
 :root {
   color-scheme: dark;
 
-  /* ── 底 ─────────────────────────────────────────────────────────────── */
-  /* 层级语言：精致的曜石深空灰阶（Obsidian Slate），告别死黑与发绿的发丝杂色。
-     三层实色配合 1px 内高光，构筑出如 Raycast / Linear 般温润扎实的机械重金属与精密数码质感。 */
-  --color-paper: #090a0c;   /* 页面主底色：深邃但不死黑 */
-  --color-surface: #111316; /* 卡片、面板、浮层表面 */
-  --color-canvas: #16181d;  /* 内嵌槽位：输入框、代码块、内嵌条 */
-  --color-sidebar: #0d0e11; /* 应用侧边栏，微深半阶锚定视窗 */
-  --color-sunken: #0b0c0f;  /* 次级凹陷槽位：会话树列表 */
-  --color-raised: #181b20;  /* 悬浮抬升表面 */
-  --surface-hover: #15181c; /* 整卡可点时 hover 的受光提亮底 */
+  /* ── 底（曜石深空灰蓝阶，与 AetherHub 图标材质一致） ───────────────────── */
+  --color-paper: #07090e;   /* 页面主底色：深空曜石 */
+  --color-surface: #10141d; /* 卡片、面板、浮层表面 */
+  --color-canvas: #151a25;  /* 内嵌槽位：输入框、代码块、内嵌条 */
+  --color-sidebar: #0b0e15; /* 应用侧边栏，锚定视窗 */
+  --color-sunken: #090c12;  /* 次级凹陷槽位：会话树列表 */
+  --color-raised: #181e2b;  /* 悬浮抬升表面 */
+  --surface-hover: #141a26; /* 整卡可点时 hover 的受光提亮底 */
 
   /* ── 字 ─────────────────────────────────────────────────────────────── */
-  --color-ink: #f0f3f5;     /* 主文本：高对比度但温和的冷纯白 */
-  --color-ink-2: #c4cdd2;   /* 次级主字：指标次标、表格副列 */
-  --color-muted: #8c979e;   /* 说明文字、字段标签（对比度 > 5:1） */
-  --color-faint: #636f77;   /* 弱提示、占位符、次要时间戳 */
-  --color-dim: #454f55;     /* 最弱一档：分割点、禁用文字链 */
+  --color-ink: #f1f5f9;     /* 主文本：温和清亮的月白 */
+  --color-ink-2: #cbd5e1;   /* 次级主字：指标次标、表格副列 */
+  --color-muted: #8b9bb0;   /* 说明文字、字段标签 */
+  --color-faint: #64748b;   /* 弱提示、占位符、次要时间戳 */
+  --color-dim: #445063;     /* 最弱一档：分割点、禁用文字链 */
 
   /* ── 线 ─────────────────────────────────────────────────────────────── */
-  --color-line: rgba(255, 255, 255, 0.07);    /* 极其精细的结构发丝线 */
-  --line-soft: rgba(255, 255, 255, 0.04);     /* 行与行之间的微弱呼吸分割 */
-  --line-strong: rgba(255, 255, 255, 0.13);   /* hover 与聚焦时的提亮边界 */
-  --pop-line: rgba(255, 255, 255, 0.11);      /* 浮层（弹窗 / 抽屉 / 下拉）的实边 */
+  --color-line: rgba(148, 184, 218, 0.09);    /* 精细星轨发丝线 */
+  --line-soft: rgba(148, 184, 218, 0.05);     /* 行间微弱呼吸分割 */
+  --line-strong: rgba(148, 184, 218, 0.16);   /* hover 与聚焦时的提亮边界 */
+  --pop-line: rgba(148, 184, 218, 0.14);      /* 浮层（弹窗 / 抽屉 / 下拉）的实边 */
 
-  /* ── 品牌色 ─────────────────────────────────────────────────────────── */
-  --accent: #2dd4a0;
-  --accent-dim: #16b489;
-  --accent-soft: rgba(45, 212, 160, 0.1);
-  --accent-line: rgba(45, 212, 160, 0.32);
-  --nav-ring: rgba(45, 212, 160, 0.32);
-  --accent-grad: linear-gradient(135deg, #4ade80 0%, #2dd4a0 50%, #0d9488 100%);
-  --accent-ink: #04241c;
+  /* ── AetherHub 品牌色（星轨青 × 灵枢金） ───────────────────────────────── */
+  --accent: #2dd4bf;
+  --accent-dim: #14b8a6;
+  --accent-gold: #f59e0b;
+  --accent-gold-soft: rgba(245, 158, 11, 0.12);
+  --accent-soft: rgba(45, 212, 191, 0.11);
+  --accent-line: rgba(45, 212, 191, 0.34);
+  --nav-ring: rgba(45, 212, 191, 0.32);
+  --accent-grad: linear-gradient(135deg, #38bdf8 0%, #2dd4bf 55%, #0d9488 100%);
+  --accent-ink: #042022;
 
-  --ok: #2dd4a0;
+  --ok: #2dd4bf;
   --warn: #f59e0b;
-  --bad: #ef4444;
-  --bad-ink: #2b0c09;
-  --bad-soft: rgba(239, 68, 68, 0.12);
+  --bad: #f43f5e;
+  --bad-ink: #2b0910;
+  --bad-soft: rgba(244, 63, 94, 0.12);
   --warn-soft: rgba(245, 158, 11, 0.12);
-  --info: #6366f1;
-  --info-text: #a5b4fc;
+  --info: #38bdf8;
+  --info-text: #7dd3fc;
   --team: #0ea5e9;
   --team-text: #7dd3fc;
-  /* 订阅档徽章：入门档借 --info（靛），团队档借 --team（天蓝），加量档一道紫，最高档一条
-     三色渐变。都和三种状态色（绿 / 琥珀 / 红）错开：档位不能被读成「这个号出问题了」。 */
+  /* 订阅档徽章 */
   --tier-max: #a855f7;
   --tier-max-text: #d8b4fe;
-  --tier-ultra-a: #f0abfc;
-  --tier-ultra-b: #a78bfa;
-  --tier-ultra-c: #fcd34d;
+  --tier-ultra-a: #38bdf8;
+  --tier-ultra-b: #2dd4bf;
+  --tier-ultra-c: #fbbf24;
 
   /* ── 材质与光影 ───────────────────────────────────────────────────────── */
-  --lift-1: 0 1px 2px rgba(0, 0, 0, 0.35), 0 2px 6px -1px rgba(0, 0, 0, 0.2);
-  --lift-2: 0 4px 12px rgba(0, 0, 0, 0.4), 0 16px 36px -6px rgba(0, 0, 0, 0.55);
-  --lift-3: 0 8px 24px rgba(0, 0, 0, 0.5), 0 36px 72px -12px rgba(0, 0, 0, 0.7);
-  --glow: 0 0 0 1px rgba(45, 212, 160, 0.18), 0 16px 48px -16px rgba(45, 212, 160, 0.4);
-  /* 卡片顶边 1px 微发光受光面 —— 顶级深色工业设计的灵魂，产生真实倒角厚度感 */
-  --hi: rgba(255, 255, 255, 0.055);
-  --card-highlight: inset 0 1px 0 0 rgba(255, 255, 255, 0.06);
+  --lift-1: 0 1px 2px rgba(0, 0, 0, 0.4), 0 2px 8px -1px rgba(0, 0, 0, 0.28);
+  --lift-2: 0 4px 14px rgba(0, 0, 0, 0.48), 0 18px 40px -8px rgba(0, 0, 0, 0.62);
+  --lift-3: 0 10px 28px rgba(0, 0, 0, 0.56), 0 40px 76px -14px rgba(0, 0, 0, 0.76);
+  --glow: 0 0 0 1px rgba(45, 212, 191, 0.22), 0 16px 48px -16px rgba(45, 212, 191, 0.42);
+  /* 卡片顶边 1px 微发光受光面 */
+  --hi: rgba(186, 230, 253, 0.06);
+  --card-highlight: inset 0 1px 0 0 rgba(186, 230, 253, 0.075);
 
-  --wash-1: rgba(255, 255, 255, 0.025);
-  --wash-2: rgba(255, 255, 255, 0.045);
-  --wash-3: rgba(255, 255, 255, 0.07);
-  /* 纯净钛白受光：收敛双色彩雾，仅在视窗顶缘保留一层极其克制的冷白微光，色彩严格留给状态与指标 */
-  --ambient: radial-gradient(960px 340px at 50% -18%, rgba(255, 255, 255, 0.032), transparent 68%);
-  --ambient-small: radial-gradient(620px 180px at 50% -60%, rgba(255, 255, 255, 0.024), transparent 70%);
-  --main-top: rgba(255, 255, 255, 0.014);
+  --wash-1: rgba(148, 184, 218, 0.035);
+  --wash-2: rgba(148, 184, 218, 0.06);
+  --wash-3: rgba(148, 184, 218, 0.09);
+  /* 灵枢极简天顶微光：深空曜石 + 极克制的单色微青星辉 */
+  --ambient: radial-gradient(880px 300px at 50% -20%, rgba(45, 212, 191, 0.055), transparent 64%);
+  --ambient-small: radial-gradient(620px 180px at 50% -60%, rgba(45, 212, 191, 0.048), transparent 70%);
+  --main-top: rgba(148, 184, 218, 0.02);
 
   /* ── 控件 ───────────────────────────────────────────────────────────── */
-  --field-bg: #15181c;
-  --field-bg-focus: #181c22;
-  --field-line: rgba(255, 255, 255, 0.09);
-  --field-line-hover: rgba(255, 255, 255, 0.15);
-  --field-inset: inset 0 1px 2px rgba(0, 0, 0, 0.25);
-  --placeholder: #576269;
+  --field-bg: #131823;
+  --field-bg-focus: #161c2a;
+  --field-line: rgba(148, 184, 218, 0.11);
+  --field-line-hover: rgba(148, 184, 218, 0.19);
+  --field-inset: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+  --placeholder: #58697e;
 
-  --btn-bg: linear-gradient(#232b30, #1b2226);
-  --btn-bg-hover: linear-gradient(#2a3338, #212a2e);
-  --btn-line: #39444a;
-  --btn-line-hover: #4d5a61;
-  --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 1px 2px rgba(0, 0, 0, 0.35);
-  --btn-shadow-active: inset 0 1px 3px rgba(0, 0, 0, 0.4);
-  --btn-off-bg: #181e21;
-  --btn-off-line: #232a2e;
-  --btn-off-ink: #55636a;
-  --btn-soft-bg: #171b1e;
-  --btn-soft-bg-hover: #212a2e;
-  --btn-soft-line: #2f393f;
-  --btn-soft-line-hover: #3f4a51;
-  /* 主 CTA 的投影带品牌色 —— 纯黑投影配亮薄荷底会在交界处发脏。 */
+  --btn-bg: linear-gradient(#1f2736, #171d29);
+  --btn-bg-hover: linear-gradient(#263042, #1d2534);
+  --btn-line: rgba(148, 184, 218, 0.16);
+  --btn-line-hover: rgba(148, 184, 218, 0.28);
+  --btn-shadow: inset 0 1px 0 rgba(186, 230, 253, 0.07), 0 1px 2px rgba(0, 0, 0, 0.4);
+  --btn-shadow-active: inset 0 1px 3px rgba(0, 0, 0, 0.45);
+  --btn-off-bg: #141924;
+  --btn-off-line: #1f2634;
+  --btn-off-ink: #516074;
+  --btn-soft-bg: #141924;
+  --btn-soft-bg-hover: #1c2332;
+  --btn-soft-line: rgba(148, 184, 218, 0.12);
+  --btn-soft-line-hover: rgba(148, 184, 218, 0.22);
   --cta-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.3),
-    inset 0 -1px 0 rgba(4, 36, 28, 0.18),
-    0 1px 2px rgba(0, 0, 0, 0.3),
-    0 6px 16px -8px rgba(45, 212, 160, 0.5);
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    inset 0 -1px 0 rgba(4, 32, 34, 0.2),
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 8px 18px -8px rgba(45, 212, 191, 0.52);
   --cta-shadow-hover:
-    inset 0 1px 0 rgba(255, 255, 255, 0.34),
-    0 2px 4px rgba(0, 0, 0, 0.3),
-    0 10px 24px -10px rgba(45, 212, 160, 0.62);
+    inset 0 1px 0 rgba(255, 255, 255, 0.38),
+    0 2px 4px rgba(0, 0, 0, 0.35),
+    0 12px 26px -10px rgba(45, 212, 191, 0.66);
   --cta-shadow-active:
-    inset 0 1px 3px rgba(4, 36, 28, 0.3),
-    0 2px 6px -4px rgba(45, 212, 160, 0.4);
+    inset 0 1px 3px rgba(4, 32, 34, 0.32),
+    0 2px 6px -4px rgba(45, 212, 191, 0.45);
 
-  /* 分段控件：槽、槽的描边、选中的那一格；中性的小块（匿名头像、清除键）；进度槽。 */
-  /* 分段控件：一条比周围低半档的槽 + 一格抬起来的滑块。槽只要「凹」得出来就够，
-     压得太深就成了一块灰砖，那是「粗糙」的来源。 */
-  --seg-bg: #14181b;
-  --seg-line: #232a2e;
-  --seg-on: #262e33;
-  --seg-on-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --seg-bg: #111620;
+  --seg-line: rgba(148, 184, 218, 0.1);
+  --seg-on: #1e2636;
+  --seg-on-shadow: inset 0 1px 0 rgba(186, 230, 253, 0.08), 0 1px 2px rgba(0, 0, 0, 0.35);
 
-  /* 提示气泡：反相的一小块。图标键把文案交给它，鼠标停下来才出现。 */
-  --tip-bg: #2b3439;
-  --tip-ink: #e9eef0;
-  --chip: #262e33;
-  --chip-hover: #354046;
-  --track: #283238;
-  --track-fill: #4a575e;
-  --dot-off: #3a464c;
-  /**
-   * 可点的小芯片（档位、示例提示语）。
-   * 深底上「比底亮一档的实色」就读得出是个键；白底上没有「更亮」可用，
-   * 所以亮色那套改成「白 + 发丝线 + 一点点投影」—— 像一枚小键帽，而不是一块灰渍。
-   */
+  --tip-bg: #242d3d;
+  --tip-ink: #f1f5f9;
+  --chip: #1e2636;
+  --chip-hover: #293448;
+  --track: #1f2837;
+  --track-fill: #475569;
+  --dot-off: #374357;
   --chip-bg: var(--color-canvas);
-  --chip-line: #2a3339;
-  /* 顶边一道内高光 = 深色界面里的「厚度」。芯片小，给到 1px 就够。 */
-  --chip-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
-  --chip-bg-hover: #1c2226;
-  --chip-line-hover: #3a454c;
+  --chip-line: rgba(148, 184, 218, 0.13);
+  --chip-shadow: inset 0 1px 0 rgba(186, 230, 253, 0.055);
+  --chip-bg-hover: #1b2231;
+  --chip-line-hover: rgba(148, 184, 218, 0.24);
 
-  --switch-off: #171b1e; /* 开关关着时的槽 */
-  /* 空态里那枚标的底：要比它坐着的那块底再亮一档（亮色里是白，深色里是更浅的灰），
-     不然它读成一个洞而不是一枚章。 */
-  --empty-mark: #1e2429;
-  --knob: #626d72; /* 开关关着时的圆钮 */
+  --switch-off: #161c28;
+  --empty-mark: #1a2130;
+  --knob: #64748b;
   --knob-shadow: none;
-  /* 嵌进卡片里的一格「井」：接入页的目标栏、密钥本体。 */
-  --well-bg: rgba(8, 12, 14, 0.32);
-  --well-line: #2b3439;
+  --well-bg: rgba(7, 10, 16, 0.42);
+  --well-line: rgba(148, 184, 218, 0.12);
 
-  --scrim: rgba(4, 6, 7, 0.52);
-  --scrim-heavy: rgba(4, 6, 7, 0.66);
-  --thumb: #262e33;
-  --thumb-hover: #354046;
-  --skeleton: linear-gradient(90deg, #171c1f 25%, #1f262a 50%, #171c1f 75%);
-  --float-shadow: 0 10px 30px -18px rgba(0, 0, 0, 0.9);
+  --scrim: rgba(3, 5, 10, 0.56);
+  --scrim-heavy: rgba(3, 5, 10, 0.72);
+  --thumb: #242e40;
+  --thumb-hover: #334157;
+  --skeleton: linear-gradient(90deg, #131823 25%, #1c2434 50%, #131823 75%);
+  --float-shadow: 0 12px 34px -18px rgba(0, 0, 0, 0.92);
 
   /* ── 代码 ───────────────────────────────────────────────────────────── */
-  --code-bg: #0c1114;
-  --code-head: #151b1f;
-  --code-line: #29343a;
-  --code-glyph: #526069;
-  /* 四种低饱和的颜色 + 两档灰，薄荷只给字符串一种。代码块是拿来读的，不是彩虹。 */
-  --hl-str: #8fd9bf;
-  --hl-kw: #a493d8;
-  --hl-num: #c9a06a;
-  --hl-type: #7fa8c9;
-  /* 用量柱：深底上往下渐淡，柱子才有从底部长出来的感觉。 */
+  --code-bg: #0a0e16;
+  --code-head: #121722;
+  --code-line: rgba(148, 184, 218, 0.12);
+  --code-glyph: #52637a;
+  --hl-str: #5eead4;
+  --hl-kw: #a78bfa;
+  --hl-num: #fbbf24;
+  --hl-type: #7dd3fc;
   --chart-ok: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--accent) 95%, transparent),
-    color-mix(in srgb, var(--accent) 55%, transparent)
+    color-mix(in srgb, var(--accent) 96%, #38bdf8),
+    color-mix(in srgb, var(--accent) 48%, transparent)
   );
 
   /* ── 游乐场 ─────────────────────────────────────────────────────────── */
-  --bubble: #16221f; /* 用户气泡：带一点品牌色的实底 */
+  --bubble: #112228;
 
-  /**
-   * 钛白材质：小面积的「可按 / 被选中」不铺灰底，而是一层受光的面 + 一圈发丝环 + 两层很近的影，
-   * 像一枚铣出来的金属键帽。大面照旧是实色，这一套只给控件、选中行、标这类小东西。
-   *   --ti-face   键帽的面（自上而下极轻的一道受光）
-   *   --ti-raise  发丝环 + 近影：键帽浮起来靠它
-   *   --ti-wash   悬停时那层几乎看不见的雾，代替灰底
-   *   --ti-line   输入框这类「凹进去」的东西的描边；focus 时深一档
-   *   --ti-float  浮在内容上的大块（输入区）的远影
-   */
-  --ti-face: linear-gradient(180deg, #1d2026, #17191e);
-  --ti-raise: inset 0 1px 0 rgba(255, 255, 255, 0.065), 0 0 0 1px rgba(255, 255, 255, 0.075), 0 1px 2px rgba(0, 0, 0, 0.48);
-  --ti-raise-hover: inset 0 1px 0 rgba(255, 255, 255, 0.085), 0 0 0 1px rgba(255, 255, 255, 0.115), 0 2px 6px -1px rgba(0, 0, 0, 0.55);
-  --ti-wash: rgba(255, 255, 255, 0.042);
-  --ti-line: rgba(255, 255, 255, 0.08);
-  --ti-line-focus: rgba(255, 255, 255, 0.2);
-  --ti-float: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 40px -20px rgba(0, 0, 0, 0.85);
+  /* ── 钛金键帽材质 ─────────────────────────────────────────────────────── */
+  --ti-face: linear-gradient(180deg, #1a2130, #131824);
+  --ti-raise: inset 0 1px 0 rgba(186, 230, 253, 0.08), 0 0 0 1px rgba(148, 184, 218, 0.11), 0 1px 2px rgba(0, 0, 0, 0.5);
+  --ti-raise-hover: inset 0 1px 0 rgba(186, 230, 253, 0.12), 0 0 0 1px rgba(45, 212, 191, 0.26), 0 2px 8px -1px rgba(0, 0, 0, 0.56);
+  --ti-wash: rgba(148, 184, 218, 0.055);
+  --ti-line: rgba(148, 184, 218, 0.11);
+  --ti-line-focus: rgba(45, 212, 191, 0.42);
+  --ti-float: inset 0 1px 0 rgba(186, 230, 253, 0.06), 0 1px 2px rgba(0, 0, 0, 0.45), 0 20px 44px -20px rgba(0, 0, 0, 0.88);
 
   /* ── 物理阻尼与时序 ───────────────────────────────────────────────────── */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -294,12 +259,14 @@
   --line-strong: #d6d6db;
   --pop-line: #e4e4e7;
 
-  --accent: #0a8f6a;
-  --accent-dim: #077a5a;
-  --accent-soft: rgba(10, 143, 106, 0.08);
-  --accent-line: rgba(10, 143, 106, 0.3);
+  --accent: #0d9488;
+  --accent-dim: #0f766e;
+  --accent-gold: #d97706;
+  --accent-gold-soft: rgba(217, 119, 6, 0.1);
+  --accent-soft: rgba(13, 148, 136, 0.09);
+  --accent-line: rgba(13, 148, 136, 0.32);
   --nav-ring: transparent;
-  --accent-grad: linear-gradient(135deg, #14ad86 0%, #0a8f6a 55%, #0b8672 100%);
+  --accent-grad: linear-gradient(135deg, #0284c7 0%, #0d9488 55%, #0f766e 100%);
   --accent-ink: #ffffff;
 
   --ok: #0a8f6a;

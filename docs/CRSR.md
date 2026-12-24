@@ -29,7 +29,7 @@
 
 1. **一处覆盖全部。** 不用逐个接口去认 URL，服务名在 `e.service.typeName` 上现成。
 2. **不碰协议。** 请求体、header 的其余部分、URL 全是原样，上游看到的是一个正常客户端。
-3. **和 Sand 共用已经验证过的锚点定位。** `nexus-sand` 的 `layout` / `backup` / `commit` /
+3. **和 Sand 共用已经验证过的锚点定位。** `aetherhub-sand` 的 `layout` / `backup` / `commit` /
    `integrity` 直接复用，这个 crate 只写自己的注入体和凭证。
 
 注入块的作用域收得很窄——只拦 `agent.v1.` 前缀和 `aiserver.v1.BackgroundComposerService`，
@@ -38,21 +38,21 @@
 ## 3. 架构
 
 ```text
-nexus-crsr
+aetherhub-crsr
   service      编排：预检 → 备份 → 退出 Cursor → 写 → 校验 → 启动
     ├─ inject      写入 bundle 的 JS 块
     ├─ credential  crsr_ 兑票、落盘（0600）
-    └─ 复用 nexus-sand 的 layout / backup / commit / integrity
+    └─ 复用 aetherhub-sand 的 layout / backup / commit / integrity
 ```
 
-依赖只有 `nexus-core` / `nexus-store` / `nexus-cursor` / `nexus-accounts` / `nexus-sand`，
+依赖只有 `aetherhub-core` / `aetherhub-store` / `aetherhub-cursor` / `aetherhub-accounts` / `aetherhub-sand`，
 和分层规则一致（ARCHITECTURE §3.1）。
 
 ### 3.1 IPC
 
 `crsr_status` / `crsr_install` / `crsr_uninstall` / `crsr_backups` / `crsr_remove_backup` /
 `crsr_restore_backup` / `crsr_mint_for_account` / `crsr_clear_credential`。
-安装与卸载的进度走 `crsr://progress` 事件，载荷复用 `nexus_sand::SandProgress`。
+安装与卸载的进度走 `crsr://progress` 事件，载荷复用 `aetherhub_sand::SandProgress`。
 
 ### 3.2 数据
 

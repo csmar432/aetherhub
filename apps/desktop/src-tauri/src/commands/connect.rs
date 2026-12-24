@@ -1,22 +1,22 @@
 //! 一键接入：把客户端的配置指到本地网关上**它自己的那个口**（`/client/{名字}`），模型按这个
-//! 客户端的路由走（见 `nexus_gateway::routes`）。
+//! 客户端的路由走（见 `aetherhub_gateway::routes`）。
 //!
 //! 这一层做三件事：把路由记进网关、确保网关开着（接进来的客户端离不开它，所以顺手设成随应用
-//! 启动）、把地址和口令交给 `nexus-connect` 去改文件。**钥匙从头到尾不经过前端**：前端只交
+//! 启动）、把地址和口令交给 `aetherhub-connect` 去改文件。**钥匙从头到尾不经过前端**：前端只交
 //! 工具名和路由，拿回的是写了哪些文件。
 //!
 //! 查状态时顺带比对配置里的端口和口令是不是网关现在的——换过口令、端口被占顺延之后，客户端会
 //! 悄悄开始 401 / 连不上，这一步把它当场说出来。
 
 use crate::state::AppState;
-use nexus_connect::{
+use aetherhub_connect::{
     Applied, AuthEnv, ClaudeModels, EnvConflict, Inspection, Layout, Reverted, Target, Tool,
     WireApi,
 };
-use nexus_core::{AppError, Result};
-use nexus_gateway::routes::{ClaudeRole, ClientRoute};
-use nexus_gateway::SettingsPatch;
-use nexus_store::activity;
+use aetherhub_core::{AppError, Result};
+use aetherhub_gateway::routes::{ClaudeRole, ClientRoute};
+use aetherhub_gateway::SettingsPatch;
+use aetherhub_store::activity;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -152,7 +152,7 @@ fn is_scoped(url: &str, tool: Tool) -> bool {
 }
 
 fn inspect_one(state: &AppState, tool: Tool, key: Option<&str>, port: u16) -> Result<ClientState> {
-    let inspection = nexus_connect::inspect(&layout(state), tool)?;
+    let inspection = aetherhub_connect::inspect(&layout(state), tool)?;
     let settings = state.gateway.settings();
     let points_to = classify_for_gateway(
         inspection.base_url.as_deref(),
@@ -180,7 +180,7 @@ fn inspect_one(state: &AppState, tool: Tool, key: Option<&str>, port: u16) -> Re
         scoped: local && is_scoped(&url, tool),
         key_ok: local.then(|| key.is_some() && inspection.api_key.as_deref() == key),
         port_ok: local.then(|| url_port == Some(port) || matches_public_port),
-        env: nexus_connect::env_conflicts(tool, &state.home_dir),
+        env: aetherhub_connect::env_conflicts(tool, &state.home_dir),
         inspection,
     })
 }
@@ -219,7 +219,7 @@ fn written_model(model: &str, is_channel: impl Fn(&str) -> bool) -> String {
             .to_string(),
         Some((head, rest))
             if is_channel(head)
-                || nexus_gateway::channel::parse_id(head).is_some()
+                || aetherhub_gateway::channel::parse_id(head).is_some()
                 || head == "codex"
                 || head == "xai" =>
         {
@@ -302,9 +302,9 @@ pub async fn connect_apply(
         },
         _ => Target::simple(base_url.clone(), key, written.clone().unwrap_or_default()),
     };
-    let applied = nexus_connect::apply(&layout(&state), tool, &target)?;
+    let applied = aetherhub_connect::apply(&layout(&state), tool, &target)?;
     let onboarded = tool == Tool::ClaudeCode
-        && nexus_connect::ensure_claude_onboarded(&state.home_dir).unwrap_or(false);
+        && aetherhub_connect::ensure_claude_onboarded(&state.home_dir).unwrap_or(false);
 
     activity::info(
         &state.db,
@@ -335,7 +335,7 @@ pub async fn connect_apply(
 #[tauri::command(async)]
 pub fn connect_revert(state: State<'_, AppState>, tool: String) -> Result<Reverted> {
     let tool = tool_of(&tool)?;
-    let reverted = nexus_connect::revert(&layout(&state), tool)?;
+    let reverted = aetherhub_connect::revert(&layout(&state), tool)?;
     activity::info(
         &state.db,
         "connect",

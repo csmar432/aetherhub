@@ -7,15 +7,47 @@
  * 新建时底部有「同时放入通道」：新加的供应商默认不进任何通道，勾着它加完就能用。
  * 出错一律 toast：弹窗留着，填的东西不丢，改了再点一次。
  */
-import { useMemo, useState, type ReactNode } from "react";
-import { keyProviders } from "../../ipc/api";
+import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { gateway, keyProviders } from "../../ipc/api";
 import type { ApiFormat, AuthField, GatewayStatus, KeyProvider } from "../../ipc/types";
+import {
+  API_PRESETS,
+  BUILTIN_POOL_API_FORMAT,
+  channelMeta,
+  type BuiltinPoolCategory,
+} from "../../registry/channels";
+import type { ProviderCategory } from "../../shell/nav";
 import { Icon, Modal, Spinner } from "../../ui/primitives";
 import { Select } from "../../ui/Select";
 import { toast } from "../../ui/toast";
 import { ChannelPickRow, initialChannelPick, type ChannelPick } from "./ChannelChips";
 import { loadAutoPlace, saveAutoPlace } from "./channelPlacement";
-import { FORMAT_ORDER, PRESETS, baseUrlHint, cleanModels, formatPath, splitModels, type Preset } from "./keyModel";
+import {
+  builtinPoolCategoryOf,
+  FORMAT_ORDER,
+  baseUrlHint,
+  cleanModels,
+  formatPath,
+  splitModels,
+  type Preset,
+} from "./keyModel";
+import {
+  DEFAULT_RISK_PRESELECT,
+  RiskPreselectRow,
+  type RiskPreselectValue,
+} from "./RiskPreselectRow";
+
+const MODAL_PRESETS: Preset[] = [
+  { id: "custom", label: "自定义", website: "", baseUrl: "", format: "openai_chat", auth: "auth_token" },
+  ...API_PRESETS.map(({ id, label, website, baseUrl, format, auth }) => ({
+    id,
+    label,
+    website,
+    baseUrl,
+    format,
+    auth,
+  })),
+];
 import "./acct-chatgpt-provider.css";
 
 interface Draft {
@@ -28,19 +60,217 @@ interface Draft {
   models: string[];
 }
 
-function fromProvider(p: KeyProvider | null): Draft {
-  if (!p) {
-    return { name: "", website: "", baseUrl: "", apiKey: "", format: "openai_chat", auth: "auth_token", models: [] };
+const BUILTIN_POOL_DEFAULTS: Record<
+  BuiltinPoolCategory,
+  { baseUrl: string; models: string[]; keyPlaceholder: string; hint?: string }
+> = {
+  "amazon-quick": {
+    baseUrl: "https://cell001.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+    models: [
+      "quick-balanced",
+      "quick-balanced-think",
+      "quick-smart",
+      "quick-smart-think",
+      "quick-fast",
+      "quick-advanced",
+      "quick-opus55",
+    ],
+    keyPlaceholder: "OIDC accessToken 或 SSO 凭证 JSON（支持多行粘贴）…",
+  },
+  trae: {
+    baseUrl: "https://trae-api-cn.mchost.guru",
+    models: [
+      "Doubao-Seed-Evolving",
+      "Doubao-Seed-2.1-Pro",
+      "Doubao-Seed-2.1-Turbo",
+      "Doubao-Seed-Code",
+      "DeepSeek-V4-Pro-Official",
+      "DeepSeek-V4-Flash-Official",
+      "deepseek-v4.1-flash",
+      "glm-5.3",
+      "glm-5.3-flash",
+      "glm-5.2",
+      "kimi-k3",
+      "kimi-k2.8-preview",
+      "qwen3.8-max",
+      "qwen3.8-flash",
+      "minimax-m3",
+    ],
+    keyPlaceholder: "Cloud-IDE-JWT Token 或 storage.json 凭证（支持多行粘贴）…",
+  },
+  loomy: {
+    baseUrl: "https://loomyad.xunfei.cn/api/v1",
+    models: [
+      "spark-x2.6",
+      "deepseek-v4.1-flash-1214",
+      "Hy4-Flash",
+      "GLM-5.3-Flash",
+      "qwen3.8-flash",
+      "auto",
+    ],
+    keyPlaceholder: "Bearer Token 或凭证 JSON（支持多行粘贴）…",
+  },
+  quwork: {
+    baseUrl: "https://llm.quwork.cn/v1",
+    models: [
+      "deepseek-flash",
+      "deepseek-v4-pro",
+      "deepseek-v4-flash",
+      "glm-5.3-flash",
+      "glm-5.2",
+      "kimi-k2.7-code",
+      "kimi-k3",
+      "qwen3.8-max",
+      "qwen3.8-flash",
+      "qwen3.7-plus",
+      "MiniMax-M2.5",
+      "Doubao-Seed-2.0-Code",
+    ],
+    keyPlaceholder: "Bearer Token 或含 X-QurWork-* 的凭证 JSON（支持多行粘贴）…",
+  },
+  raccoon: {
+    baseUrl: "https://xiaohuanxiong.com/api/web/llm/v2",
+    models: [
+      "sn-sensenova-6-9-flash",
+      "sn-sensenova-6-8-flash-lite",
+      "sn-minimax-m4",
+      "sn-glm-5-4",
+      "sn-kimi-k3-1-pro",
+      "sn-glm-5-3-flash",
+      "sn-deepseek-v4-1-flash-1214",
+      "sn-deepseek-v4-1-flash-1017",
+    ],
+    keyPlaceholder: "小浣熊 Bearer Token 或凭证 JSON（支持多行粘贴）…",
+  },
+  codearts: {
+    baseUrl: "https://snap-access.cn-north-4.myhuaweicloud.com",
+    models: [
+      "glm-5.3",
+      "GLM-5.2",
+      "glm-5.2-sft-harmony",
+      "openpangu-2.0-pro",
+      "openpangu-2.0-flash",
+      "deepseek-v4.1-flash",
+      "Qwen3-VL-235B",
+      "kimi-k2.6-vl",
+    ],
+    keyPlaceholder: "ak:sk[:security_token[:auth_token]] 或凭证 JSON（支持多行粘贴）…",
+  },
+  kimicode: {
+    baseUrl: "https://api.kimi.com/coding/v1",
+    models: [
+      "kimi-for-coding",
+      "kimi-for-coding-highspeed",
+      "kimi-k3.1-pro",
+      "kimi-k3.1-pro-highspeed",
+      "kimi-k3",
+      "kimi-k2.8-code",
+      "kimi-k2.7-code",
+      "kimi-k2.6",
+      "kimi-k2.5",
+      "kimi-k2-thinking",
+    ],
+    keyPlaceholder: "Kimi Code OAuth Token 或 credentials JSON（支持多行粘贴）…",
+  },
+  catpaw: {
+    baseUrl: "https://ai.catpaw.meituan.com",
+    models: [
+      "LongCat-2.0",
+      "deepseek-v4-flash",
+      "deepseek-v4-pro",
+      "glm-5.3-flash",
+      "glm-5.2",
+      "MiniMax-M3",
+      "kimi-k3",
+    ],
+    keyPlaceholder: "X-Passport-Token（SSO 票据）或凭证 JSON（支持多行粘贴）…",
+  },
+  workbuddy: {
+    baseUrl: "https://copilot.tencent.com",
+    models: [
+      "hy4flash-free",
+      "hy4std",
+      "hy4flash",
+      "deepseek-v4.1-flash",
+      "deepseek-v4-pro",
+      "glm-5.4",
+      "glm-5.3",
+      "glm-5.3-flash",
+      "glm-5.2",
+      "kimi-k3.1-pro",
+      "kimi-k3-1",
+      "minimax-m4",
+      "step-5",
+      "mimo-v2.6-pro",
+    ],
+    keyPlaceholder: "accessToken、token::userId 或凭证 JSON（支持多行粘贴）…",
+  },
+  doubao: {
+    baseUrl: "https://www.doubao.com",
+    models: [
+      "auto",
+      "doubao-2.1-pro",
+      "doubao-2.1-lite",
+      "doubao-2.1-turbo",
+      "doubao-fast",
+      "deepseek-v4.1-flash",
+      "deepseek-v4-pro",
+      "kimi-k3",
+      "kimi-k3.1-pro",
+      "kimi-k3.1-pro-highspeed",
+      "glm-5.3",
+      "glm-5.3-flash",
+      "glm-5.4",
+      "qwen3.8-flash",
+      "qwen3.8-max",
+      "qwen4-max",
+    ],
+    keyPlaceholder: "sessionid=...; ttwid=... 或完整 Cookie / JSON（支持多行粘贴）…",
+    hint: "支持豆包工作多模型（DeepSeek / Kimi / GLM / Qwen / 豆包 2.1），支持从上游实时同步最新模型目录。",
+  },
+};
+
+const MULTILINE_CREDENTIAL_POOLS = new Set<BuiltinPoolCategory>([
+  "codearts",
+  "amazon-quick",
+  "trae",
+  "loomy",
+  "quwork",
+  "workbuddy",
+  "catpaw",
+  "kimicode",
+  "raccoon",
+  "doubao",
+]);
+
+function fromProvider(p: KeyProvider | null, defaultCategory?: ProviderCategory): Draft {
+  if (p) {
+    return {
+      name: p.name,
+      website: p.website ?? "",
+      baseUrl: p.baseUrl,
+      apiKey: "",
+      format: p.apiFormat,
+      auth: p.authField,
+      models: [...p.models],
+    };
   }
-  return {
-    name: p.name,
-    website: p.website ?? "",
-    baseUrl: p.baseUrl,
-    apiKey: "",
-    format: p.apiFormat,
-    auth: p.authField,
-    models: [...p.models],
-  };
+  if (defaultCategory && defaultCategory !== "presets" && defaultCategory in BUILTIN_POOL_API_FORMAT) {
+    const cat = defaultCategory as BuiltinPoolCategory;
+    const format = BUILTIN_POOL_API_FORMAT[cat];
+    const defaults = BUILTIN_POOL_DEFAULTS[cat];
+    const meta = channelMeta(cat);
+    return {
+      name: "",
+      website: "",
+      baseUrl: meta?.regionOptions?.[0]?.baseUrl ?? defaults.baseUrl,
+      apiKey: "",
+      format,
+      auth: "auth_token",
+      models: [...defaults.models],
+    };
+  }
+  return { name: "", website: "", baseUrl: "", apiKey: "", format: "openai_chat", auth: "auth_token", models: [] };
 }
 
 /** 下拉里写全名；卡片和筛子上用 `formatLabel` 的短名。 */
@@ -48,9 +278,17 @@ const FORMAT_NAME: Record<ApiFormat, string> = {
   anthropic: "Anthropic Messages",
   openai_chat: "OpenAI Chat",
   openai_responses: "OpenAI Responses",
-  workbuddy: "WorkBuddy 原生",
+  copilot: "GitHub Copilot 原生",
+  amazon_quick: "Amazon Quick (WS EventStream)",
+  trae: "Trae IDE (Cloud-IDE-JWT)",
+  loomy: "Loomy 原生",
+  quwork: "QuWork 原生",
+  raccoon: "商汤小浣熊 (桌面 1.3.3)",
   codearts: "华为云 CodeArts",
-  doubao: "豆包网页端原生",
+  kimicode: "Kimi Code (OAuth)",
+  catpaw: "美团 CatPaw (Direct SSE)",
+  workbuddy: "WorkBuddy 原生",
+  doubao: "豆包桌面端原生",
 };
 
 const FORMAT_OPTIONS = FORMAT_ORDER.map((f) => ({
@@ -66,11 +304,14 @@ const AUTH_OPTIONS: Array<{ value: AuthField; label: string; meta: ReactNode }> 
 
 export function KeyProviderModal({
   initial,
+  defaultCategory,
   status = null,
   onClose,
   onSaved,
 }: {
   initial: KeyProvider | null;
+  /** 从具体内置号池打开时传入，自动预填接口格式、默认地址与推荐模型。 */
+  defaultCategory?: ProviderCategory;
   /** 页面拉着的网关状态：「同时放入通道」列这个平台已有的通道。 */
   status?: GatewayStatus | null;
   onClose: () => void;
@@ -78,15 +319,25 @@ export function KeyProviderModal({
   onSaved: (provider: KeyProvider, pick: ChannelPick | null) => void;
 }) {
   const editing = initial != null;
-  const [draft, setDraft] = useState<Draft>(() => fromProvider(initial));
+  const builtinCat: BuiltinPoolCategory | null =
+    !editing && defaultCategory && defaultCategory !== "presets" && defaultCategory in BUILTIN_POOL_API_FORMAT
+      ? (defaultCategory as BuiltinPoolCategory)
+      : null;
+  const builtinMeta = builtinCat ? channelMeta(builtinCat) : undefined;
+  const [draft, setDraft] = useState<Draft>(() => fromProvider(initial, defaultCategory));
   const [preset, setPreset] = useState("custom");
   const [catalog, setCatalog] = useState<string[] | null>(null);
   const [filter, setFilter] = useState("");
   const [typed, setTyped] = useState("");
   const [fetching, setFetching] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [showKey, setShowKey] = useState(false);
+  const [showKey, setShowKey] = useState(() => Boolean(builtinCat));
   const [pick, setPick] = useState<ChannelPick>(() => initialChannelPick(status, "provider", loadAutoPlace()));
+  const [risk, setRisk] = useState<RiskPreselectValue>(DEFAULT_RISK_PRESELECT);
+  const formatCat = builtinPoolCategoryOf(draft.format);
+  const activeBuiltinCat: BuiltinPoolCategory | null =
+    builtinCat ?? (formatCat !== "presets" ? (formatCat as BuiltinPoolCategory) : null);
+  const useMultilineCred = Boolean(activeBuiltinCat && MULTILINE_CREDENTIAL_POOLS.has(activeBuiltinCat));
 
   function patch(partial: Partial<Draft>) {
     setDraft((d) => ({ ...d, ...partial }));
@@ -97,7 +348,7 @@ export function KeyProviderModal({
     setCatalog(null);
     if (p.id === "custom") return;
     setDraft((d) => {
-      const namedByPreset = PRESETS.some((x) => x.id !== "custom" && x.label === d.name.trim());
+      const namedByPreset = MODAL_PRESETS.some((x) => x.id !== "custom" && x.label === d.name.trim());
       return {
         ...d,
         name: !d.name.trim() || namedByPreset ? p.label : d.name,
@@ -159,7 +410,20 @@ export function KeyProviderModal({
         models: draft.models,
         apiKey: draft.apiKey.trim() || null,
       });
-      onSaved(saved, editing ? null : pick);
+      if (!editing && (risk.proxyNodeId || risk.autoPinMachineId)) {
+        const poolCat = builtinPoolCategoryOf(saved.apiFormat);
+        const plat = poolCat === "presets" ? "provider" : poolCat;
+        await gateway
+          .applyAccountIsolation({
+            platform: plat,
+            accountId: saved.id,
+            accountLabel: saved.name,
+            proxyNodeId: risk.proxyNodeId.trim() || null,
+            autoPinMachineId: risk.autoPinMachineId,
+          })
+          .catch(() => {});
+      }
+      onSaved(saved, editing || builtinCat ? null : pick);
     } catch (err) {
       toast.error(editing ? "没能保存" : "没能添加", { detail: err });
       setSaving(false);
@@ -170,8 +434,12 @@ export function KeyProviderModal({
     <Modal
       wide
       className="prov-modal"
-      title={editing ? `编辑 ${initial.name}` : "添加供应商"}
-      subtitle="一把 API Key、一个地址、一张模型清单。Key 只存在本机。"
+      title={editing ? `编辑 ${initial.name}` : builtinMeta ? `添加 ${builtinMeta.label} 账号` : "添加供应商"}
+      subtitle={
+        builtinMeta && builtinCat
+          ? BUILTIN_POOL_DEFAULTS[builtinCat].hint ?? `已预填 ${builtinMeta.label} 协议格式与默认端点；凭证仅存在本机。`
+          : "一把 API Key、一个地址、一张模型清单。Key 只存在本机。"
+      }
       onClose={onClose}
       footer={
         <>
@@ -187,9 +455,9 @@ export function KeyProviderModal({
       }
     >
       <div className="stack" style={{ gap: 14 }}>
-        {!editing ? (
+        {!editing && !builtinCat ? (
           <div className="connect-chans-bar" role="group" aria-label="常用供应商">
-            {PRESETS.map((p) => (
+            {MODAL_PRESETS.map((p) => (
               <button
                 key={p.id}
                 type="button"
@@ -206,7 +474,14 @@ export function KeyProviderModal({
         <div className="fsect">
           <div className="pform-grid">
             <Field label="名称" id="prov-name">
-              <input id="prov-name" className="input" value={draft.name} onChange={(e) => patch({ name: e.target.value })} placeholder="例如 DeepSeek" autoFocus={!editing} />
+              <input
+                id="prov-name"
+                className="input"
+                value={draft.name}
+                onChange={(e) => patch({ name: e.target.value })}
+                placeholder={builtinMeta ? `例如 ${builtinMeta.label}-1` : "例如 DeepSeek"}
+                autoFocus={!editing}
+              />
             </Field>
             <Field label="接口格式">
               <Select<ApiFormat>
@@ -220,37 +495,92 @@ export function KeyProviderModal({
           <Field label="请求地址" id="prov-url">
             <input id="prov-url" className="input mono" value={draft.baseUrl} onChange={(e) => patch({ baseUrl: e.target.value })} placeholder={draft.format === "anthropic" ? "https://api.example.com/anthropic" : "https://api.example.com/v1"} spellCheck={false} />
             <p className="subtitle" style={{ margin: 0, maxWidth: "none" }}>
-              {baseUrlHint(draft.format)}
+              {(activeBuiltinCat && BUILTIN_POOL_DEFAULTS[activeBuiltinCat].hint) || baseUrlHint(draft.format)}
             </p>
           </Field>
-          <div className="pform-grid">
-            <Field label="API Key" id="prov-key">
-              <div className="input-wrap">
-                <input
+          {useMultilineCred ? (
+            <>
+              <Field
+                label="凭证 / JSON / Cookie"
+                id="prov-key"
+                aside={
+                  <button
+                    type="button"
+                    className="linkish tiny"
+                    onClick={() => setShowKey((v) => !v)}
+                    tabIndex={-1}
+                  >
+                    {showKey ? "隐藏内容" : "显示明文"}
+                  </button>
+                }
+              >
+                <textarea
                   id="prov-key"
-                  className="input mono"
-                  type={showKey ? "text" : "password"}
+                  className="textarea mono"
+                  rows={3}
+                  style={!showKey ? ({ WebkitTextSecurity: "disc" } as CSSProperties) : undefined}
                   value={draft.apiKey}
                   autoComplete="off"
                   spellCheck={false}
                   onChange={(e) => patch({ apiKey: e.target.value })}
-                  placeholder={editing ? (initial.keyTail ? `留空不换，现在是 ••••${initial.keyTail}` : "留空不换") : "sk-…"}
+                  placeholder={
+                    editing
+                      ? initial.keyTail
+                        ? `留空不换，现在是 ••••${initial.keyTail}`
+                        : "留空不换"
+                      : activeBuiltinCat
+                        ? BUILTIN_POOL_DEFAULTS[activeBuiltinCat].keyPlaceholder
+                        : "粘贴凭证 JSON / Cookie / Token…"
+                  }
                 />
-                <button type="button" className="input-eye" onClick={() => setShowKey((v) => !v)} aria-label={showKey ? "隐藏 Key" : "显示 Key"} tabIndex={-1}>
-                  <Icon name={showKey ? "eyeOff" : "eye"} size={14} />
-                </button>
-              </div>
-            </Field>
-            {draft.format === "anthropic" ? (
-              <Field label="Key 放在">
-                <Select<AuthField> value={draft.auth} options={AUTH_OPTIONS} onChange={(auth) => patch({ auth })} label="Key 放在哪个请求头" />
               </Field>
-            ) : (
               <Field label="网站" id="prov-site">
-                <input id="prov-site" className="input" value={draft.website} onChange={(e) => patch({ website: e.target.value })} placeholder="可不填，给自己看" spellCheck={false} />
+                <input
+                  id="prov-site"
+                  className="input"
+                  value={draft.website}
+                  onChange={(e) => patch({ website: e.target.value })}
+                  placeholder="可不填，给自己看"
+                  spellCheck={false}
+                />
               </Field>
-            )}
-          </div>
+            </>
+          ) : (
+            <div className="pform-grid">
+              <Field label="API Key" id="prov-key">
+                <div className="input-wrap">
+                  <input
+                    id="prov-key"
+                    className="input mono"
+                    type={showKey ? "text" : "password"}
+                    value={draft.apiKey}
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(e) => patch({ apiKey: e.target.value })}
+                    placeholder={
+                      editing
+                        ? initial.keyTail
+                          ? `留空不换，现在是 ••••${initial.keyTail}`
+                          : "留空不换"
+                        : "sk-…"
+                    }
+                  />
+                  <button type="button" className="input-eye" onClick={() => setShowKey((v) => !v)} aria-label={showKey ? "隐藏 Key" : "显示 Key"} tabIndex={-1}>
+                    <Icon name={showKey ? "eyeOff" : "eye"} size={14} />
+                  </button>
+                </div>
+              </Field>
+              {draft.format === "anthropic" ? (
+                <Field label="Key 放在">
+                  <Select<AuthField> value={draft.auth} options={AUTH_OPTIONS} onChange={(auth) => patch({ auth })} label="Key 放在哪个请求头" />
+                </Field>
+              ) : (
+                <Field label="网站" id="prov-site">
+                  <input id="prov-site" className="input" value={draft.website} onChange={(e) => patch({ website: e.target.value })} placeholder="可不填，给自己看" spellCheck={false} />
+                </Field>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="fsect">
@@ -262,7 +592,7 @@ export function KeyProviderModal({
             </button>
           </div>
           <p className="subtitle" style={{ margin: 0 }}>
-            网关里写成 <code className="mono">provider/模型</code>。同一个模型有几家都声明时，按通道里的顺序接力。
+            网关里写成 <code className="mono">{activeBuiltinCat ?? "provider"}/模型</code>。同一个模型有几家都声明时，按通道里的顺序接力。
           </p>
 
           {draft.models.length ? (
@@ -324,6 +654,10 @@ export function KeyProviderModal({
         </div>
 
         {editing ? null : (
+          <RiskPreselectRow value={risk} onChange={setRisk} disabled={saving} compact />
+        )}
+
+        {editing || builtinCat ? null : (
           <ChannelPickRow
             status={status}
             platform="provider"
@@ -343,10 +677,27 @@ export function KeyProviderModal({
 }
 
 /** 一个表单字段。下拉（`Select`）是一枚按钮、自己带 aria-label，不给 `id` 就不挂 `htmlFor`。 */
-function Field({ id, label, children }: { id?: string; label: string; children: ReactNode }) {
+function Field({
+  id,
+  label,
+  aside,
+  children,
+}: {
+  id?: string;
+  label: string;
+  aside?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <div className="field">
-      <label htmlFor={id}>{label}</label>
+      {aside ? (
+        <div className="row-between" style={{ gap: 8 }}>
+          <label htmlFor={id}>{label}</label>
+          {aside}
+        </div>
+      ) : (
+        <label htmlFor={id}>{label}</label>
+      )}
       {children}
     </div>
   );

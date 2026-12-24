@@ -7,7 +7,7 @@
 
 // ── 错误 ────────────────────────────────────────────────────────────────────
 
-/** 与 `nexus_core::ErrorCode` 一一对应。前端按它分支。 */
+/** 与 `aetherhub_core::ErrorCode` 一一对应。前端按它分支。 */
 export type ErrorCode =
   | "invalid_input"
   | "cursor_not_found"
@@ -75,7 +75,7 @@ export interface LatestReleaseInfo {
 
 export interface AppStatus {
   version: string;
-  /** 运行形态：桌面客户端（默认）或无头服务端（`nexusd`）。 */
+  /** 运行形态：桌面客户端（默认）或无头服务端（`aetherhubd`）。 */
   runtimeMode?: "desktop" | "server";
   /** 服务端数据目录（仅 `server` 模式返回，供设置页展示）。 */
   dataDir?: string | null;
@@ -153,7 +153,7 @@ export interface AuthBackup {
   reason: BackupReason;
 }
 
-/** 切号进度。与 `nexus_switcher::SwitchProgress` 的 tagged union 对齐。 */
+/** 切号进度。与 `aetherhub_switcher::SwitchProgress` 的 tagged union 对齐。 */
 export type SwitchProgress =
   | { step: "started"; email: string }
   | { step: "backedUp"; backupId: string; email?: string | null }
@@ -428,10 +428,11 @@ export interface Account {
 }
 
 /**
- * long_lived：有 refresh，能自己续期 · session：只靠一把还活着的 session token · api_key：只有 crsr_ ·
+ * long_lived：有 refresh，可自动续期 · ide_session：桌面/IDE 会话（可直接进 Cursor IDE）·
+ * web_session：网页会话（仅网页/待转长期号）· api_key：只有 crsr_ ·
  * logged_out：掉登录（上游拒了 / 过期 / 只有密码）· dead：refresh 被拒又没密码，救不回来。
  */
-export type Availability = "long_lived" | "session" | "api_key" | "logged_out" | "dead";
+export type Availability = "long_lived" | "ide_session" | "web_session" | "api_key" | "logged_out" | "dead";
 
 export type SecretKind =
   | "refresh"
@@ -480,7 +481,7 @@ export interface ImportOutcome {
 
 /* ── 自动配置 ────────────────────────────────────────────────────────────── */
 
-/** 与 Rust `nexus_accounts::ProvisionStep` 对齐。数组顺序就是执行顺序。 */
+/** 与 Rust `aetherhub_accounts::ProvisionStep` 对齐。数组顺序就是执行顺序。 */
 export type ProvisionStep =
   | "mintApiKey"
   | "convertSession"
@@ -488,7 +489,7 @@ export type ProvisionStep =
   | "dataRetention"
   | "refreshUsage";
 
-/** 与 Rust `nexus_accounts::ProvisionPlan` 对齐。 */
+/** 与 Rust `aetherhub_accounts::ProvisionPlan` 对齐。 */
 export interface ProvisionPlan {
   mintApiKey: boolean;
   convertSession: boolean;
@@ -509,7 +510,7 @@ export interface ProvisionStepReport {
   message?: string | null;
 }
 
-/** 与 Rust `nexus_accounts::ProvisionReport` 对齐。 */
+/** 与 Rust `aetherhub_accounts::ProvisionReport` 对齐。 */
 export interface ProvisionReport {
   id: string;
   email: string;
@@ -569,191 +570,9 @@ export interface KickOutcome {
   refreshAlive: boolean;
 }
 
-// ── Sand 补丁 ────────────────────────────────────────────────────────────────
-// 与 `nexus_sand::model` 逐字段对齐（camelCase）。
+// ── CRSR 补丁（原生 Agent 面板走 crsr_ API Key）──────────────────────────────
 
-export type ModeGate = "agent" | "agent_plan" | "all";
-
-export type CursorDownloadPlatform = "macos" | "windows" | "linux";
-export type CursorArchitecture = "universal" | "x64" | "arm64";
-
-export interface CursorDownload {
-  architecture: CursorArchitecture;
-  /** Cursor 官方 CDN 的不可变直链，不经过会漂移的 stable 下载 API。 */
-  url: string;
-}
-
-export interface CursorRelease {
-  version: string;
-  platform: CursorDownloadPlatform;
-  downloads: CursorDownload[];
-}
-
-/**
- * 安装选项。推理引擎只有一种：注入体劫持 attempt 工厂直连 `InferenceService/Stream`。
- * 曾经的「原生通道」（Session，走官方 `RunInference`）被服务端对 sand 身份封掉后已下线；
- * 老机器上它留下的空 marker 在 `SandStatus.legacyMarkers` 里计数，重新安装会原地迁走。
- */
-export interface SandInstallOptions {
-  /**
-   * Cursor 原生上下文自动摘要。默认开：Stream 模式下它是唯一会在撞上限前压缩历史的机制，
-   * 关掉后长会话到上限只会一直失败（详见 Rust `InstallOptions::self_summary`）。
-   */
-  selfSummary?: boolean;
-  modeGate?: ModeGate;
-  relaunch?: boolean;
-  /**
-   * 把 Agent 面板的推理改道到这个地址（本机网关的透传口，`http://127.0.0.1:<port>`）。
-   * 这是网关拦截 IDE 流量（记用量、改写上下文）的唯一入口；缺省 / null = 直连 api2。
-   */
-  inferenceEndpoint?: string | null;
-  /** Agent 面板 Stream 用 Grok Bot 额度的方式（默认 `box_relay`）。 */
-  grokbotAuth?: GrokBotAuthMode;
-  /**
-   * Agent 面板选 grok-4.5 时改走 `sand-cua`。默认关。
-   * 只有部分号会落到 grok-4.7，其余仍是 luna。改完需重新安装补丁。
-   */
-  grok45ViaCua?: boolean;
-}
-
-/**
- * Grok Bot 鉴权的三种落法，都改 `applyAuthorization` 同一处、互为变体、重装原地切换。
- * - `off`：不动，Stream 用 Cursor 登着的号（或交给「推理经本机网关」）。
- * - `box_relay`：改道到 Grok Bot Box 内的 relay，token 留在 Box（v135 同款；依赖 pod 在线 + Bot 端装过 relay）。
- * - `direct`：直连 api2，补丁读本机凭证、自己续期（不依赖 Bot 端改动；凭证由 AetherHub 从 Grok Bot 生成）。
- */
-export type GrokBotAuthMode = "off" | "box_relay" | "direct";
-
-// ── Grok Bot 桥（不是账号系统；Sand / 网关按需借额度） ─────────────────────────
-
-export interface GrokBotAppStatus {
-  installed: boolean;
-  /** `desktop-status.json` 的 signedIn；从没启动过为 null。 */
-  signedIn: boolean | null;
-  appVersion: string | null;
-  running: boolean;
-}
-
-export interface GrokBotRelayInfo {
-  baseUrl: string;
-  relayPath: string;
-  accountFingerprint: string | null;
-}
-
-export interface GrokBotDirectInfo {
-  expiresAtMs: number | null;
-  expired: boolean;
-  /** 有 `sbi_*` 种子，过期了也能自己续。 */
-  canRenew: boolean;
-  accountEmail: string | null;
-  /** 凭证来自哪条路：读 Grok Bot 客户端 / 账号库里的号自己换的。老文件为 null。 */
-  source: "grokbot_app" | "library" | null;
-  mintedAtMs: number | null;
-  renewedAtMs: number | null;
-}
-
-export interface GrokBotStatus {
-  app: GrokBotAppStatus;
-  /** 活跃账号 email；没解过钥匙串、凭证又不是当前槽生成的时为 null（不算错）。 */
-  activeEmail: string | null;
-  /** 活跃账号槽 id（明文键）。变了 = Grok Bot 换过号。 */
-  activeSlot: string | null;
-  relay: GrokBotRelayInfo | null;
-  direct: GrokBotDirectInfo | null;
-  /** 直连凭证是上一个号生成的：还能用，但花的是旧号额度；安装 / 网关会自动重生成。 */
-  directStale: boolean;
-}
-
-export interface GrokBotDirectMinted {
-  accountEmail: string | null;
-  expiresAtMs: number | null;
-}
-
-/** 某个号打 `sand-cua` 实际落到哪个模型（不含 token）。 */
-export interface GrokBotCuaProbe {
-  email: string;
-  requestedModel: string;
-  resolvedModel: string | null;
-  hasGrok47: boolean;
-  probedAtMs: number;
-  error?: string | null;
-}
-
-/** Grok Bot 客户端此刻登着谁（不含秘密）。要解钥匙串，所以是显式动作。 */
-export interface GrokBotIdentity {
-  email: string | null;
-  name: string | null;
-  subject: string | null;
-  /** 有 refresh token 才能收进「我的账号」。 */
-  hasRefresh: boolean;
-}
-
-/** 各类补丁 marker 的计数。字段名与 Rust `MarkerCounts` 一一对应。 */
-export interface MarkerCounts {
-  clientType: number;
-  eligibility: number;
-  managedLocalRoute: number;
-  localRuntimeLoad: number;
-  /** 推理引擎（直连注入体）的 marker，期望 1。已下线原生通道的空 marker 计在 legacyMarkers。 */
-  inferenceStream: number;
-  agentHostEnablement: number;
-  agentHostIdentity: number;
-  agentHostMoveExec: number;
-  managedSubagentRoute: number;
-  managedSubagentSession: number;
-  managedTaskTool: number;
-  managedActionRoute: number;
-  subagentResumeMode: number;
-  subagentCompletionWake: number;
-  subagentInteractionBubble: number;
-  subagentModelVariants: number;
-  contextWindow: number;
-  /** 推理端点改道（remote 专用，两处：建 transport + 挂路由）。本机永远是 0。 */
-  inferenceEndpoint: number;
-  /** Grok Bot Box Relay Stream 鉴权（agent-host + always-local，各 1）。 */
-  grokbotStreamAuth: number;
-}
-
-export interface SandDryRun {
-  wouldHit: MarkerCounts;
-  filesToChange: number;
-  anchorsComplete: boolean;
-  /** 未达标的锚点，形如 `client-type（0 / 需 23）`。 */
-  missing: string[];
-}
-
-export interface SandStatus {
-  cursorVersion: string | null;
-  supportedVersion: string;
-  versionSupported: boolean;
-  installed: boolean;
-  /** 全部必需 marker 到位。 */
-  complete: boolean;
-  markers: MarkerCounts;
-  remainingIde: number;
-  foreignMarkers: number;
-  legacyMarkers: number;
-  patchedFiles: string[];
-  dryRun: SandDryRun | null;
-  backups: number;
-  /**
-   * 盘上注入体里自动摘要开关的实际取值；没装推理引擎注入体时为 null。
-   * 与界面上的开关（要装什么）不同时，安装会原地切换，不必先卸载。
-   */
-  selfSummary: boolean | null;
-  /** 盘上注入体是否把 grok-4.5 改走 sand-cua；没装推理引擎时为 null。 */
-  grok45ViaCua: boolean | null;
-  /** 盘上装着的推理端点改道地址；没改道为 null。与界面开关不同时安装会原地换 / 剥掉。 */
-  inferenceEndpoint: string | null;
-  /** 盘上装着的 Grok 鉴权形态；没装为 `off`。与界面选的不同时安装会原地切换。 */
-  grokbotAuth: GrokBotAuthMode;
-  /** 本地 grok-box-relay.json 是否就绪（box_relay 的前提）。 */
-  grokbotRelayConfigured: boolean;
-  /** 本地直连凭证是否就绪（未过期或可续期；direct 的前提）。 */
-  grokbotDirectConfigured: boolean;
-}
-
-export type SandStep =
+export type CrsrStep =
   | "preflight"
   | "backup"
   | "quit_cursor"
@@ -762,35 +581,23 @@ export type SandStep =
   | "launch"
   | "done";
 
-export interface SandProgress {
-  step: SandStep;
+export interface CrsrProgress {
+  step: CrsrStep;
   detail: string;
 }
 
-export type SandOperation = "install" | "uninstall" | "restore";
+export type CrsrOperation = "install" | "uninstall" | "restore";
 
-export interface SandOutcome {
-  operation: SandOperation;
-  /** 是否真的改了文件。为假 = 已是目标状态，Cursor 没被碰。 */
-  wrote: boolean;
-  filesWritten: number;
-  backupId: string | null;
-  cursorRelaunched: boolean;
-  status: SandStatus;
-}
-
-export interface SandBackup {
+export interface CrsrBackup {
   id: string;
   createdAt: string;
-  operation: SandOperation;
+  operation: CrsrOperation;
   cursorVersion: string;
   files: number;
   /** prepared | committed | rolled_back */
   state: string;
   error: string | null;
 }
-
-// ── CRSR 补丁（原生 Agent 面板走 crsr_ API Key；和 Sand 互斥）────────────────
 
 /** 给界面看的、不含秘密的凭证摘要。 */
 export interface CrsrCredentialInfo {
@@ -818,16 +625,13 @@ export interface CrsrStatus {
 }
 
 export interface CrsrOutcome {
-  operation: SandOperation;
+  operation: CrsrOperation;
   wrote: boolean;
   filesWritten: number;
   backupId: string | null;
   cursorRelaunched: boolean;
   status: CrsrStatus;
 }
-
-export type CrsrBackup = SandBackup;
-export type CrsrProgress = SandProgress;
 
 export interface DirectTakeoverStatus {
   cursorRunning: boolean;
@@ -836,121 +640,6 @@ export interface DirectTakeoverStatus {
   http2DisabledInSettings: boolean;
   remoteExtensionInstalled: boolean;
   shimPath?: string | null;
-}
-
-// ── 远程 Sand（remote SSH）─────────────────────────────────────────────────────
-// 与 `nexus_sand::remote` 和 `commands::sand_remote` 逐字段对齐。
-
-/**
- * 远程怎么出网。
- *
- * - `proxy`：**不改端点**，远程照旧打官方 api2，只是经隧道走本机的 HTTP 代理。
- *   用的就是远程当前登录的那个号。
- * - `direct`：远程自己出得去网，不改也不起隧道。
- *
- * 早先的 `gateway`（端点改道 → 隧道 → 本机网关透传口）随透传口一起拆掉；Rust 侧把老配置读成 `direct`。
- */
-export type RemoteRoute = "proxy" | "direct";
-
-/**
- * 一台已保存的远程主机。`host` 是 ssh 认的名字（config 里的别名或 user@hostname）。
- * 不保存任何凭证——认证交给用户自己的 ssh 配置。
- */
-export interface RemoteHost {
-  host: string;
-  label: string;
-  /** 出网方式。老配置里是布尔 `routeViaLocal`，Rust 侧读的时候已经归一了。 */
-  route: RemoteRoute;
-  /**
-   * 隧道在远程那头监听的端口。代理模式下 Cursor
-   * 设置里的 HTTP_PROXY 就是它。远程上 7890 / 7897 常常有别的东西在听，所以默认是一个高位口。
-   */
-  remotePort: number;
-  /** 代理模式：本机代理端口；null = 用探测到的。 */
-  proxyPort: number | null;
-}
-
-/** 远程上的一份 Cursor server。同一台机常常堆着好几个 commit。 */
-export interface RemoteServer {
-  commit: string;
-  version: string;
-  root: string;
-}
-
-export interface RemoteStatus {
-  host: string;
-  servers: RemoteServer[];
-  /** 选中的那份（与本机 Cursor 同 commit 优先）；null = 没有可用的。 */
-  selected: RemoteServer | null;
-  versionSupported: boolean;
-  commitMatchesLocal: boolean;
-  markers: MarkerCounts;
-  patchedFiles: string[];
-  /** 盘上装着的推理端点；null = 没改道（远程直连 api2）。 */
-  inferenceEndpoint: string | null;
-  /** marker 数与 Server profile 期望一致。只是指示，硬校验在安装时做。 */
-  complete: boolean;
-}
-
-export type TunnelPhase = "connecting" | "connected" | "reconnecting" | "stopped";
-
-export interface TunnelStatus {
-  spec: { host: string; remotePort: number; localPort: number } | null;
-  phase: TunnelPhase;
-  reconnects: number;
-  lastError: string | null;
-  /** 此刻经隧道活着的连接数。有数就是真在用。 */
-  streams: number;
-}
-
-export interface RemoteHostView {
-  host: RemoteHost;
-  /** Rust 的 `Result<RemoteStatus, String>`：连不上时是 `{ Err: string }`。 */
-  status: { Ok: RemoteStatus } | { Err: string };
-  tunnel: TunnelStatus;
-  /** 隧道本机这头接到哪个端口（本机代理口）；null = 这条路不用隧道，或代理端口猜不到。 */
-  localPort: number | null;
-  /** 代理模式：Cursor 那三个设置此刻给这台主机配的地址；null = 没配。 */
-  proxyConfigured: string | null;
-  /** 本机那头（代理口）现在有没有人听。 */
-  localListening: boolean;
-}
-
-export interface RemoteOverview {
-  hosts: RemoteHostView[];
-  localCommit: string | null;
-  /** 猜出来的本机代理端口（代理模式的默认值）；null = 常见端口都没人听。 */
-  detectedProxyPort: number | null;
-}
-
-/**
- * 探针走到了哪一跳。失败时它就是断点 —— 「隧道不通」「代理拒绝 CONNECT」「TLS 失败」
- * 的下一步动作完全不同。
- */
-export type ProbeStage = "tunnel" | "proxy" | "tls" | "http";
-
-export interface ProbeReport {
-  ok: boolean;
-  stage: ProbeStage;
-  /** HTTP 状态码。几百都算链路通——我们验的是链路，不是鉴权。 */
-  status: number | null;
-  detail: string | null;
-  /** 打的是哪个远程端口（就是常驻隧道那个）。 */
-  remotePort: number;
-}
-
-export type RemoteOperation = "install" | "uninstall";
-
-export interface RemoteOutcome {
-  operation: RemoteOperation;
-  host: string;
-  commit: string;
-  wrote: boolean;
-  filesWritten: number;
-  backupId: string | null;
-  /** 已把远程 cursor-server 进程杀掉；还需要在 Cursor 里对该远程 Reload Window。 */
-  serverRestarted: boolean;
-  status: RemoteStatus;
 }
 
 // ── 本地网关 ─────────────────────────────────────────────────────────────────
@@ -1039,7 +728,7 @@ export type GatewayChannelId = string;
  * 能建通道的平台。与 Rust `platform::PLATFORMS` 对齐；也是账号页签的平台 id。
  * `provider` 是用户自己的 API Key 供应商——它的「号」是一家家供应商。
  */
-export type ChannelPlatform = "chatgpt" | "grok" | "kiro" | "zcode" | "qoder" | "claude" | "antigravity" | "gemini-web" | "provider";
+export type ChannelPlatform = "chatgpt" | "kiro" | "zcode" | "qoder" | "claude" | "antigravity" | "provider";
 
 /** 用户挑进一条通道的号。`id` 是平台账号表里的主键（供应商是供应商 id），`label` 是加进来时的显示名。 */
 export interface ChannelMember {
@@ -1304,7 +993,7 @@ export interface ChatGptCredits {
   resetAvailable: number | null;
 }
 
-/** 与 Rust `nexus_chatgpt::CodexUsage` 对齐。 */
+/** 与 Rust `aetherhub_chatgpt::CodexUsage` 对齐。 */
 export interface ChatGptUsage {
   primary: ChatGptUsageWindow | null;
   secondary: ChatGptUsageWindow | null;
@@ -1328,7 +1017,7 @@ export interface ChatGptTraffic {
 }
 
 /**
- * ChatGPT 订阅快照。与 Rust `nexus_chatgpt::ChatGptBilling` 对齐。
+ * ChatGPT 订阅快照。与 Rust `aetherhub_chatgpt::ChatGptBilling` 对齐。
  * 没有标价 / 券 / 发票——Codex OAuth 打不开网页 Stripe 门户。
  * `null` 是「没读到」，不是「没有订阅 / 不会续费」。
  */
@@ -1384,7 +1073,7 @@ export interface CodexSwitchOutcome {
   warning: string | null;
 }
 
-/** 与 Rust `nexus_chatgpt::ChatGptAccount` 对齐。**没有任何凭证字段。** */
+/** 与 Rust `aetherhub_chatgpt::ChatGptAccount` 对齐。**没有任何凭证字段。** */
 export interface ChatGptAccount {
   id: string;
   /** chatgpt_account_id：上游侧的账号身份。 */
@@ -1409,7 +1098,7 @@ export interface ChatGptAccount {
   traffic?: ChatGptTraffic | null;
 }
 
-/** 上游目录里的一条（已按套餐与客户端版本筛过）。与 Rust `nexus_chatgpt::ManifestModel` 对齐。 */
+/** 上游目录里的一条（已按套餐与客户端版本筛过）。与 Rust `aetherhub_chatgpt::ManifestModel` 对齐。 */
 export interface ChatGptManifestModel {
   slug: string;
   reasoningLevels: string[];
@@ -1430,7 +1119,7 @@ export type ChatGptLoginState =
   | { state: "failed"; sessionId: string; message: string; hint: string | null }
   | { state: "cancelled"; sessionId: string };
 
-/** 与 Rust `nexus_chatgpt::ImportOutcome` 对齐。凭证不回传。 */
+/** 与 Rust `aetherhub_chatgpt::ImportOutcome` 对齐。凭证不回传。 */
 export interface ChatGptImportOutcome {
   created: number;
   updated: number;
@@ -1440,7 +1129,7 @@ export interface ChatGptImportOutcome {
 
 export type DeviceStatus = "active" | "needs_login" | "dead";
 
-/** Kiro 的套餐和额度快照。与 Rust `nexus_kiro::KiroUsage` 对齐。 */
+/** Kiro 的套餐和额度快照。与 Rust `aetherhub_kiro::KiroUsage` 对齐。 */
 export interface KiroUsage {
   subscriptionTitle: string | null;
   email: string | null;
@@ -1490,7 +1179,7 @@ export interface QoderQuotaBucket {
   unit: string | null;
 }
 
-/** Qoder 的套餐和额度快照。与 Rust `nexus_qoder::QoderUsage` 对齐。 */
+/** Qoder 的套餐和额度快照。与 Rust `aetherhub_qoder::QoderUsage` 对齐。 */
 export interface QoderUsage {
   plan: string;
   userType: string | null;
@@ -1521,7 +1210,7 @@ export interface KiroActiveInfo {
   provider: string | null;
 }
 
-/** Grok 的额度快照。与 Rust `nexus_grok::GrokQuota` 对齐。 */
+/** Grok 的额度快照。与 Rust `aetherhub_grok::GrokQuota` 对齐。 */
 export interface GrokQuota {
   /** 当前周期已用百分比（0–100）。 */
   creditUsagePercent: number | null;
@@ -1665,14 +1354,6 @@ export interface AntigravitySwitchOutcome {
   message: string;
 }
 
-/** Grok 上游拉到的一条模型。 */
-export interface GrokManifestModel {
-  id: string;
-  displayName: string | null;
-  /** chat / image / video。 */
-  modality: string;
-}
-
 export interface DeviceLoginHandle {
   sessionId: string;
   authorizeUrl: string;
@@ -1693,7 +1374,7 @@ export type DeviceLoginState =
   | { state: "cancelled"; sessionId: string };
 
 // ── 一键接入（改客户端配置文件）──────────────────────────────────────────────
-// 与 `nexus_connect` + `commands::connect` 对齐。
+// 与 `aetherhub_connect` + `commands::connect` 对齐。
 
 /** 配置文件现在指向哪里。 */
 export type PointsTo = "local" | "other" | "none";
@@ -1763,7 +1444,21 @@ export interface ConnectApplied {
   files: AppliedFile[];
 }
 
-export type ApiFormat = "anthropic" | "openai_chat" | "openai_responses" | "workbuddy" | "codearts" | "doubao";
+export type ApiFormat =
+  | "anthropic"
+  | "openai_chat"
+  | "openai_responses"
+  | "workbuddy"
+  | "codearts"
+  | "doubao"
+  | "copilot"
+  | "loomy"
+  | "quwork"
+  | "raccoon"
+  | "kimicode"
+  | "trae"
+  | "catpaw"
+  | "amazon_quick";
 export type AuthField = "auth_token" | "api_key";
 
 /** 一家 API Key 供应商——网关 `provider/` 通道里的一个「号」。与 Rust `key_providers::KeyProvider` 对齐。 */
@@ -1801,6 +1496,22 @@ export interface ProviderPing {
   durationMs: number;
 }
 
+/** 单个供应商 / 内置号池同步上游模型目录的结果。 */
+export interface SyncProviderModelsOutcome {
+  provider: KeyProvider;
+  total: number;
+  added: number;
+  source: string;
+}
+
+/** 网关全量刷新活跃号池与供应商模型目录的结果。 */
+export interface CatalogRefreshOutcome {
+  refreshedPools: number;
+  refreshedProviders: number;
+  totalModels: number;
+  errors: string[];
+}
+
 export interface ConnectReverted {
   restored: string[];
   removed: string[];
@@ -1832,7 +1543,7 @@ export interface PermReport {
 }
 
 // ── 本地用量（网关请求账本）────────────────────────────────────────────────
-// 与 `nexus_gateway::ledger` 逐字段对齐。只有数字与名字，没有对话内容。
+// 与 `aetherhub_gateway::ledger` 逐字段对齐。只有数字与名字，没有对话内容。
 
 export interface UsageDay {
   /** `2026-09-03`，按用户本地时区分桶。 */
@@ -2056,16 +1767,225 @@ export interface PlatformImportStats {
   errors?: string[];
 }
 
+export type AuditItemStatus = "ready" | "repaired" | "blocked" | "protected";
+
+export interface AuditedEntryPreview {
+  platform: string;
+  label: string;
+  status: AuditItemStatus;
+  jwtExpiresInSecs?: number | null;
+  hasRefresh: boolean;
+  notes: string[];
+}
+
+export interface BundleInspectResult {
+  totalRaw: number;
+  readyCount: number;
+  repairedCount: number;
+  blockedCount: number;
+  protectedCount: number;
+  duplicatesMerged: number;
+  byPlatform: Record<string, number>;
+  repairs: string[];
+  warnings: string[];
+  items: AuditedEntryPreview[];
+}
+
 export interface BundleImportResult {
   accepted: number;
   failed: number;
+  repaired?: number;
+  blocked?: number;
+  protected?: number;
+  duplicatesMerged?: number;
   byPlatform: Record<string, PlatformImportStats>;
   ensuredChannels: string[];
   defaultChannel: string;
   errors?: string[];
+  repairs?: string[];
+  warnings?: string[];
+}
+
+/* ── 全渠道后台保活守护 ──────────────────────────────────────────────────── */
+
+export type KeepalivePreset = "conservative" | "balanced" | "active" | "custom";
+
+export interface QuietHoursConfig {
+  enabled: boolean;
+  startHour: number;
+  endHour: number;
+}
+
+export interface ChannelCircuitView {
+  state: "closed" | "open" | "half_open" | string;
+  consecutiveFailures: number;
+  threshold: number;
+  cooldownSecs: number;
+  openUntil?: string | null;
+  lastError?: string | null;
+}
+
+export interface ChannelKeepalivePolicyView {
+  platform: string;
+  label: string;
+  group: "subscriptions" | "pools" | string;
+  strategy: "jwt_refresh" | "pat_exchange" | "session_heartbeat" | "health_probe" | string;
+  enabled: boolean;
+  preset: KeepalivePreset;
+  refreshMarginSecs?: number | null;
+  minMarginSecs?: number | null;
+  maxMarginSecs?: number | null;
+  heartbeatCadenceSecs?: number | null;
+  minCadenceSecs?: number | null;
+  maxCadenceSecs?: number | null;
+  supportsLocalResync: boolean;
+  autoResyncLocal: boolean;
+  quietHoursMode: "global" | "off" | "custom" | string;
+  quietStartHour?: number | null;
+  quietEndHour?: number | null;
+  failureThreshold: number;
+  cooldownSecs: number;
+  enabledAccounts: number;
+  totalAccounts: number;
+  recommendedHint: string;
+  circuitBreaker: ChannelCircuitView;
+  lastRunAt?: string | null;
+  totalRefreshed: number;
+  totalHeartbeats: number;
+  totalResynced: number;
+  totalErrors: number;
+  dailyEnabled?: boolean;
+  dailyActions?: DailyActionView[];
+  todayDailyDone?: number;
+  todayDailyTotal?: number;
+  dailyCircuitOpen?: boolean;
+}
+
+export type DailyTaskKind = "check_in" | "activity" | "quota_sync" | string;
+
+export interface DailyActionView {
+  id: string;
+  kind: DailyTaskKind;
+  label: string;
+  hint: string;
+  enabled: boolean;
+  todayDone: number;
+  todayTotal: number;
+  lastSummary?: string | null;
+}
+
+export interface DailyActionLedgerEntry {
+  platform: string;
+  accountId: string;
+  accountLabel: string;
+  actionId: string;
+  actionLabel: string;
+  lastDate: string;
+  lastAt: string;
+  status: "done" | "already_done" | "skipped" | "auth_expired" | "error" | string;
+  summary: string;
+  rewardDelta?: string | null;
+  balanceText?: string | null;
+}
+
+export interface DailyTaskSweepReport {
+  checked: number;
+  done: number;
+  alreadyDone: number;
+  skipped: number;
+  failed: number;
+  entries: DailyActionLedgerEntry[];
+}
+
+export interface ChannelKeepalivePatch {
+  platform: string;
+  enabled?: boolean;
+  preset?: KeepalivePreset;
+  refreshMarginSecs?: number;
+  heartbeatCadenceSecs?: number;
+  autoResyncLocal?: boolean;
+  quietHoursMode?: "global" | "off" | "custom";
+  quietStartHour?: number;
+  quietEndHour?: number;
+  failureThreshold?: number;
+  cooldownSecs?: number;
+  resetToDefault?: boolean;
+  dailyEnabled?: boolean;
+  disabledDailyActions?: string[];
+}
+
+export interface KeepaliveEvent {
+  at: string;
+  platform: string;
+  label: string;
+  action: "refreshed" | "heartbeat" | "resynced" | "error" | "circuit" | string;
+  detail: string;
+}
+
+export interface KeepaliveStatus {
+  enabled: boolean;
+  autoResyncLocal: boolean;
+  intervalSecs: number;
+  preset: KeepalivePreset;
+  quietHours: QuietHoursConfig;
+  daemonStarted: boolean;
+  sweeping: boolean;
+  lastSweepAt?: string | null;
+  totalRefreshed: number;
+  totalHeartbeats: number;
+  totalResynced: number;
+  totalErrors: number;
+  openCircuitCount: number;
+  channels: ChannelKeepalivePolicyView[];
+  recentEvents: KeepaliveEvent[];
+  dailyTasksEnabled?: boolean;
+  dailyStartHour?: number;
+  dailyEndHour?: number;
+  todayCheckinsDone?: number;
+  todayCheckinsTotal?: number;
+  dailyLedger?: DailyActionLedgerEntry[];
+}
+
+export interface KeepaliveSweepReport {
+  checked: number;
+  refreshed: number;
+  heartbeats: number;
+  resynced: number;
+  errors: number;
+  skipped: number;
 }
 
 /* ── 账号级代理节点池与分配 ────────────────────────────────────────────────── */
+
+export type ProxyNodeSource = "manual" | "clash_verge";
+export type NodeQualityGrade = "S" | "A" | "B" | "C" | "F";
+export type IpPurityClass = "residential" | "isp" | "datacenter" | "risk_flagged" | "unknown";
+export type BindingAllocationMode = "manual" | "exclusive" | "shared_overflow";
+export type AccountValueTier = "high_value" | "standard" | "low_quota_overflow" | "inactive";
+
+export interface ServiceReachability {
+  openai?: boolean | null;
+  claude?: boolean | null;
+  google?: boolean | null;
+  cursor?: boolean | null;
+  cn?: boolean | null;
+}
+
+export interface ProxyNodeQuality {
+  grade: NodeQualityGrade;
+  score: number;
+  latencyMs?: number | null;
+  exitIp?: string | null;
+  country?: string | null;
+  colo?: string | null;
+  asn?: string | null;
+  org?: string | null;
+  purity: IpPurityClass;
+  services: ServiceReachability;
+  geoRisk: string;
+  checkedAt: string;
+  summary: string;
+}
 
 export interface ProxyNode {
   id: string;
@@ -2075,6 +1995,10 @@ export interface ProxyNode {
   enabled: boolean;
   note?: string | null;
   createdAt: string;
+  source?: ProxyNodeSource | null;
+  clashProxyName?: string | null;
+  clashListenerPort?: number | null;
+  quality?: ProxyNodeQuality | null;
 }
 
 export interface ProxyNodeInput {
@@ -2084,15 +2008,30 @@ export interface ProxyNodeInput {
   region?: string | null;
   enabled?: boolean;
   note?: string | null;
+  source?: ProxyNodeSource | null;
+  clashProxyName?: string | null;
+  clashListenerPort?: number | null;
+  quality?: ProxyNodeQuality | null;
 }
 
 export interface AccountProxyBinding {
   platform: string;
   accountId: string;
   nodeId: string;
+  allocationMode?: BindingAllocationMode;
+  priorityScore?: number | null;
 }
 
-export type AutoAssignMode = "unbound_only" | "rebalance_all";
+export type AutoAssignMode = "unbound_only" | "rebalance_all" | "smart_exclusive";
+
+export interface SmartAssignOptions {
+  platform?: string;
+  mode?: AutoAssignMode;
+  preserveManual?: boolean;
+  maxAccountsPerOverflowNode?: number;
+  allowLowQuotaOverflow?: boolean;
+  skipGradeFNodes?: boolean;
+}
 
 export interface AutoAssignOutcome {
   platform: string;
@@ -2100,12 +2039,127 @@ export interface AutoAssignOutcome {
   totalAccounts: number;
   enabledNodes: number;
   bindings: AccountProxyBinding[];
+  exclusiveAssigned?: number;
+  sharedOverflowAssigned?: number;
+  unassignedDueToCap?: number;
+  warnings?: string[];
+}
+
+export interface ClashListenerInfo {
+  name: string;
+  listenerType: string;
+  listen: string;
+  port: number;
+  proxy: string;
+  region?: string | null;
+  proxyUrl: string;
+}
+
+export interface ClashProxyInfo {
+  name: string;
+  proxyType: string;
+  region?: string | null;
+  delayMs?: number | null;
+  listenerPort?: number | null;
+}
+
+export interface ClashVergeDetection {
+  found: boolean;
+  configDir?: string | null;
+  activeProfileName?: string | null;
+  activeProfileMergePath?: string | null;
+  mixedPort?: number | null;
+  controllerUrl?: string | null;
+  controllerReachable: boolean;
+  existingListeners: ClashListenerInfo[];
+  proxies: ClashProxyInfo[];
+  notes: string[];
+}
+
+export interface ClashImportOptions {
+  customDir?: string | null;
+  selectedNames?: string[] | null;
+  onlyWithListeners?: boolean;
+}
+
+export interface ClashImportOutcome {
+  created: number;
+  updated: number;
+  skipped: number;
+  totalImported: number;
+  nodes: ProxyNode[];
+  warnings: string[];
+}
+
+export interface ClashApplyListenersOptions {
+  customDir?: string | null;
+  basePort?: number;
+  strategy?: "merge" | "script" | string;
+  listenerType?: "socks" | "mixed" | "http" | string;
+  proxyNames?: string[] | null;
+  dryRun?: boolean;
+}
+
+export interface ClashApplyListenersOutcome {
+  applied: boolean;
+  strategy: string;
+  targetPath?: string | null;
+  backupPath?: string | null;
+  listenersCount: number;
+  listeners: ClashListenerInfo[];
+  reloaded: boolean;
+  yamlPreview: string;
+  message: string;
+}
+
+export interface ClashRollbackOutcome {
+  restored: boolean;
+  targetPath?: string | null;
+  backupPath?: string | null;
+  reloaded: boolean;
+  message: string;
+}
+
+export interface NodeEvaluationResult {
+  nodeId: string;
+  nodeName: string;
+  quality: ProxyNodeQuality;
+}
+
+export interface AccountPriorityProfile {
+  platform: string;
+  accountId: string;
+  label: string;
+  active: boolean;
+  enrolled: boolean;
+  cooled: boolean;
+  tierLabel?: string | null;
+  remainingQuotaPct?: number | null;
+  valueTier: AccountValueTier;
+  score: number;
+  requiresOverseasClean: boolean;
+  strictPurityWeight: number;
+  reason: string;
+}
+
+/** 一键批量生成并锁定独立固定机器码的结果（与 Rust `AutoPinOutcome` 对齐）。 */
+export interface AutoPinOutcome {
+  pinned: number;
+  alreadyPinned: number;
+  total: number;
+}
+
+/** 单个账号导入/添加后立即应用代理绑定与独立机器码锁定的结果（与 Rust `AccountIsolationOutcome` 对齐）。 */
+export interface AccountIsolationOutcome {
+  boundProxyNodeId?: string | null;
+  pinnedMachineId?: string | null;
 }
 
 export interface RoutingPolicy {
   unifiedBareRouting: boolean;
   crossChannelFailover: boolean;
   sessionAffinity: boolean;
+  strictProxyIsolation?: boolean;
   channelOrder: string[];
   modelPriorities: Record<string, string[]>;
   accountMachinePins: Record<string, string>;
@@ -2142,6 +2196,231 @@ export interface PoolBatchImportResult {
   imported: number;
   skipped: number;
   errors: string[];
+}
+
+/** 本机豆包桌面客户端探测结果（与 Rust `DoubaoLocalProbe` 对齐）。 */
+export interface DoubaoLocalProbe {
+  present: boolean;
+  appVersion?: string | null;
+  cookiesPath?: string | null;
+  cookieCount: number;
+  message: string;
+}
+
+/** 内置豆包扫码登录发起结果（与 Rust `DoubaoQrStart` 对齐）。 */
+export interface DoubaoQrStart {
+  sessionId: string;
+  qrImageDataUrl: string;
+  qrUrl: string;
+  expireTime: number;
+}
+
+/** 内置豆包扫码登录轮询结果（与 Rust `DoubaoQrPoll` 对齐）。 */
+export interface DoubaoQrPoll {
+  status: "new" | "scanned" | "confirmed" | "expired" | "error" | string;
+  message: string;
+  provider?: KeyProvider | null;
+}
+
+/** 豆包手机号发送短信验证码结果（与 Rust `DoubaoSmsSendResult` 对齐）。 */
+export interface DoubaoSmsSendResult {
+  sessionId: string;
+  message: string;
+  captchaRequired: boolean;
+}
+
+/** 豆包手机验证码登录结果（与 Rust `DoubaoSmsLoginResult` 对齐）。 */
+export interface DoubaoSmsLoginResult {
+  provider: KeyProvider;
+  message: string;
+}
+
+/** 全平台统一聚合号池中的单个账号条目。 */
+export interface UnifiedPoolAccount {
+  id: string;
+  label: string;
+  enabled: boolean;
+  usable: boolean;
+  enrolled: boolean;
+  tier?: string | null;
+  quotaPct?: number | null;
+  boundProxyNodeId?: string | null;
+  pinnedMachineId?: string | null;
+  grokbotEligible?: boolean;
+  cooled?: boolean;
+  coolingSecs?: number | null;
+}
+
+/** 全平台统一聚合号池中的单个平台分组。 */
+export interface UnifiedPlatformPool {
+  platform: string;
+  label: string;
+  channelId: string;
+  ready: boolean;
+  enrolledCount: number;
+  totalCount: number;
+  accounts: UnifiedPoolAccount[];
+}
+
+/** 本机客户端凭证雷达扫描单条结果。 */
+export interface LocalClientRadarItem {
+  platform: string;
+  name: string;
+  detected: boolean;
+  canOneClick: boolean;
+  importedCount: number;
+  summary: string;
+  path?: string | null;
+}
+
+/** 一键导入本机客户端凭证的结果。 */
+export interface LocalClientImportOutcome {
+  platform: string;
+  imported: number;
+  names: string[];
+  message: string;
+}
+
+/* ── 内置隔离 WebView 登录与 Kimi Code 原生设备授权 ─────────────────────────── */
+
+export interface WebviewLoginStartRequest {
+  platform: string;
+  accountName?: string | null;
+  realm?: string | null;
+  clientSurface?: string | null;
+  proxyNodeId?: string | null;
+  autoPinMachineId?: boolean;
+  authorizeUrl?: string | null;
+  oauthSessionId?: string | null;
+}
+
+export interface PoolLoginSaved {
+  providerId: string;
+  name: string;
+}
+
+export interface LoomySmsSendResult {
+  msgid: string;
+  proxyNodeId?: string | null;
+}
+
+export interface LoomySmsVerifyResult {
+  providerId: string;
+  name: string;
+}
+
+export interface LoomyWechatQrStart {
+  uuid: string;
+  qrUrl: string;
+  proxyNodeId?: string | null;
+}
+
+export interface LoomyWechatQrPoll {
+  status:
+    | "waiting"
+    | "scanned"
+    | "confirmed"
+    | "completed"
+    | "need_phone"
+    | "cancelled"
+    | "expired"
+    | "error"
+    | string;
+  message: string;
+  errcode?: number | null;
+  rcode?: string | null;
+  nickname?: string | null;
+  providerId?: string | null;
+  name?: string | null;
+  saved?: PoolLoginSaved | null;
+}
+
+export interface RaccoonQrStart {
+  code: string;
+  qrUrl: string;
+  proxyNodeId?: string | null;
+}
+
+export interface RaccoonQrPoll {
+  status:
+    | "pending"
+    | "logging"
+    | "success"
+    | "waiting"
+    | "scanned"
+    | "confirmed"
+    | "completed"
+    | "canceled"
+    | "cancelled"
+    | "expired"
+    | "error"
+    | string;
+  message: string;
+  expiredAt?: string | null;
+  providerId?: string | null;
+  name?: string | null;
+  saved?: PoolLoginSaved | null;
+}
+
+export interface WebviewLoginStatusView {
+  sessionId: string;
+  platform: string;
+  mode:
+    | "cookie_capture"
+    | "oauth_redirect"
+    | "assisted_console"
+    | "workbuddy_oauth_poll"
+    | "loopback_oauth"
+    | string;
+  status: "open" | "capturing" | "completed" | "cancelled" | "failed" | string;
+  message: string;
+  accountId?: string | null;
+  accountName?: string | null;
+  callbackUrl?: string | null;
+  oauthSessionId?: string | null;
+  proxyNodeId?: string | null;
+  windowLabel: string;
+}
+
+export interface KimiCodeDeviceStart {
+  sessionId: string;
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export interface KimiCodeDevicePoll {
+  status: "pending" | "completed" | "expired" | "error" | string;
+  message: string;
+  interval?: number | null;
+  providerId?: string | null;
+  name?: string | null;
+  provider?: KeyProvider | null;
+}
+
+export interface ZcodeQuotaBucket {
+  showName?: string | null;
+  unitType?: string | null;
+  meter?: string | null;
+  totalUnits?: number | null;
+  usedUnits?: number | null;
+  remainingUnits?: number | null;
+  availableUnits?: number | null;
+  expiresAt?: number | null;
+}
+
+export interface ZcodeQuotaSummary {
+  accountId: string;
+  enterprise: boolean;
+  planName?: string | null;
+  remaining: number;
+  total: number;
+  expiresAt?: number | null;
+  buckets: ZcodeQuotaBucket[];
+  summaryText: string;
+  checkedAt: string;
 }
 
 

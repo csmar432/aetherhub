@@ -5,9 +5,9 @@
 
 use crate::commands::events;
 use crate::state::AppState;
-use nexus_core::{BackupId, ProfileId, Result};
-use nexus_store::settings;
-use nexus_switcher::{
+use aetherhub_core::{BackupId, ProfileId, Result};
+use aetherhub_store::settings;
+use aetherhub_switcher::{
     AuthBackup, Overview, SwitchOptions, SwitchOutcome, SwitchProfile, SwitchProgress,
 };
 use tauri::{AppHandle, Emitter, State};
@@ -137,7 +137,7 @@ where
     tauri::async_runtime::spawn_blocking(f)
         .await
         .map_err(|err| {
-            nexus_core::AppError::internal(format!("后台任务异常结束：{err}"))
+            aetherhub_core::AppError::internal(format!("后台任务异常结束：{err}"))
                 .with_hint("重启应用后重试；你的登录态没有被改动。")
         })?
 }

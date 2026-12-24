@@ -11,26 +11,22 @@ import type { PlatformAccountView } from "../ipc/types";
  */
 export const PLATFORM_ROUTE_PREFIXES: Record<string, string[]> = {
   chatgpt: ["chatgpt", "codex", "openai-oauth"],
-  grok: ["grok", "xai"],
   kiro: ["kiro"],
   zcode: ["zcode", "glm"],
   qoder: ["qoder"],
   claude: ["claude"],
   antigravity: ["antigravity", "agy", "google"],
-  "gemini-web": ["gemini-web", "gweb"],
   provider: ["provider"],
 };
 
 /** 不能拿来给别的平台当通道前缀的名字：请求前缀，再加上设置里认的写法（`qoder-cn`）。 */
 export const PLATFORM_PREFIXES: Record<string, string[]> = {
   chatgpt: ["chatgpt", "codex", "openai-oauth"],
-  grok: ["grok", "xai"],
   kiro: ["kiro"],
   zcode: ["zcode", "glm"],
   qoder: ["qoder", "qoder-cn"],
   claude: ["claude"],
   antigravity: ["antigravity", "agy", "google"],
-  "gemini-web": ["gemini-web", "gweb"],
   provider: ["provider"],
 };
 

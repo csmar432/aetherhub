@@ -30,7 +30,7 @@ function report(items: PermItem[]): PermReport {
   return { platform: "macos", preflightDone: true, items };
 }
 
-const DENIED_HINT = "在系统设置 → 隐私与安全性 → App 管理 里允许 Nexus。";
+const DENIED_HINT = "在系统设置 → 隐私与安全性 → App 管理 里允许 AetherHub。";
 
 const sample = report([
   item({ id: "cursor_data", status: "ok", detail: "/Users/me/Library/Application Support/Cursor/User/globalStorage/state.vscdb", required: true }),

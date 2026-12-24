@@ -23,7 +23,7 @@ import { AccountCard } from "../../accounts/AccountCard";
 import { AccountInspector } from "../../accounts/AccountInspector";
 import { createChatGptAccountView } from "../../accounts/model";
 import { laneOf } from "../../gateway/channels";
-import { chatgpt, gateway, onChatGptLogin } from "../../ipc/api";
+import { accounts as accountsApi, chatgpt, gateway, onChatGptLogin, onWebviewLoginUpdate } from "../../ipc/api";
 import type {
   ChatGptAccount,
   ChatGptImportOutcome,
@@ -45,6 +45,14 @@ import { loadAutoPlace, placeAndToast, saveAutoPlace } from "./channelPlacement"
 import { eachLimit, SkeletonCards } from "./ChatGptProviderParts";
 import { exportAccountsJson } from "./jsonExport";
 import { accountsChanged } from "./platformCounts";
+import {
+  AccountRiskBadges,
+  applyIsolationBatch,
+  DEFAULT_RISK_PRESELECT,
+  RiskPreselectRow,
+  useAccountRiskMap,
+  type RiskPreselectValue,
+} from "./RiskPreselectRow";
 import {
   chatgptAttentionDot,
   chatgptBucket,
@@ -70,8 +78,9 @@ let cachedChatGptAccounts: ChatGptAccount[] | null = null;
 let cachedChatGptManifest: ChatGptManifestModel[] = [];
 let cachedChatGptStatus: GatewayStatus | null = null;
 
-export function ChatGptAccounts(_props: { tabs: ReactNode }) {
+export function ChatGptAccounts(_props: { tabs?: ReactNode }) {
   const [masked] = useEmailMask();
+  const risk = useAccountRiskMap();
   const [accounts, setAccounts] = useState<ChatGptAccount[] | null>(() => cachedChatGptAccounts);
   const [manifest, setManifest] = useState<ChatGptManifestModel[]>(() => cachedChatGptManifest);
   const [status, setStatus] = useState<GatewayStatus | null>(() => cachedChatGptStatus);
@@ -273,12 +282,6 @@ export function ChatGptAccounts(_props: { tabs: ReactNode }) {
 
   const more: MenuItem[] = [
     {
-      label: "从本机 Codex CLI 导入",
-      hint: "读 codex login 留下的 auth.json",
-      icon: "download",
-      onSelect: () => setAdding({ mode: "cli" }),
-    },
-    {
       label: "拉取模型目录",
       hint: !anyUsable
         ? "先加一个能用的号"
@@ -295,18 +298,6 @@ export function ChatGptAccounts(_props: { tabs: ReactNode }) {
       icon: "export",
       disabled: list.length === 0,
       onSelect: () => void exportAccountsJson({ platform: "chatgpt", format: "nexus" }),
-    },
-    {
-      label: "导出 CLIProxyAPI JSON",
-      hint: "导出为 CLIProxyAPI 兼容的 codex JSON",
-      icon: "export",
-      disabled: list.length === 0,
-      onSelect: () =>
-        void exportAccountsJson({
-          platform: "chatgpt",
-          format: "cliproxy",
-          filenamePrefix: "codex-cliproxy",
-        }),
     },
     {
       label: "重置接力状态",
@@ -410,6 +401,11 @@ export function ChatGptAccounts(_props: { tabs: ReactNode }) {
                 dimmed={!a.enabled || a.status === "dead"}
                 onOpen={() => setOpenId(a.id)}
                 badges={!a.enabled ? <span className="pill pill-quiet">已暂停</span> : undefined}
+                riskBadge={
+                  <AccountRiskBadges
+                    {...risk.getRiskInfo("chatgpt", a.id, a.email, a.accountRef, labelOf(a))}
+                  />
+                }
                 chips={
                   <ChannelChips
                     status={status}
@@ -474,11 +470,17 @@ export function ChatGptAccounts(_props: { tabs: ReactNode }) {
 // ── 添加 / 重新授权 ──────────────────────────────────────────────────────────
 
 type Mode = "oauth" | "cli" | "paste";
+type LoginWinMode = "webview" | "incognito";
 
 const MODES: Array<{ value: Mode; label: string }> = [
   { value: "oauth", label: "授权登录" },
   { value: "cli", label: "从本机 Codex CLI" },
   { value: "paste", label: "粘贴 token" },
+];
+
+const WIN_MODES: Array<{ value: LoginWinMode; label: string }> = [
+  { value: "webview", label: "内置隔离窗口（推荐 · 独立代理防串号）" },
+  { value: "incognito", label: "系统无痕浏览器" },
 ];
 
 interface AddResult {
@@ -515,6 +517,7 @@ function AddModal({
   onDone: (result: AddResult, keepOpen?: boolean) => Promise<void>;
 }) {
   const [mode, setMode] = useState<Mode>(initialMode);
+  const [winMode, setWinMode] = useState<LoginWinMode>("webview");
   const [working, setWorking] = useState(false);
   const [handle, setHandle] = useState<ChatGptLoginHandle | null>(null);
   const [waitSecs, setWaitSecs] = useState(0);
@@ -523,13 +526,68 @@ function AddModal({
   const [note, setNote] = useState("");
   const [outcome, setOutcome] = useState<ChatGptImportOutcome | null>(null);
   const [pick, setPick] = useState<ChannelPick>(() => initialChannelPick(status, "chatgpt", loadAutoPlace()));
+  const riskMap = useAccountRiskMap();
+  const [risk, setRisk] = useState<RiskPreselectValue>(() => {
+    if (reauth) {
+      const bound = riskMap.proxyBindings.find(
+        (b) => b.accountId === reauth.id && b.platform.toLowerCase() === "chatgpt",
+      );
+      if (bound?.nodeId) return { ...DEFAULT_RISK_PRESELECT, proxyNodeId: bound.nodeId };
+    }
+    return DEFAULT_RISK_PRESELECT;
+  });
+  const riskTouchedRef = useRef(false);
+  const riskRef = useRef(risk);
+  riskRef.current = risk;
+  const knownRef = useRef(known);
+  knownRef.current = known;
   const handleRef = useRef<ChatGptLoginHandle | null>(null);
   handleRef.current = handle;
+  const wvSessionRef = useRef<string | null>(null);
+  const wvCompletingRef = useRef(false);
+  const resolvedProxyRef = useRef<string | null>(null);
+  const finishedRef = useRef(false);
+  const [wvActive, setWvActive] = useState(false);
   const pickRow = reauth ? null : pick;
+  const useIsolatedWebview = winMode === "webview";
+
+  useEffect(() => {
+    if (!reauth || riskTouchedRef.current) return;
+    const bound = riskMap.proxyBindings.find(
+      (b) => b.accountId === reauth.id && b.platform.toLowerCase() === "chatgpt",
+    );
+    if (bound?.nodeId) {
+      setRisk((prev) => (prev.proxyNodeId ? prev : { ...prev, proxyNodeId: bound.nodeId }));
+    }
+  }, [reauth, riskMap.proxyBindings]);
+
+  const closeWebview = useCallback(() => {
+    const sid = wvSessionRef.current;
+    if (sid) {
+      wvSessionRef.current = null;
+      setWvActive(false);
+      void gateway.webviewLoginCancel(sid).catch(() => {});
+    }
+  }, []);
 
   /** 一个号进来了（授权、导入 CLI、贴回调都走这里）。 */
-  const finish = useRef<(a: ChatGptAccount, created: boolean) => Promise<void>>(async () => undefined);
-  finish.current = async (a, created) => {
+  const finish = useRef<(a: ChatGptAccount, created: boolean, resolvedProxyNodeId?: string | null) => Promise<void>>(
+    async () => undefined,
+  );
+  finish.current = async (a, created, resolvedProxyNodeId) => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    closeWebview();
+    if (!reauth) {
+      const effectiveProxy =
+        resolvedProxyNodeId?.trim() ||
+        resolvedProxyRef.current ||
+        riskRef.current.proxyNodeId.trim();
+      await applyIsolationBatch("chatgpt", [{ id: a.id, label: labelOf(a) }], {
+        ...riskRef.current,
+        proxyNodeId: effectiveProxy,
+      }).catch(() => {});
+    }
     const who = shownEmail(labelOf(a), masked);
     // 重新授权时登进来的未必是同一个号（浏览器里换了账号）：照实说是哪一个、新的还是旧的。
     const title = reauth?.id === a.id ? `已重新授权 ${who}` : created ? `已添加 ${who}` : `已更新 ${who} 的凭证`;
@@ -538,10 +596,11 @@ function AddModal({
 
   useEffect(() => {
     return () => {
+      closeWebview();
       const h = handleRef.current;
       if (h?.callbackListening) void chatgpt.loginCancel(h.sessionId);
     };
-  }, []);
+  }, [closeWebview]);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -557,10 +616,64 @@ function AddModal({
         void finish.current(st.account, st.created);
       }
       if (st.state === "failed") {
+        closeWebview();
         toast.error("授权没成功", { detail: st.hint ? `${st.message}（${st.hint}）` : st.message });
         setHandle(null);
       }
-      if (st.state === "cancelled") setHandle(null);
+      if (st.state === "cancelled") {
+        closeWebview();
+        setHandle(null);
+      }
+    }).then((u) => {
+      if (alive) unlisten = u;
+      else u();
+    });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [closeWebview]);
+
+  // 隔离 WebView 拦截到 localhost:1455 回调后自动回填并完成令牌兑换
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let alive = true;
+    void onWebviewLoginUpdate((wv) => {
+      if (!alive || !wvSessionRef.current || wv.sessionId !== wvSessionRef.current) return;
+      if (wv.proxyNodeId?.trim()) {
+        resolvedProxyRef.current = wv.proxyNodeId.trim();
+      }
+      if (wv.callbackUrl && !wvCompletingRef.current && !finishedRef.current) {
+        const h = handleRef.current;
+        if (!h) return;
+        wvCompletingRef.current = true;
+        wvSessionRef.current = null;
+        setWvActive(false);
+        setWorking(true);
+        const proxyNodeId =
+          wv.proxyNodeId?.trim() || resolvedProxyRef.current || riskRef.current.proxyNodeId.trim() || null;
+        void chatgpt
+          .loginComplete(h.sessionId, wv.callbackUrl, proxyNodeId)
+          .then(async (a) => {
+            handleRef.current = null;
+            setHandle(null);
+            await finish.current(a, !knownRef.current.includes(a.id), proxyNodeId);
+          })
+          .catch((err) => {
+            wvCompletingRef.current = false;
+            toast.error("自动完成 ChatGPT 授权失败", { detail: err });
+          })
+          .finally(() => {
+            if (alive) setWorking(false);
+          });
+      } else if (wv.status === "failed") {
+        wvSessionRef.current = null;
+        setWvActive(false);
+        toast.error("隔离登录窗口异常", { detail: wv.message });
+      } else if (wv.status === "cancelled") {
+        wvSessionRef.current = null;
+        setWvActive(false);
+      }
     }).then((u) => {
       if (alive) unlisten = u;
       else u();
@@ -582,31 +695,78 @@ function AddModal({
     }
   }
 
+  async function launchIsolatedWebview(h: ChatGptLoginHandle) {
+    closeWebview();
+    resolvedProxyRef.current = null;
+    const proxyNodeId = riskRef.current.proxyNodeId.trim() || null;
+    const wv = await gateway.webviewLoginStart({
+      platform: "chatgpt",
+      authorizeUrl: h.authorizeUrl,
+      proxyNodeId,
+      autoPinMachineId: riskRef.current.autoPinMachineId,
+      oauthSessionId: h.sessionId,
+    });
+    if (wv.proxyNodeId?.trim()) {
+      resolvedProxyRef.current = wv.proxyNodeId.trim();
+    }
+    wvSessionRef.current = wv.sessionId;
+    setWvActive(true);
+  }
+
   async function startLogin() {
-    const h = await chatgpt.loginStart(reauth ? undefined : note.trim() || undefined);
+    finishedRef.current = false;
+    wvCompletingRef.current = false;
+    resolvedProxyRef.current = null;
+    const proxyNodeId = risk.proxyNodeId.trim() || null;
+    const h = await chatgpt.loginStart(reauth ? undefined : note.trim() || undefined, {
+      proxyNodeId,
+      openBrowser: false,
+    });
     setWaitSecs(0);
     setHandle(h);
+    handleRef.current = h;
+    if (useIsolatedWebview) {
+      await launchIsolatedWebview(h);
+    } else {
+      await accountsApi.openUrlIncognito(h.authorizeUrl);
+    }
   }
 
   async function completeLogin(h: ChatGptLoginHandle) {
-    const a = await chatgpt.loginComplete(h.sessionId, callback);
+    const effectiveProxyNodeId = resolvedProxyRef.current || risk.proxyNodeId.trim() || null;
+    const a = await chatgpt.loginComplete(h.sessionId, callback, effectiveProxyNodeId);
     handleRef.current = null;
-    await finish.current(a, !known.includes(a.id));
+    await finish.current(a, !known.includes(a.id), effectiveProxyNodeId);
   }
 
   async function importCli() {
-    const a = await chatgpt.importCodexCli();
+    resolvedProxyRef.current = null;
+    const a = await chatgpt.importCodexCli({
+      proxyNodeId: risk.proxyNodeId.trim() || null,
+      autoPinMachineId: risk.autoPinMachineId,
+    });
     await finish.current(a, !known.includes(a.id));
   }
 
   async function importPaste() {
     // 粘贴导入只回一份计数，不回是哪几个号：导入前后各读一次列表，差出来的就是新进来的。
     const before = new Set((await chatgpt.list().catch(() => [] as ChatGptAccount[])).map((a) => a.id));
-    const next = await chatgpt.importText(paste, reauth ? undefined : note.trim() || undefined);
+    const next = await chatgpt.importText(paste, reauth ? undefined : note.trim() || undefined, {
+      proxyNodeId: risk.proxyNodeId.trim() || null,
+      autoPinMachineId: risk.autoPinMachineId,
+    });
     setOutcome(next);
     if (next.created + next.updated === 0) return;
     const after = await chatgpt.list().catch(() => [] as ChatGptAccount[]);
-    const ids = after.filter((a) => !before.has(a.id)).map((a) => a.id);
+    const added = after.filter((a) => !before.has(a.id));
+    const ids = added.map((a) => a.id);
+    if (!reauth && added.length > 0) {
+      await applyIsolationBatch(
+        "chatgpt",
+        added.map((a) => ({ id: a.id, label: labelOf(a) })),
+        risk,
+      ).catch(() => {});
+    }
     // 绿色那句只说进来了的；没进去的几条留在弹窗里，带着原因。
     const title = `已导入：${importSummary({ created: next.created, updated: next.updated, failed: 0 })}`;
     await onDone({ ids, title, pick: pickRow }, next.failed > 0);
@@ -633,7 +793,7 @@ function AddModal({
           {mode === "oauth" && !handle ? (
             <button type="button" className="btn btn-primary" disabled={working} onClick={() => void go("没能打开授权页", startLogin)}>
               {working ? <Spinner /> : <Icon name="external" size={13} />}
-              打开浏览器授权
+              {useIsolatedWebview ? "打开内置隔离窗口授权" : "无痕浏览器授权"}
             </button>
           ) : null}
           {mode === "oauth" && handle && !handle.callbackListening ? (
@@ -682,12 +842,32 @@ function AddModal({
                 <p className="cg-add-wait">
                   <Spinner />
                   <span>
-                    浏览器已打开。用 ChatGPT 账号登录并同意后会自动回到这里
+                    {wvActive
+                      ? "已弹出内置隔离窗口（独立代理 + 独立 Cookie）。完成 ChatGPT 登录并同意后将自动捕获回调并入库"
+                      : "授权页已打开。用 ChatGPT 账号登录并同意后会自动回到这里"}
                     {waitSecs > 0 ? `，已等 ${waitSecs} 秒` : ""}。
                   </span>
                 </p>
-                <div className="row" style={{ gap: 6 }}>
-                  <span className="faint tiny">没自动打开？</span>
+                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  {!wvActive ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={working}
+                      onClick={() => void go("没能打开隔离窗口", () => launchIsolatedWebview(handle))}
+                    >
+                      <Icon name="external" size={12} />
+                      隔离窗口重开
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-quiet"
+                    onClick={() => void accountsApi.openUrlIncognito(handle.authorizeUrl).catch((err) => toast.error("打开无痕浏览器失败", { detail: err }))}
+                  >
+                    <Icon name="external" size={12} />
+                    系统无痕浏览器打开
+                  </button>
                   <CopyButton value={handle.authorizeUrl} label="复制授权链接" />
                 </div>
               </div>
@@ -695,7 +875,9 @@ function AddModal({
               <div className="stack" style={{ gap: 10 }}>
                 {/* 中文句子不要在 JSX 里折行：折行处会被渲染成一个空格。 */}
                 <p className="muted" style={{ margin: 0 }}>
-                  本机 1455 端口被占着，多半是终端里的 <code className="mono">codex login</code> 在跑，没法自动收回调。在浏览器里登录完，页面会跳到一个打不开的 <code className="mono">localhost:1455</code> 地址，把地址栏整条复制过来：
+                  {wvActive
+                    ? "已弹出内置隔离窗口：登录后将自动捕获回调地址并完成兑换（无需手动复制）；若改为系统浏览器登录，也可把跳转后的 localhost:1455 地址粘贴到下方："
+                    : "本机 1455 端口被占着，多半是终端里的 codex login 在跑，没法自动收回调。在浏览器里登录完，页面会跳到一个打不开的 localhost:1455 地址，把地址栏整条复制过来："}
                 </p>
                 <input
                   className="input mono"
@@ -704,15 +886,43 @@ function AddModal({
                   onChange={(e) => setCallback(e.target.value)}
                   spellCheck={false}
                 />
-                <div className="row" style={{ gap: 6 }}>
+                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  {!wvActive ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={working}
+                      onClick={() => void go("没能打开隔离窗口", () => launchIsolatedWebview(handle))}
+                    >
+                      <Icon name="external" size={12} />
+                      隔离窗口重开
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-quiet"
+                    onClick={() => void accountsApi.openUrlIncognito(handle.authorizeUrl).catch((err) => toast.error("打开无痕浏览器失败", { detail: err }))}
+                  >
+                    <Icon name="external" size={12} />
+                    系统无痕浏览器打开
+                  </button>
                   <CopyButton value={handle.authorizeUrl} label="复制授权链接" />
                 </div>
               </div>
             )
           ) : (
             <div className="stack" style={{ gap: 10 }}>
+              <Segmented<LoginWinMode>
+                size="sm"
+                value={winMode}
+                items={WIN_MODES}
+                onChange={setWinMode}
+                label="授权窗口模式"
+              />
               <p className="muted" style={{ margin: 0 }}>
-                和 <code className="mono">codex login</code> 走同一条路：在系统浏览器里用 ChatGPT 账号登录并同意，授权码会自动回到这里，不用在别处复制任何东西。
+                {useIsolatedWebview
+                  ? "使用内置隔离窗口走下方所选代理节点与独立无痕 Cookie 登录 ChatGPT，自动拦截回调并按该节点完成令牌兑换，彻底防多号串号。"
+                  : "使用系统无痕浏览器打开 ChatGPT 授权页（防默认浏览器旧 Cookie 串号），令牌兑换同样走下方所选代理节点。"}
               </p>
               {reauth ? null : (
                 <input className="input" placeholder="备注，可不填" value={note} onChange={(e) => setNote(e.target.value)} />
@@ -752,6 +962,20 @@ function AddModal({
             ) : null}
           </div>
         ) : null}
+
+        <RiskPreselectRow
+          value={risk}
+          onChange={(next) => {
+            riskTouchedRef.current = true;
+            setRisk(next);
+          }}
+          nodes={riskMap.proxyNodes}
+          strictIsolation={riskMap.strictIsolation}
+          disabled={working || Boolean(handle)}
+          hideMachinePin={Boolean(reauth)}
+          title={reauth ? "授权出口节点" : "防风控预绑定"}
+          compact
+        />
 
         {reauth ? null : (
           <ChannelPickRow

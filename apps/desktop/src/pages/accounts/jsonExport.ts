@@ -52,7 +52,7 @@ export async function exportAccountsJson(opts: {
       toast.ok(`已复制 ${res.total} 个账号的 JSON`);
       return;
     }
-    const prefix = opts.filenamePrefix ?? `nexus-${opts.platform}`;
+    const prefix = opts.filenamePrefix ?? `aetherhub-${opts.platform}`;
     const filename =
       format === "codex_auth" && res.total === 1
         ? "auth.json"

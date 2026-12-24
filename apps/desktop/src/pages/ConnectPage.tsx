@@ -15,10 +15,9 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { channelOfModel, defaultChannelId, isChannelId, localChannels, modelsOf, splitModelId, type LocalChannel, type LocalChannelId } from "../gateway/channels";
-import { connect as connectApi, errorText, gateway as gatewayApi, meshGetStatus, crsr as crsrApi, accounts as accountsApi, type ConnectTool } from "../ipc/api";
+import { connect as connectApi, errorText, gateway as gatewayApi, meshGetStatus, crsr as crsrApi, type ConnectTool } from "../ipc/api";
 import type { LocalModel, ModelVendor } from "../ipc/models";
-import type { Account, ClientRoute, ClientState, ConnectTest, CrsrStatus, DirectTakeoverStatus, GatewayStatus, MeshPeer, MeshStatus } from "../ipc/types";
-import { planLabel } from "../ui/usage";
+import type { ClientRoute, ClientState, ConnectTest, CrsrStatus, DirectTakeoverStatus, GatewayStatus, MeshPeer, MeshStatus } from "../ipc/types";
 import { ChannelSelect, routeBlockReason } from "../relay/ChannelPicker";
 import { gatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
 import { Highlight } from "../relay/Highlight";
@@ -48,17 +47,21 @@ import {
 } from "../relay/snippets";
 import { useRelay } from "../relay/useRelay";
 import { VendorLogo } from "../relay/VendorLogo";
-import { CLIENT_IDS, go, type ClientId, type Route } from "../shell/nav";
+import { CLIENT_IDS, go, type ClientId, type ConnectTab, type Route } from "../shell/nav";
+import { GatewayInspectorModal } from "../shell/GatewayPod";
 import { ShellIcon } from "../shell/ShellIcon";
 import { confirm } from "../ui/confirm";
 import { homePath, IS_WEB_ADMIN } from "../ui/platform";
 import { Banner, Icon, Modal, Spinner } from "../ui/primitives";
 import { QrCodeSvg } from "../ui/QrCode";
-import { Segmented } from "../ui/Segmented";
+import { Segmented, Tabs } from "../ui/Segmented";
 import { Select, type SelectOption } from "../ui/Select";
 import { T } from "../ui/terms";
 import { toast } from "../ui/toast";
 import { fmtMs } from "../ui/traffic";
+import { ChannelsPage } from "./ChannelsPage";
+import { RoutingPriorityPanel } from "./channels/RoutingPriorityPanel";
+import { UnifiedPoolPanel } from "./channels/UnifiedPoolPanel";
 import "./connect/connect.css";
 
 type Pane = ClientId | "other";
@@ -106,13 +109,12 @@ const PREFERRED: Record<ClientId, string[]> = {
 };
 
 /**
- * 第一次配时先看哪个平台的通道：Codex 天然配 ChatGPT 的号，Grok CLI 配 Grok 的号；有号才轮得到它。
+ * 第一次配时先看哪个平台的通道：Codex 天然配 ChatGPT 的号；有号才轮得到它。
  * 通道是用户建的，同一个平台可能有好几条，取这个平台排在最前、此刻能接的那条。
  */
 const HOME_PLATFORM: Partial<Record<ClientId, string>> = {
   cursor: "cursor",
   codex: "chatgpt",
-  grok: "grok",
 };
 
 function pickDefault(client: ClientId, ids: string[], channels?: LocalChannel[]): string {
@@ -196,16 +198,31 @@ let cachedConnectStates: ClientState[] | null = null;
 let cachedConnectMesh: MeshStatus | null = null;
 let cachedCursorStatus: CrsrStatus | null = null;
 let cachedDirectStatus: DirectTakeoverStatus | null = null;
-let cachedConnectCursorAccounts: Account[] = [];
 let cachedConnectCustomModels: string[] = [];
+
+function resolveConnectTab(route: Route): ConnectTab {
+  if (route.connectTab) return route.connectTab;
+  if (route.section === "channels") {
+    if (route.sub === "priority") return "routing";
+    if (route.sub === "pool" && !route.channel) return "pool";
+    return "channels";
+  }
+  return "clients";
+}
 
 export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
   const relay = useRelay({ catalogs: true });
   const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(() => cachedConnectMesh);
   const [states, setStates] = useState<ClientState[] | null>(() => cachedConnectStates);
   const [stateError, setStateError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<ConnectTab>(() => resolveConnectTab(route));
   const [pane, setPane] = useState<Pane>(route.client ?? "claude");
-  const [starting, setStarting] = useState(false);
+  const [gwModalOpen, setGwModalOpen] = useState(false);
+  const [subReloadSignal, setSubReloadSignal] = useState(0);
+
+  useEffect(() => {
+    setActiveTab(resolveConnectTab(route));
+  }, [route.section, route.connectTab, route.sub, route.channel]);
 
   useEffect(() => {
     if (route.client) setPane(route.client);
@@ -264,18 +281,14 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   );
   const running = Boolean(relay.gateway?.running);
 
-  /** 就地开启：开好后网关状态会广播，横幅自己消失；客户端的口令 / 端口对不对也重读一遍。 */
-  async function startGateway() {
-    setStarting(true);
-    try {
-      await setGatewayRunning(true);
-      await loadStates();
-    } catch (e) {
-      toast.error("开启网关失败", { detail: e });
-    } finally {
-      setStarting(false);
+  const switchConnectTab = (next: ConnectTab) => {
+    setActiveTab(next);
+    if (next === "clients") {
+      onGo(go("connect", pane === "other" ? {} : { client: pane }));
+    } else {
+      onGo(go("connect", { connectTab: next }));
     }
-  }
+  };
 
   const choose = (p: Pane) => {
     setPane(p);
@@ -283,100 +296,148 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   };
 
   const loading = states == null;
+  const gw = relay.gateway;
+  const gwAddr = running
+    ? gw?.running?.addr ?? `127.0.0.1:${gw?.settings?.port ?? 8787}`
+    : `${gw?.settings?.bindHost ?? "127.0.0.1"}:${gw?.settings?.port ?? 8787}`;
 
   return (
     <div className="connect">
-      {relay.gateway && !running ? (
-        <Banner
-          tone="warn"
-          title={`网关${T.gatewayStopped}`}
-          hint="客户端的请求现在到不了 AetherHub；一键接入时也会自动开启。"
-          action={
-            <button type="button" className="btn btn-sm btn-primary" disabled={starting} onClick={() => void startGateway()}>
-              {starting ? <Spinner /> : null}
-              {T.gatewayStartNow}
+      {/* 顶部轻量兼容网关状态条 + 一级子模块页签（启停统一归口至左侧栏网关底座） */}
+      <div className="connect-hub-top">
+        <Tabs<ConnectTab>
+          label="接入与兼容网关模块"
+          value={activeTab}
+          onChange={switchConnectTab}
+          items={[
+            { value: "clients", label: "本地客户端", count: null },
+            { value: "routing", label: "模型分配", count: null },
+            { value: "pool", label: "网关选号", count: null },
+            { value: "channels", label: "通道与分发", count: null },
+          ]}
+        />
+        <div className="connect-gw-acts">
+          <span
+            className="connect-gw-id"
+            title={gw ? `${running ? T.gatewayRunning : T.gatewayStopped} · ${gwAddr}` : "读取网关状态中…"}
+          >
+            <span className={`upool-dot${running ? " is-on" : ""}`} aria-hidden />
+            <span className="connect-gw-addr mono">{gw ? gwAddr : "读取中…"}</span>
+          </span>
+          <button
+            type="button"
+            className="ti-key is-sm is-quiet"
+            disabled={!gw}
+            onClick={() => setGwModalOpen(true)}
+          >
+            <Icon name="settings" size={13} />
+            <span>网关设置</span>
+          </button>
+          {activeTab === "routing" || activeTab === "pool" ? (
+            <button
+              type="button"
+              className="ti-key is-icon tip-end"
+              onClick={() => {
+                setSubReloadSignal((n) => n + 1);
+                void relay.reload();
+              }}
+              aria-label="刷新"
+              data-tip="刷新"
+            >
+              <Icon name="refresh" size={14} />
             </button>
-          }
-        />
-      ) : null}
-      {stateError ? <Banner tone="bad" title="读不出客户端配置" hint={stateError} /> : null}
-
-      {/* 客户端选择条：一项一颗状态点，右侧带刷新按钮；← → 切换（全局给 role=tablist 装了方向键）。 */}
-      <div className="cstrip" role="tablist" aria-label="客户端">
-        {(IS_WEB_ADMIN ? CLIENT_IDS.filter((id) => id !== "cursor") : CLIENT_IDS).map((id) => {
-          const meta = CLIENTS[id];
-          const saved = relay.gateway?.routes?.[id] ?? null;
-          const look = id === "cursor" ? cursorLook(cursorStatus, directStatus, saved) : clientLook(byTool.get(id), saved);
-          return (
-            <ClientTab
-              key={id}
-              label={meta.label}
-              glyph={meta.vendor ? <VendorLogo vendor={meta.vendor} size={14} mono={pane !== id} /> : <span className="mono">{meta.glyph}</span>}
-              look={look}
-              loading={loading}
-              active={pane === id}
-              onPick={() => choose(id)}
-            />
-          );
-        })}
-        <ClientTab
-          label="其他客户端 / SDK"
-          glyph={<span className="mono">{"{}"}</span>}
-          hint="Cline、cURL、OpenAI / Anthropic SDK"
-          active={pane === "other"}
-          onPick={() => choose("other")}
-        />
-        <span className="grow" />
-        <button
-          type="button"
-          className="ti-key is-quiet"
-          onClick={() => setQrOpen(true)}
-          title="手机或平板扫码接入"
-        >
-          <Icon name="device" size={13} />
-          <span>扫码接入</span>
-        </button>
-        <button
-          type="button"
-          className="ti-key is-icon tip-end"
-          onClick={() => void reloadAll()}
-          disabled={relay.loading}
-          aria-label="刷新"
-          data-tip="刷新"
-        >
-          <Icon name="refresh" size={14} className={relay.loading ? "is-spinning" : undefined} />
-        </button>
+          ) : null}
+        </div>
       </div>
 
-      {pane === "other" ? (
-        <OtherClients gateway={relay.gateway} local={relay.local} channels={channels} peers={peers} onGo={onGo} />
-      ) : pane === "cursor" ? (
-        <CursorClientPanel
-          status={cursorStatus}
-          direct={directStatus}
-          gateway={relay.gateway}
-          local={relay.local}
-          channels={channels}
-          peers={peers}
-          savedRoute={relay.gateway?.routes?.cursor ?? null}
-          onChanged={reloadAll}
-          onGo={onGo}
-        />
-      ) : !relay.gateway || loading ? (
-        <div className="skeleton" style={{ height: 320 }} />
+      {activeTab === "routing" ? (
+        <RoutingPriorityPanel reloadSignal={subReloadSignal} />
+      ) : activeTab === "pool" ? (
+        <UnifiedPoolPanel reloadSignal={subReloadSignal} onGo={onGo} />
+      ) : activeTab === "channels" ? (
+        <ChannelsPage route={route} onGo={onGo} embedded />
       ) : (
-        <ClientPanel
-          key={pane}
-          meta={CLIENTS[pane]}
-          state={byTool.get(pane)}
-          gateway={relay.gateway}
-          local={relay.local}
-          channels={channels}
-          peers={peers}
-          preset={route.client === pane || !route.client ? { channel: route.channel, model: route.model } : {}}
-          onChanged={reloadAll}
-          onGo={onGo}
-        />
+        <>
+          {stateError ? <Banner tone="bad" title="读不出客户端配置" hint={stateError} /> : null}
+
+          {/* 客户端选择条：一项一颗状态点，右侧带刷新按钮；← → 切换（全局给 role=tablist 装了方向键）。 */}
+          <div className="cstrip" role="tablist" aria-label="客户端">
+            {(IS_WEB_ADMIN ? CLIENT_IDS.filter((id) => id !== "cursor") : CLIENT_IDS).map((id) => {
+              const meta = CLIENTS[id];
+              const saved = relay.gateway?.routes?.[id] ?? null;
+              const look = id === "cursor" ? cursorLook(cursorStatus, directStatus, saved) : clientLook(byTool.get(id), saved);
+              return (
+                <ClientTab
+                  key={id}
+                  label={meta.label}
+                  glyph={meta.vendor ? <VendorLogo vendor={meta.vendor} size={14} mono={pane !== id} /> : <span className="mono">{meta.glyph}</span>}
+                  look={look}
+                  loading={loading}
+                  active={pane === id}
+                  onPick={() => choose(id)}
+                />
+              );
+            })}
+            <ClientTab
+              label="其他客户端 / SDK"
+              glyph={<span className="mono">{"{}"}</span>}
+              hint="Cline、cURL、OpenAI / Anthropic SDK"
+              active={pane === "other"}
+              onPick={() => choose("other")}
+            />
+            <span className="grow" />
+            <button
+              type="button"
+              className="ti-key is-quiet"
+              onClick={() => setQrOpen(true)}
+              title="手机或平板扫码接入"
+            >
+              <Icon name="device" size={13} />
+              <span>扫码接入</span>
+            </button>
+            <button
+              type="button"
+              className="ti-key is-icon tip-end"
+              onClick={() => void reloadAll()}
+              disabled={relay.loading}
+              aria-label="刷新"
+              data-tip="刷新"
+            >
+              <Icon name="refresh" size={14} className={relay.loading ? "is-spinning" : undefined} />
+            </button>
+          </div>
+
+          {pane === "other" ? (
+            <OtherClients gateway={relay.gateway} local={relay.local} channels={channels} peers={peers} onGo={onGo} />
+          ) : pane === "cursor" ? (
+            <CursorClientPanel
+              status={cursorStatus}
+              direct={directStatus}
+              gateway={relay.gateway}
+              local={relay.local}
+              channels={channels}
+              peers={peers}
+              savedRoute={relay.gateway?.routes?.cursor ?? null}
+              onChanged={reloadAll}
+              onGo={onGo}
+            />
+          ) : !relay.gateway || loading ? (
+            <div className="skeleton" style={{ height: 320 }} />
+          ) : (
+            <ClientPanel
+              key={pane}
+              meta={CLIENTS[pane]}
+              state={byTool.get(pane)}
+              gateway={relay.gateway}
+              local={relay.local}
+              channels={channels}
+              peers={peers}
+              preset={route.client === pane || !route.client ? { channel: route.channel, model: route.model } : {}}
+              onChanged={reloadAll}
+              onGo={onGo}
+            />
+          )}
+        </>
       )}
 
       {qrOpen ? (
@@ -384,6 +445,15 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
           gateway={relay.gateway}
           onChanged={reloadAll}
           onClose={() => setQrOpen(false)}
+        />
+      ) : null}
+
+      {gwModalOpen ? (
+        <GatewayInspectorModal
+          status={relay.gateway}
+          onClose={() => setGwModalOpen(false)}
+          onReload={reloadAll}
+          onGo={onGo}
         />
       ) : null}
     </div>
@@ -480,7 +550,7 @@ function ClientTab({
 
 function channelModels(local: LocalModel[] | null, channels: LocalChannel[], id: LocalChannelId): string[] {
   const ch = channelById(channels, id);
-  if (ch && ch.vendor === "nexus-mesh") {
+  if (ch && ch.vendor === "aetherhub-mesh") {
     return modelsOf(ch);
   }
   return (local ?? []).filter((m) => (m.modality ?? "chat") === "chat" && channelOfModel(channels, m.id) === id).map((m) => m.id);
@@ -1227,66 +1297,6 @@ function ConfigLiveBlock({ meta, gateway, route }: { meta: ClientMeta; gateway: 
 
 /* ── Cursor IDE ──────────────────────────────────────────────────────────── */
 
-/** IDE 底座账号：统一的可搜下拉（键盘、Esc 栈、挂到 body 都由 ui/Select 管）。 */
-function BaseAccountPicker({
-  accounts,
-  currentEmail,
-  disabled,
-  onSelect,
-  onGoAccounts,
-}: {
-  accounts: Account[];
-  currentEmail?: string | null;
-  disabled?: boolean;
-  onSelect: (accId: string) => void;
-  onGoAccounts: () => void;
-}) {
-  // 已归档的号不出现在这里。
-  const active = useMemo(() => accounts.filter((a) => !a.archivedAt), [accounts]);
-  const current = active.find((a) => a.email === currentEmail) ?? null;
-  const options: SelectOption[] = useMemo(
-    () =>
-      active.map((a) => {
-        const plan = a.usage?.plan ?? a.membership ?? null;
-        return {
-          value: a.id,
-          label: <span className="mono">{a.email}</span>,
-          // 搜索按邮箱、档位、标签。
-          text: [a.email, plan ? planLabel(plan) : "", ...(a.tags ?? [])].join(" "),
-          meta: plan ? planLabel(plan) : undefined,
-          hint: a.email,
-        };
-      }),
-    [active],
-  );
-
-  if (!active.length) {
-    return (
-      <p className="cfg-empty-line">
-        号池里还没有可用的 Cursor 账号。
-        <button type="button" className="linkish" onClick={onGoAccounts}>
-          去添加
-        </button>
-      </p>
-    );
-  }
-  return (
-    <Select
-      value={current?.id ?? null}
-      options={options}
-      onChange={(id) => {
-        if (id !== current?.id) onSelect(id);
-      }}
-      label="IDE 底座账号"
-      placeholder={currentEmail ? <span className="mono">{currentEmail}</span> : "选择账号"}
-      searchable
-      searchPlaceholder="搜索邮箱、档位或标签"
-      disabled={disabled}
-      className="is-block"
-    />
-  );
-}
-
 function CursorClientPanel({
   status,
   direct,
@@ -1308,7 +1318,6 @@ function CursorClientPanel({
   onChanged: () => Promise<void>;
   onGo: (r: Route) => void;
 }) {
-  const [cursorAccounts, setCursorAccounts] = useState<Account[]>(() => cachedConnectCursorAccounts);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [copiedModel, setCopiedModel] = useState(false);
@@ -1330,13 +1339,6 @@ function CursorClientPanel({
   }, []);
 
   useEffect(() => {
-    void accountsApi
-      .list()
-      .then((list) => {
-        cachedConnectCursorAccounts = list;
-        setCursorAccounts(list);
-      })
-      .catch(() => {});
     void refreshCustomModels();
   }, [refreshCustomModels]);
 
@@ -1417,14 +1419,14 @@ function CursorClientPanel({
       })),
     ];
     for (const ch of channels) {
-      if (ch.vendor === "nexus-mesh" || routeBlockReason(ch)) continue;
+      if (ch.vendor === "aetherhub-mesh" || routeBlockReason(ch)) continue;
       for (const m of channelModels(local, channels, ch.id)) {
         const name = splitModelId(m, channels).name;
         opts.push({ value: `mock:${m}`, label: <span className="mono">{name}</span>, text: `${name} ${ch.label}`, group: ch.label });
       }
     }
     for (const ch of channels) {
-      if (ch.vendor !== "nexus-mesh") continue;
+      if (ch.vendor !== "aetherhub-mesh") continue;
       const where = `${ch.label}${ch.latencyMs ? ` · ${ch.latencyMs}ms` : ""}`;
       for (const m of modelsOf(ch)) {
         const name = splitModelId(m, channels).name;
@@ -1538,22 +1540,6 @@ function CursorClientPanel({
     }
   }
 
-  async function handleSwitchBaseAccount(accId: string) {
-    setBusy(true);
-    try {
-      await crsrApi.mintForAccount(accId);
-      if (isLive) {
-        await crsrApi.setGatewayUrl(targetGatewayUrl);
-      }
-      toast.ok("已切换底座账号");
-      await onChanged();
-    } catch (e) {
-      toast.error("切换底座账号失败", { detail: e });
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function copyModelName() {
     if (!cursorDisplayName) return;
     try {
@@ -1571,16 +1557,24 @@ function CursorClientPanel({
     const start = performance.now();
     const target = isSelectedMock ? `扩展模型 ${bareModel} · 官方模型直通` : "Cursor 原生号池";
     try {
-      const probeEndpoint = `http://127.0.0.1:${gatewayPort}/cursor/route/aiserver.v1.InferenceService/Stream`;
-      const res = await fetch(probeEndpoint, {
-        method: "POST",
+      if (!gateway?.running) {
+        setTestResult({ ok: false, target, durationMs: Math.round(performance.now() - start), error: "本地兼容网关尚未开启，请先点击顶部开关启动网关。" });
+        return;
+      }
+      const key = await gatewayApi.revealKey();
+      const res = await fetch(`http://127.0.0.1:${gatewayPort}/v1/models`, {
+        method: "GET",
         headers: {
-          "content-type": "application/connect+proto",
-          "connect-protocol-version": "1",
+          Authorization: `Bearer ${key}`,
         },
-        body: new Uint8Array(0),
       });
-      setTestResult({ ok: res.status < 500, target, durationMs: Math.round(performance.now() - start), error: res.status < 500 ? undefined : `网关回了 ${res.status}` });
+      const ok = res.ok;
+      setTestResult({
+        ok,
+        target,
+        durationMs: Math.round(performance.now() - start),
+        error: ok ? undefined : `网关健康探测失败（HTTP ${res.status}）`,
+      });
     } catch (err) {
       setTestResult({ ok: false, target, durationMs: Math.round(performance.now() - start), error: errorText(err) });
     } finally {
@@ -1693,16 +1687,19 @@ function CursorClientPanel({
 
           <div className="croute-v-item">
             <div className="croute-v-head">
-              <span className="croute-v-title">IDE 底座账号</span>
+              <span className="croute-v-title">账号级工具</span>
             </div>
             <div className="croute-v-control">
-              <BaseAccountPicker
-                accounts={cursorAccounts}
-                currentEmail={status?.credential?.accountEmail}
-                disabled={busy}
-                onSelect={(accId) => void handleSwitchBaseAccount(accId)}
-                onGoAccounts={() => onGo(go("accounts"))}
-              />
+              <p className="cfg-empty-line">
+                Cursor IDE 切号、CRSR API 注入与底座账号切换已收归至「账号 → Cursor」。
+                <button
+                  type="button"
+                  className="linkish"
+                  onClick={() => onGo(go("accounts", { platform: "cursor", accountTab: "panel", mode: "crsr" }))}
+                >
+                  前往 API 注入
+                </button>
+              </p>
             </div>
           </div>
 

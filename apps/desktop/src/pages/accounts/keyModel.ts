@@ -5,6 +5,8 @@
  * （Claude Code 的四档、Codex 的一个模型）在「接入」里按客户端配，不存在供应商身上。
  */
 import type { ApiFormat, AuthField, GatewayCandidateState, KeyProvider, ProviderPing } from "../../ipc/types";
+import { API_PRESETS, builtinPoolByFormat } from "../../registry/channels";
+import type { ProviderCategory } from "../../shell/nav";
 
 export type { ApiFormat, AuthField };
 
@@ -16,12 +18,28 @@ export function formatLabel(format: ApiFormat): string {
       return "OpenAI Chat";
     case "openai_responses":
       return "Responses";
+    case "amazon_quick":
+      return "Amazon Quick";
+    case "trae":
+      return "Trae IDE";
+    case "loomy":
+      return "Loomy";
+    case "quwork":
+      return "QuWork";
+    case "raccoon":
+      return "商汤小浣熊";
+    case "codearts":
+      return "华为 CodeArts";
+    case "kimicode":
+      return "Kimi Code";
+    case "catpaw":
+      return "美团 CatPaw";
     case "workbuddy":
       return "WorkBuddy";
-    case "codearts":
-      return "CodeArts";
     case "doubao":
       return "豆包";
+    case "copilot":
+      return "Copilot";
   }
 }
 
@@ -30,8 +48,15 @@ export const FORMAT_ORDER: ApiFormat[] = [
   "anthropic",
   "openai_chat",
   "openai_responses",
-  "workbuddy",
+  "amazon_quick",
+  "trae",
+  "loomy",
+  "quwork",
+  "raccoon",
   "codearts",
+  "kimicode",
+  "catpaw",
+  "workbuddy",
   "doubao",
 ];
 
@@ -44,10 +69,26 @@ export function formatPath(format: ApiFormat): string {
       return "/chat/completions";
     case "openai_responses":
       return "/responses";
-    case "workbuddy":
-      return "/v2/chat/completions";
+    case "copilot":
+      return "/chat/completions (Copilot)";
+    case "amazon_quick":
+      return "/streaming/quickwork-chat-bidirectional-stream (WS)";
+    case "trae":
+      return "/api/agent/v3/llm_utils_chat";
+    case "loomy":
+      return "/api/v1/chat/completions";
+    case "quwork":
+      return "/v1/chat/completions";
+    case "raccoon":
+      return "/api/web/llm/v2/chat/completions";
     case "codearts":
       return "/api/v2/chat/completions";
+    case "kimicode":
+      return "/coding/v1/chat/completions";
+    case "catpaw":
+      return "/api/agent/conversation/turn";
+    case "workbuddy":
+      return "/v2/chat/completions";
     case "doubao":
       return "/chat/completion";
   }
@@ -55,9 +96,39 @@ export function formatPath(format: ApiFormat): string {
 
 /** Key 放在哪个请求头里。OpenAI 兼容的两种只认 Bearer，`authField` 只对 Anthropic 有意义。 */
 export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
-  if (format === "codearts") return "SDK-HMAC-SHA256 / x-auth-token";
-  if (format === "doubao") return "Cookie";
-  return format === "anthropic" && auth === "api_key" ? "x-api-key" : "Authorization: Bearer";
+  switch (format) {
+    case "amazon_quick":
+      return "OIDC Bearer + EventStream";
+    case "trae":
+      return "Cloud-IDE-JWT + DeviceId";
+    case "loomy":
+      return "Bearer + token + traceparent";
+    case "quwork":
+      return "Bearer + X-QurWork-*";
+    case "raccoon":
+      return "Bearer (桌面 1.3.3 极简头)";
+    case "codearts":
+      return "SDK-HMAC-SHA256";
+    case "kimicode":
+      return "OAuth Bearer + X-Msh-*";
+    case "catpaw":
+      return "X-Passport-Token + Direct SSE";
+    case "doubao":
+      return "Cookie";
+    case "copilot":
+      return "GitHub OAuth → Copilot Token";
+    case "workbuddy":
+    case "openai_chat":
+    case "openai_responses":
+      return "Authorization: Bearer";
+    case "anthropic":
+      return auth === "api_key" ? "x-api-key" : "Authorization: Bearer";
+  }
+}
+
+/** 将协议格式映射到供应商页签下的品牌直达分类（10 大内置号池各自独立，其余归入 API 预设）。 */
+export function builtinPoolCategoryOf(format: ApiFormat): ProviderCategory {
+  return builtinPoolByFormat(format)?.id ?? "presets";
 }
 
 /** 卡上只放主机名：完整地址在抽屉里。解析不了就原样给。 */
@@ -117,19 +188,35 @@ export function providerMatches(p: Pick<KeyProvider, "name" | "baseUrl" | "model
 
 /** 地址框下面那句提示：各格式填什么形状的地址。 */
 export function baseUrlHint(format: ApiFormat): string {
-  if (format === "anthropic") {
-    return "根地址，后面会接 /v1/messages。填成 …/v1 也行，会自动去掉。";
+  switch (format) {
+    case "anthropic":
+      return "根地址，后面会接 /v1/messages。填成 …/v1 也行，会自动去掉。";
+    case "amazon_quick":
+      return "Amazon Quick 端点（默认 https://cell001.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev）；凭证填 OIDC Token / SSO 缓存 JSON，支持本机雷达一键导入。";
+    case "trae":
+      return "Trae IDE 后端地址（国内版 https://trae-api-cn.mchost.guru，国际版 https://coresg-normal.trae.ai）；凭证填 Cloud-IDE-JWT 或含 deviceId 的 JSON。";
+    case "loomy":
+      return "Loomy 协议端点（默认 https://loomyad.xunfei.cn/api/v1）；凭证填 Bearer Token 或 token::traceparent JSON。";
+    case "quwork":
+      return "QuWork 协议端点（默认 https://llm.quwork.cn/v1）；凭证填 Bearer Token 或含 X-QurWork-* 请求头字段的 JSON。";
+    case "raccoon":
+      return "商汤小浣熊端点（默认 https://xiaohuanxiong.com/api/web/llm/v2）；凭证填桌面 1.3.3 Bearer Token 或本机凭证 JSON。";
+    case "codearts":
+      return "华为云 CodeArts 地址（默认 https://snap-access.cn-north-4.myhuaweicloud.com）；凭证填 ak:sk[:security_token[:auth_token]] 或 JSON。";
+    case "kimicode":
+      return "Kimi Code 端点（国内站 https://api.kimi.com/coding/v1，国际站 https://api.kimi.ai/coding/v1）；凭证填 OAuth access_token / refresh_token 或 Kimi CLI 本地凭证 JSON。";
+    case "catpaw":
+      return "美团 CatPaw 端点（默认 https://ai.catpaw.meituan.com）；凭证填 X-Passport-Token（SSO 票据）或本机凭证 JSON。";
+    case "workbuddy":
+      return "WorkBuddy 根地址（国际版 https://www.workbuddy.ai，国内版 https://copilot.tencent.com）；凭证填 accessToken 或 token::userId。";
+    case "doubao":
+      return "豆包客户端协议地址（默认 https://www.doubao.com）；推荐使用「批量速导 → 一键同步本机豆包客户端」。";
+    case "copilot":
+      return "GitHub Copilot 端点（默认 https://api.individual.githubcopilot.com）；凭证填 ghu_/gho_ GitHub OAuth Token，网关会自动换取短期会话票。";
+    case "openai_chat":
+    case "openai_responses":
+      return "OpenAI SDK 里的 base URL，一般以 /v1 结尾（智谱是 /api/paas/v4）。没写版本段时会补 /v1。";
   }
-  if (format === "workbuddy") {
-    return "WorkBuddy 根地址（国际版 https://www.workbuddy.ai，国内版 https://copilot.tencent.com）；凭证填 accessToken 或 token::userId。";
-  }
-  if (format === "codearts") {
-    return "华为云 CodeArts 地址（默认 https://snap-access.cn-north-4.myhuaweicloud.com）；凭证填 ak:sk[:security_token[:auth_token]] 或 JSON。";
-  }
-  if (format === "doubao") {
-    return "豆包网页端根地址（默认 https://www.doubao.com）；凭证填浏览器登录态 Cookie。";
-  }
-  return "OpenAI SDK 里的 base URL，一般以 /v1 结尾（智谱是 /api/paas/v4）。没写版本段时会补 /v1。";
 }
 
 /** 模型清单去空白、去 `[1m]`、去重（大小写不敏感），保留顺序。与 Rust `clean_models` 同一条规则。 */
@@ -163,19 +250,15 @@ export interface Preset {
   auth: AuthField;
 }
 
-/** 常见的几家。模型清单不预填：各家改名快，点「获取模型列表」从它那里拉最准。 */
+/** 常见的通用 API 供应商（由 `src/registry/channels.ts` 派生，不含已有独立品牌页签的内置号池）。 */
 export const PRESETS: Preset[] = [
   { id: "custom", label: "自定义", website: "", baseUrl: "", format: "openai_chat", auth: "auth_token" },
-  { id: "deepseek", label: "DeepSeek", website: "https://api-docs.deepseek.com", baseUrl: "https://api.deepseek.com/anthropic", format: "anthropic", auth: "auth_token" },
-  { id: "kimi", label: "Kimi", website: "https://platform.moonshot.cn", baseUrl: "https://api.moonshot.cn/anthropic", format: "anthropic", auth: "auth_token" },
-  { id: "zhipu", label: "智谱 GLM", website: "https://open.bigmodel.cn", baseUrl: "https://open.bigmodel.cn/api/anthropic", format: "anthropic", auth: "auth_token" },
-  { id: "openrouter", label: "OpenRouter", website: "https://openrouter.ai", baseUrl: "https://openrouter.ai/api/v1", format: "openai_chat", auth: "auth_token" },
-  { id: "siliconflow", label: "硅基流动", website: "https://siliconflow.cn", baseUrl: "https://api.siliconflow.cn/v1", format: "openai_chat", auth: "auth_token" },
-  { id: "dashscope", label: "通义千问", website: "https://dashscope.aliyun.com", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", format: "openai_chat", auth: "auth_token" },
-  { id: "anthropic", label: "Anthropic", website: "https://docs.anthropic.com", baseUrl: "https://api.anthropic.com", format: "anthropic", auth: "api_key" },
-  { id: "openai", label: "OpenAI", website: "https://platform.openai.com", baseUrl: "https://api.openai.com/v1", format: "openai_responses", auth: "auth_token" },
-  { id: "workbuddy-intl", label: "WorkBuddy (国际版)", website: "https://www.workbuddy.ai", baseUrl: "https://www.workbuddy.ai", format: "workbuddy", auth: "auth_token" },
-  { id: "workbuddy-cn", label: "WorkBuddy (国内版)", website: "https://www.workbuddy.cn", baseUrl: "https://copilot.tencent.com", format: "workbuddy", auth: "auth_token" },
-  { id: "codearts", label: "华为云 CodeArts", website: "https://codearts.huaweicloud.com", baseUrl: "https://snap-access.cn-north-4.myhuaweicloud.com", format: "codearts", auth: "auth_token" },
-  { id: "doubao", label: "豆包 (Doubao)", website: "https://www.doubao.com", baseUrl: "https://www.doubao.com", format: "doubao", auth: "auth_token" },
+  ...API_PRESETS.map(({ id, label, website, baseUrl, format, auth }) => ({
+    id,
+    label,
+    website,
+    baseUrl,
+    format,
+    auth,
+  })),
 ];

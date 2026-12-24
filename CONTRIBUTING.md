@@ -24,7 +24,7 @@ node scripts/test-package-release.mjs
 
 ## 代码约定
 
-- **依赖只向下。** `crates/` 之间的依赖图在 README 里画着；`nexus-switcher` 与 `nexus-accounts`
+- **依赖只向下。** `crates/` 之间的依赖图在 README 里画着；`aetherhub-switcher` 与 `aetherhub-accounts`
   互不依赖，这是产品约束不是巧合。
 - **注释写「为什么」，不写「做了什么」。** 现有代码与文档以中文为主，接着用中文即可；英文也可以，
   别混在同一段。
@@ -37,7 +37,7 @@ node scripts/test-package-release.mjs
   magic header 哪来的」这类问题有答案，而不是留一个待办。你不需要能打开那些文件——注释里
   都写清了结论本身。新增的断言请引用你自己能公开指出的来源（真机抓包、官方开源客户端、
   版本号明确的 bundle）。
-- **不改 Cursor 的字节**——除了 `nexus-sand` 与 `nexus-crsr` 这两条补丁通道。网关、切号、账号池
+- **不改 Cursor 的字节**——除了 `aetherhub-sand` 与 `aetherhub-crsr` 这两条补丁通道。网关、切号、账号池
   对 Cursor 本体只读不写。新增锚点一律**精确字符串匹配、版本不等就拒装**，不做模糊匹配：
   拒装的代价是用不了，模糊匹配的代价是把用户的 Cursor 装坏。
 - **测试跟着改。** 纯函数的行为改动要有对应的测试向量；Tauri 命令层的改动至少要过 `ui-preview`。
@@ -46,7 +46,7 @@ node scripts/test-package-release.mjs
 
 - **永远不要提交真实凭证**，包括测试夹具。JWT、refresh token、机器码、邮箱地址、内网主机名
   一律用虚构值。CI 里有 gitleaks 扫全部历史；被扫到的提交会被要求重写。
-- 新增日志时想一下会不会打出 token 或邮箱。邮箱用 `nexus_core::Email::masked()`，token 只打前后几位。
+- 新增日志时想一下会不会打出 token 或邮箱。邮箱用 `aetherhub_core::Email::masked()`，token 只打前后几位。
 
 ## 提交与 PR
 

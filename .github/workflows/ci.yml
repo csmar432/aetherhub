@@ -44,7 +44,7 @@ jobs:
         working-directory: apps/desktop
 
       # 前端先构建：tauri.conf.json 的 frontendDist 指向 dist/，
-      # nexus-server 的内嵌管理台读取 dist-web/。
+      # aetherhub-server 的内嵌管理台读取 dist-web/。
       - run: |
           npm run build:vite
           npm run build:web
@@ -164,7 +164,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: nexus-${{ matrix.os }}
+          name: aetherhub-${{ matrix.os }}
           if-no-files-found: error
           retention-days: 7
           path: |

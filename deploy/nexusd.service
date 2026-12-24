@@ -1,5 +1,5 @@
 [Unit]
-Description=Nexus Unified AI Gateway & Mesh Daemon (nexusd)
+Description=Nexus Unified AI Gateway & Mesh Daemon (aetherhubd)
 After=network-online.target
 Wants=network-online.target
 
@@ -9,9 +9,9 @@ User=nexus
 Group=nexus
 StateDirectory=nexus
 StateDirectoryMode=0700
-Environment=NEXUS_DATA_DIR=/var/lib/nexus
-EnvironmentFile=-/etc/nexus/nexusd.env
-ExecStart=/opt/nexus/nexusd serve
+Environment=AETHERHUB_DATA_DIR=/var/lib/nexus
+EnvironmentFile=-/etc/nexus/aetherhubd.env
+ExecStart=/opt/nexus/aetherhubd serve
 Restart=on-failure
 RestartSec=3
 

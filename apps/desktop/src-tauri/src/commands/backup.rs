@@ -1,12 +1,12 @@
 //! 本地备份命令：`~/.roviix/backups` 下的整库快照（ARCHITECTURE §1.1）。
 //!
-//! 机制在 `nexus-store::backup`；这里只把它接到 IPC 上、记活动日志、把「在 Finder 里
+//! 机制在 `aetherhub-store::backup`；这里只把它接到 IPC 上、记活动日志、把「在 Finder 里
 //! 显示」这种系统动作留在 Rust 侧。前端拿到的永远只是文件的元信息（名字、时间、大小），
 //! 备份的内容不经过 IPC。
 
 use crate::state::AppState;
-use nexus_core::{AppError, Result};
-use nexus_store::{activity, BackupFile, RestoreOutcome};
+use aetherhub_core::{AppError, Result};
+use aetherhub_store::{activity, BackupFile, RestoreOutcome};
 use std::path::Path;
 use tauri::{AppHandle, State};
 

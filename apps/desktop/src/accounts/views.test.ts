@@ -143,7 +143,7 @@ describe("persistence", () => {
     expect(spec.archived).toBe(false);
   });
 
-  it("upgrades the previous shape: filter → quota, cred → avail", () => {
+  it("upgrades the previous shape: filter → quota, cred → avail, legacy session → ide_session", () => {
     // 上一版存的是 `{ filter（额度）, cred（凭证）}`。存过「付费可用」那类视图的人不该丢掉它。
     const spec = normalizeSpec({ filter: "warn", cred: "needsAuth", plan: "paid", sort: "added" });
     expect(spec.quota).toBe("warn");
@@ -151,6 +151,10 @@ describe("persistence", () => {
     expect(spec.plan).toBe("paid");
     expect(normalizeSpec({ cred: "authorized" }).avail).toBe("long_lived");
     expect(normalizeSpec({ cred: "any" }).avail).toBe("all");
+    expect(normalizeSpec({ cred: "session" }).avail).toBe("ide_session");
+    expect(normalizeSpec({ avail: "session" }).avail).toBe("ide_session");
+    expect(normalizeSpec({ avail: "ide_session" }).avail).toBe("ide_session");
+    expect(normalizeSpec({ avail: "web_session" }).avail).toBe("web_session");
   });
 
   it("has an archived builtin view that no ordinary filter combination collides with", () => {

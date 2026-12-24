@@ -1,29 +1,18 @@
 /**
- * AetherHub 品牌标：莫比乌斯无限环。
- *
- * 几何、渐变档位、墨迹范围都与 shop 的 `_components/brand-mark.ts` 逐字一致 ——
- * 两边显示的必须是同一个标，改了要一起改。
- *
- * 为什么是描边不是填充：填充版在 20px 下会糊成一团，描边才保得住笔画。
- * 为什么渐变只走薄荷→翠→青→靛紫这一段邻近色：跨度再拉大，过渡处必然经过一段脏色，
- * 小尺寸下那段灰会盖掉整个标。
+ * AetherHub（灵枢网关）极简几何品牌标：
+ * 与桌面端图标完全同源——两道锐利折面构成的建筑感「A」字切面，
+ * 中央斜切负空间通道 + 底部一枚极克制的青色菱形枢纽（#2DD4BF）。
  */
 import { useId } from "react";
 
 export const MARK_PATH =
-  "M12 12C10.2 9.2 8.9 7.6 6.9 7.6C4.4 7.6 2.6 9.6 2.6 12C2.6 14.4 4.4 16.4 6.9 16.4C8.9 16.4 10.2 14.8 12 12C13.8 9.2 15.1 7.6 17.1 7.6C19.6 7.6 21.4 9.6 21.4 12C21.4 14.4 19.6 16.4 17.1 16.4C15.1 16.4 13.8 14.8 12 12Z";
+  "M12 3.2L14.5 8.0L8.5 19.8H4.6L12 3.2ZM15.5 9.9L19.4 19.8H15.5L13.4 14.2L15.5 9.9Z";
 
 export const MARK_GRADIENT = [
-  { offset: "0%", color: "#6ff0c4" },
-  { offset: "38%", color: "#2dd4a0" },
-  { offset: "72%", color: "#22a8c8" },
-  { offset: "100%", color: "#7b7ef0" },
+  { offset: "0%", color: "#ffffff" },
+  { offset: "100%", color: "#cbd5e1" },
 ];
 
-/**
- * `tight` 用算进描边后的实际墨迹范围（环只占 24×24 视框竖向的 47%）。
- * 和文字排在一起时要用它，否则按视框对齐会让标看起来小掉一半。
- */
 export function Mark({
   size = 24,
   tight = false,
@@ -33,42 +22,49 @@ export function Mark({
   tight?: boolean;
   className?: string;
 }) {
-  const id = useId();
+  const uid = useId();
+  const mainId = `${uid}-m`;
+  const sideId = `${uid}-s`;
+
   return (
     <svg
-      viewBox={tight ? "1.3 6.3 21.4 11.4" : "0 0 24 24"}
+      viewBox={tight ? "3.5 2.4 17 18.2" : "0 0 24 24"}
       width={size}
-      height={tight ? (size * 11.4) / 21.4 : size}
+      height={size}
       className={className}
       role="img"
       aria-label="AetherHub"
     >
       <defs>
-        {/* userSpaceOnUse + useId：同一页面里侧栏和弹窗各渲染一个也不会互相抢 defs。 */}
-        <linearGradient id={id} x1="2" y1="17" x2="22" y2="7" gradientUnits="userSpaceOnUse">
-          {MARK_GRADIENT.map((s) => (
-            <stop key={s.offset} offset={s.offset} stopColor={s.color} />
-          ))}
+        <linearGradient id={mainId} x1="5" y1="3" x2="14" y2="20" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="currentColor" stopOpacity="1" />
+          <stop offset="100%" stopColor="currentColor" stopOpacity="0.78" />
+        </linearGradient>
+        <linearGradient id={sideId} x1="13" y1="9" x2="19" y2="20" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="currentColor" stopOpacity="0.92" />
+          <stop offset="100%" stopColor="currentColor" stopOpacity="0.68" />
         </linearGradient>
       </defs>
-      <path
-        d={MARK_PATH}
-        fill="none"
-        stroke={`url(#${id})`}
-        strokeWidth={2.6}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
+
+      {/* 左主翼折面（直达顶点） */}
+      <path d="M12 3.2L14.5 8.0L8.5 19.8H4.6L12 3.2Z" fill={`url(#${mainId})`} />
+      {/* 右折翼（与主翼留出锐利斜切负空间） */}
+      <path d="M15.5 9.9L19.4 19.8H15.5L13.4 14.2L15.5 9.9Z" fill={`url(#${sideId})`} />
+      {/* 灵枢菱形核点 */}
+      <path d="M12 14.3L13.75 16.05L12 17.8L10.25 16.05Z" fill="#2dd4bf" />
     </svg>
   );
 }
 
-/** 标 + 字标。侧栏顶部用。 */
-export function Wordmark() {
+/** 标 + 字标 + 极简副标。侧栏顶部与关于页使用。 */
+export function Wordmark({ compact = false }: { compact?: boolean }) {
   return (
-    <span className="wordmark">
-      <Mark size={26} tight />
-      <span className="wordmark-text">AetherHub</span>
+    <span className={`wordmark${compact ? " is-compact" : ""}`}>
+      <Mark size={compact ? 19 : 21} />
+      <span className="wordmark-stack">
+        <span className="wordmark-text">AetherHub</span>
+        {!compact ? <span className="wordmark-sub">灵枢</span> : null}
+      </span>
     </span>
   );
 }

@@ -6,7 +6,7 @@
  */
 import type { LocalModel, Modality, ModelVendor } from "../ipc/models";
 
-/** 主流厂商在前，Cursor 自家的 `auto` 压尾。 */
+/** 主流厂商在前，内置号池与通用 API 渠道紧随，Cursor 自家的 `auto` 压尾。 */
 export const VENDOR_ORDER: ModelVendor[] = [
   "anthropic",
   "openai",
@@ -21,6 +21,17 @@ export const VENDOR_ORDER: ModelVendor[] = [
   "alibaba",
   "bytedance",
   "minimax",
+  "amazon-quick",
+  "trae",
+  "loomy",
+  "quwork",
+  "raccoon",
+  "codearts",
+  "kimicode",
+  "catpaw",
+  "workbuddy",
+  "doubao",
+  "provider",
   "other",
   "cursor",
 ];
@@ -40,6 +51,17 @@ export const VENDOR_LABEL: Record<string, string> = {
   alibaba: "阿里",
   deepseek: "DeepSeek",
   minimax: "MiniMax",
+  "amazon-quick": "Amazon Quick",
+  trae: "Trae IDE",
+  loomy: "Loomy",
+  quwork: "QuWork",
+  raccoon: "商汤小浣熊",
+  codearts: "华为 CodeArts",
+  kimicode: "Kimi Code",
+  catpaw: "美团 CatPaw",
+  workbuddy: "WorkBuddy",
+  doubao: "豆包",
+  provider: "API 渠道",
   other: "其他",
 };
 
@@ -393,7 +415,16 @@ export function filterCards(groups: ModelCardGroup[], f: CardFilter): ModelCardG
  */
 export function vendorRail(groups: ModelCardGroup[], f: CardFilter): Array<{ vendor: ModelVendor; label: string; n: number }> {
   const hit = groups.filter((g) => (f.modality === "all" || g.modality === f.modality) && cardMatches(g, f.query));
-  return VENDOR_ORDER.filter((v) => hit.some((g) => g.vendor === v)).map((v) => ({
+  const ordered = VENDOR_ORDER.filter((v) => hit.some((g) => g.vendor === v));
+  const seen = new Set<string>(ordered);
+  const extras: ModelVendor[] = [];
+  for (const g of hit) {
+    if (!seen.has(g.vendor)) {
+      seen.add(g.vendor);
+      extras.push(g.vendor);
+    }
+  }
+  return [...ordered, ...extras].map((v) => ({
     vendor: v,
     label: hit.find((g) => g.vendor === v)!.vendorLabel,
     n: hit.filter((g) => g.vendor === v).length,

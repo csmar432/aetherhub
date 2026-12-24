@@ -1,7 +1,7 @@
 /**
  * Mesh 出借与配对码的前端整理。
  *
- * 配对码的规则与 Rust 一侧 `nexus_mesh::e2e::normalize_pairing_code` 完全一致：
+ * 配对码的规则与 Rust 一侧 `aetherhub_mesh::e2e::normalize_pairing_code` 完全一致：
  * 16 个字符，来自 25 个不易看错的字母数字；大小写、空格、连字符、`NX` 前缀都容忍。
  *
  * 字母表去掉了 0/O、1/I/L、S、B、A、D、E、U。改这里必须同步改 Rust 那边。

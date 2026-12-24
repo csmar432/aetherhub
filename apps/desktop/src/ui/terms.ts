@@ -20,11 +20,11 @@ export const T = {
   image: "绘图",
   video: "视频",
   works: "作品库",
-  sourcesGroup: "号源",
-  /** 准备下线：侧栏已不摆它，只剩两页顶上那组页签还这么叫。 */
-  cursorHub: "Cursor 专属",
-  cursorSwitch: "切号",
-  cursorPatch: "计费补丁",
+  sourcesGroup: "号源与网关",
+  /** Cursor 账号页二级工具名称。 */
+  cursorHub: "Cursor 工具",
+  cursorSwitch: "IDE 切号",
+  cursorPatch: "API 注入",
   gateway: "本地网关",
   gatewayRunning: "运行中",
   gatewayStopped: "已停止",

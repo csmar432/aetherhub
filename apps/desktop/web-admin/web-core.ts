@@ -9,7 +9,6 @@ const AUTO_OPEN_OAUTH_CMDS = new Set([
   "chatgpt_login_start",
   "kiro_login_start",
   "kiro_social_start",
-  "grok_login_start",
   "accounts_start_oauth",
 ]);
 
@@ -33,7 +32,7 @@ export class Channel<T = unknown> {
 }
 
 export function convertFileSrc(filePath: string, protocol = "asset"): string {
-  if (protocol === "nexus-image") {
+  if (protocol === "aetherhub-image") {
     return `./api/images/${encodeURIComponent(filePath)}`;
   }
   return `./api/assets/${encodeURIComponent(filePath)}`;

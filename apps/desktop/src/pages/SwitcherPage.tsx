@@ -13,7 +13,6 @@ import { AccountInspector } from "../accounts/AccountInspector";
 import { createCursorAccountView, type AccountView } from "../accounts/model";
 import { accounts, app, errorText, switcher, onSwitchProgress } from "../ipc/api";
 import type { Account, AuthBackup, Overview, SwitchProfile, SwitchProgress } from "../ipc/types";
-import { CursorHubTabs } from "../shell/CursorHubTabs";
 import { go, type Route } from "../shell/nav";
 import { Banner, Empty, ErrorNote, Icon, Modal, Spinner, Switch } from "../ui/primitives";
 import { confirm } from "../ui/confirm";
@@ -92,7 +91,15 @@ const REASON_LABEL: Record<string, string> = {
 /** 进度框里跑的是哪一种：切号，还是从备份还原。两者走同一串进度事件。 */
 type RunKind = "switch" | "restore";
 
-export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
+export function SwitcherPage({
+  route,
+  onGo,
+  embedded = false,
+}: {
+  route: Route;
+  onGo: (r: Route) => void;
+  embedded?: boolean;
+}) {
   const [overview, setOverview] = useState<Overview | null>(null);
   const [profiles, setProfiles] = useState<SwitchProfile[]>([]);
   const [backups, setBackups] = useState<AuthBackup[]>([]);
@@ -341,11 +348,9 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
 
   return (
     <div className="cx">
-      <CursorHubTabs active="switch" onGo={onGo} />
-
-      <div className="page-head">
+      <div className={embedded ? "section-head" : "page-head"} style={embedded ? { marginTop: 0 } : undefined}>
         <div className="page-title-line">
-          <h1>Cursor 切号</h1>
+          {embedded ? <h2>IDE 切号</h2> : <h1>Cursor 切号</h1>}
           {loaded ? <span className="page-title-meta">{unifiedList.length} 个账号</span> : null}
         </div>
         <div className="row" style={{ gap: 8 }}>
@@ -355,10 +360,12 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
               登录态备份 {backups.length}
             </button>
           ) : null}
-          <button type="button" className="btn btn-sm" onClick={() => onGo(go("accounts"))}>
-            <Icon name="plus" size={13} />
-            账号库管理
-          </button>
+          {!embedded ? (
+            <button type="button" className="btn btn-sm" onClick={() => onGo(go("accounts"))}>
+              <Icon name="plus" size={13} />
+              账号库管理
+            </button>
+          ) : null}
         </div>
       </div>
 

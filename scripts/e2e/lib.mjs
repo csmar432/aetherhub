@@ -2,8 +2,8 @@
 //
 // 原则：
 // - 网关口令只从文件读（NEXUS_E2E_KEY_FILE），不进命令行参数、不进日志；输出里一律打码。
-// - 客户端跑在隔离的 HOME 里（配置由产品自己的 `nexus_connect::apply` 写，见
-//   `crates/nexus-connect/examples/apply_isolated.rs`），不碰真实的 ~/.claude、~/.codex……
+// - 客户端跑在隔离的 HOME 里（配置由产品自己的 `aetherhub_connect::apply` 写，见
+//   `crates/aetherhub-connect/examples/apply_isolated.rs`），不碰真实的 ~/.claude、~/.codex……
 // - 每个场景既看客户端的输出，也看网关账本（通道是不是 kiro、状态是不是 200），
 //   防止「客户端自己说成功了、其实请求落到了别的通道」。
 // - 低并发：网关是共享的，别人的批量任务可能正在用同一个 Kiro 号池。

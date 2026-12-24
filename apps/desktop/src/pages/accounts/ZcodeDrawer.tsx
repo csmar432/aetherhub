@@ -12,7 +12,12 @@ import { DrawerSection } from "./ChatGptProviderParts";
 import { DeviceDrawer, deviceHealth, DrawerRow, type DeviceDrawerBase } from "./DeviceDrawer";
 import { stampText } from "./DeviceListParts";
 
-export function ZcodeDrawer(base: DeviceDrawerBase) {
+export function ZcodeDrawer(
+  base: DeviceDrawerBase & {
+    balanceText?: string | null;
+    balanceSummary?: string | null;
+  },
+) {
   const a = base.account;
   // 和卡片同一个名字、同一个档位说法。
   const title = a.label || a.email || `${base.prefix}…${a.accountRef.slice(-6)}`;
@@ -40,15 +45,22 @@ export function ZcodeDrawer(base: DeviceDrawerBase) {
       health={deviceHealth(a, null, "需要重新导入")}
       checked={stampText(a.lastCheckedAt, "检查")}
       problem={a.status === "dead" ? undefined : "官方客户端里的登录失效了"}
-      canRefresh={false}
+      canRefresh={true}
       reauth={{ label: "重新导入", icon: "download" }}
       overview={(ctx) => (
         <>
-          <DrawerSection title="套餐">
+          <DrawerSection title="套餐与余额">
             <div className="kv">
               <DrawerRow label="上游" value={upstream} />
+              <DrawerRow
+                label="实时余额"
+                value={base.balanceText || "未检测（点击顶部「刷新」查询）"}
+                faint={!base.balanceText}
+              />
+              {base.balanceSummary && base.balanceSummary !== base.balanceText ? (
+                <DrawerRow label="说明" value={base.balanceSummary} />
+              ) : null}
             </div>
-            <p className="cgp-none">ZCode 查不到用量，额度以官方客户端里显示的为准。</p>
           </DrawerSection>
           {/* 几时检查过已经写在标题区，这一节不再挂第二遍。 */}
           <DrawerSection title="凭证">

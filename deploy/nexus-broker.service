@@ -5,10 +5,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/nexus
-ExecStart=/opt/nexus/nexus-broker
+ExecStart=/opt/nexus/aetherhub-broker
 # 端口、部署口令等都在这个文件里；见 docs/CLOUD_DEPLOYMENT.md
 EnvironmentFile=-/etc/nexus/broker.env
-Environment=RUST_LOG=info,nexus_mesh=info
+Environment=RUST_LOG=info,aetherhub_mesh=info
 Restart=always
 RestartSec=3
 LimitNOFILE=65536
@@ -16,7 +16,7 @@ LimitNOFILE=65536
 # 所以用一个临时的非特权用户跑，收掉全部能力。
 #
 # 只有开了可选的独立隧道端口、并且要让它读 Caddy 管理的证书（属主 caddy、权限 0600）时才需要更高权限，
-# 用 `systemctl edit nexus-broker` 加一个 drop-in：
+# 用 `systemctl edit aetherhub-broker` 加一个 drop-in：
 #   [Service]
 #   DynamicUser=no
 #   User=root

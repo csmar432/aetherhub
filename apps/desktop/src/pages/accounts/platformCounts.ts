@@ -1,43 +1,134 @@
 /**
  * 账号页平台页签上的数：每个平台有几个号。
  *
- * 九个平台各问一次各自的列表（都是读本机库，不出网）。拉回来的数记在模块里：
- * 切页签、离开再回来都先画上次的数，不闪成空白再跳出来。
- *
- * 号的增删发生在各平台自己的页面里，所以这里不去猜什么时候该重拉 —— 平台页加号、删号、
- * 归档之后调一次 `accountsChanged()`，页签上的数就跟着变。
+ * 八个平台各问一次各自的列表（都是读本机库，不出网），全应用共享同一份模块单例缓存、
+ * 单一事件监听与合并防抖调度——即使同页同时订阅平台总数与供应商分类数，也只发一轮查询。
  */
 import { useEffect, useState } from "react";
-import { accounts, antigravity, chatgpt, claude, grok, keyProviders, kiro, qoder, zcode } from "../../ipc/api";
-import type { AccountPlatform } from "../../shell/nav";
+import { accounts, antigravity, chatgpt, claude, keyProviders, kiro, qoder, zcode } from "../../ipc/api";
+import { emptyProviderCats } from "../../registry/channels";
+import type { AccountPlatform, ProviderCategory } from "../../shell/nav";
+import { builtinPoolCategoryOf } from "./keyModel";
 
 export type PlatformCounts = Partial<Record<AccountPlatform, number>>;
+export type ProviderCategoryCounts = Record<ProviderCategory, number>;
 
-const EVENT = "nexus:accounts-changed";
-let cached: PlatformCounts = {};
+export interface AccountCountsSnapshot {
+  counts: PlatformCounts;
+  providerCats: ProviderCategoryCounts;
+}
+
+const EVENT = "aetherhub:accounts-changed";
+const EVENT_DEBOUNCE_MS = 40;
+const MOUNT_COALESCE_MS = 100;
+
+let snapshot: AccountCountsSnapshot = {
+  counts: {},
+  providerCats: emptyProviderCats(),
+};
+
+const listeners = new Set<() => void>();
+let inflight: Promise<AccountCountsSnapshot> | null = null;
+let rescanQueued = false;
+let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+let lastCompletedAt = 0;
 
 /** 每个平台怎么数。Cursor 只数没归档的：归档的号收起来了，页签上的数说的是「眼前有几个」。 */
-const COUNTERS: Array<[AccountPlatform, () => Promise<number>]> = [
+const COUNTERS: Array<[AccountPlatform, (cats: ProviderCategoryCounts) => Promise<number>]> = [
   ["cursor", async () => (await accounts.list()).filter((a) => !a.archivedAt).length],
   ["chatgpt", async () => (await chatgpt.list()).length],
-  ["grok", async () => (await grok.list()).length],
   ["kiro", async () => (await kiro.list()).length],
   ["zcode", async () => (await zcode.list()).length],
   ["qoder", async () => (await qoder.list()).length],
   ["claude", async () => (await claude.list()).length],
   ["antigravity", async () => (await antigravity.list()).length],
-  ["provider", async () => (await keyProviders.list()).length],
+  [
+    "provider",
+    async (cats) => {
+      const list = await keyProviders.list();
+      for (const p of list) {
+        cats[builtinPoolCategoryOf(p.apiFormat)] += 1;
+      }
+      return list.length;
+    },
+  ],
 ];
 
-async function countAll(): Promise<PlatformCounts> {
-  const results = await Promise.allSettled(COUNTERS.map(([, count]) => count()));
-  const next: PlatformCounts = { ...cached };
+async function countAll(): Promise<AccountCountsSnapshot> {
+  const nextCats = emptyProviderCats();
+  const results = await Promise.allSettled(COUNTERS.map(([, count]) => count(nextCats)));
+  const nextCounts: PlatformCounts = { ...snapshot.counts };
+  let providerOk = false;
   COUNTERS.forEach(([id], i) => {
     const r = results[i]!;
-    // 某个平台读失败就留着上一次的数（或不显示），不把它写成 0：「0 个号」是一句话，不是「不知道」。
-    if (r.status === "fulfilled") next[id] = r.value;
+    if (r.status === "fulfilled") {
+      nextCounts[id] = r.value;
+      if (id === "provider") providerOk = true;
+    }
   });
-  return next;
+  return {
+    counts: nextCounts,
+    providerCats: providerOk ? nextCats : { ...snapshot.providerCats },
+  };
+}
+
+function notifyAll() {
+  for (const fn of listeners) fn();
+}
+
+function triggerCountAll(): Promise<AccountCountsSnapshot> {
+  if (inflight) {
+    rescanQueued = true;
+    return inflight;
+  }
+  const run = countAll()
+    .then((next) => {
+      snapshot = next;
+      lastCompletedAt = Date.now();
+      notifyAll();
+      return next;
+    })
+    .finally(() => {
+      inflight = null;
+      if (rescanQueued && listeners.size > 0) {
+        rescanQueued = false;
+        void triggerCountAll();
+      } else {
+        rescanQueued = false;
+      }
+    });
+  inflight = run;
+  return run;
+}
+
+function onAccountsChangedEvent() {
+  if (debounceTimer !== null) clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => {
+    debounceTimer = null;
+    if (listeners.size > 0) void triggerCountAll();
+  }, EVENT_DEBOUNCE_MS);
+}
+
+function subscribe(listener: () => void): () => void {
+  const wasEmpty = listeners.size === 0;
+  listeners.add(listener);
+  if (wasEmpty) {
+    window.addEventListener(EVENT, onAccountsChangedEvent);
+  }
+  if (!inflight && Date.now() - lastCompletedAt >= MOUNT_COALESCE_MS) {
+    void triggerCountAll();
+  }
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) {
+      window.removeEventListener(EVENT, onAccountsChangedEvent);
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      rescanQueued = false;
+    }
+  };
 }
 
 /** 告诉页签：号变了（加了、删了、归档了），重新数一遍。 */
@@ -45,21 +136,19 @@ export function accountsChanged(): void {
   window.dispatchEvent(new Event(EVENT));
 }
 
-export function usePlatformCounts(): PlatformCounts {
-  const [counts, setCounts] = useState<PlatformCounts>(cached);
+export function useAccountCounts(): AccountCountsSnapshot {
+  const [state, setState] = useState<AccountCountsSnapshot>(snapshot);
   useEffect(() => {
-    let alive = true;
-    const load = () =>
-      void countAll().then((next) => {
-        cached = next;
-        if (alive) setCounts(next);
-      });
-    load();
-    window.addEventListener(EVENT, load);
-    return () => {
-      alive = false;
-      window.removeEventListener(EVENT, load);
-    };
+    setState(snapshot);
+    return subscribe(() => setState(snapshot));
   }, []);
-  return counts;
+  return state;
+}
+
+export function usePlatformCounts(): PlatformCounts {
+  return useAccountCounts().counts;
+}
+
+export function useProviderCategoryCounts(): ProviderCategoryCounts {
+  return useAccountCounts().providerCats;
 }

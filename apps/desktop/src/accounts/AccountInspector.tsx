@@ -155,12 +155,24 @@ export function AccountInspector({
           }}
           onAuthorize={() => onReauth?.()}
           onSaveNote={(note) => run(() => chatgpt.setNote(managed.id, note || null))}
-          onEnable={(on) => run(() => chatgpt.setEnabled(managed.id, on))}
-          onUse={() => run(() => chatgpt.setCurrent(view.label))}
+          onEnable={(on) =>
+            run(async () => {
+              await chatgpt.setEnabled(managed.id, on);
+              gatewayChanged();
+            })
+          }
+          onUse={() =>
+            run(async () => {
+              await chatgpt.setCurrent(view.label);
+              gatewayChanged();
+            })
+          }
           onReload={() => run(async () => undefined)}
           onRemove={() =>
             run(async () => {
               await chatgpt.remove(managed.id);
+              accountsChanged();
+              gatewayChanged();
               onClose();
             })
           }
