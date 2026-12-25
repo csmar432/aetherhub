@@ -30,8 +30,8 @@ import type { AccountPlacement } from "../../accounts/model";
 import { confirmSwitch, readSwitchPlan, switchAccountIntoCursor, type SwitchPlan } from "../../accounts/switchInto";
 import { bareAccessJwt, flycursorHint } from "../../accounts/tokenPaste";
 import { GATEWAY_MEMBERSHIP_LABEL, inGatewayRoster, usePools, type GatewayMembership, type Pools } from "../../accounts/pools";
-import type { Account, AccountUsage, CrsrStatus, KickOutcome, MintedApiKey, SecretKind } from "../../ipc/types";
-import { accounts, crsr, errorText, gateway as gatewayApi, switcher as switcherApi } from "../../ipc/api";
+import type { Account, AccountUsage, CrsrStatus, GrokBotStatus, KickOutcome, MintedApiKey, SecretKind } from "../../ipc/types";
+import { accounts, crsr, errorText, gateway as gatewayApi, grokbot as grokbotApi, switcher as switcherApi } from "../../ipc/api";
 import { gatewayChanged } from "../../relay/gatewayBus";
 import { go, routeHash } from "../../shell/nav";
 import { confirm } from "../../ui/confirm";
@@ -613,8 +613,61 @@ function UsedIn({
     </button>
   );
 
+  const [masked] = useEmailMask();
+  const [gbStatus, setGbStatus] = useState<GrokBotStatus | null>(null);
+  const [gbBusy, setGbBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    grokbotApi.status().then(
+      (st) => {
+        if (alive) setGbStatus(st);
+      },
+      () => undefined,
+    );
+    return () => {
+      alive = false;
+    };
+  }, [account.id]);
+
+  const canLoginGrokBot =
+    account.status !== "dead" &&
+    !account.archivedAt &&
+    (account.hasRefresh || (hasLiveAccess(account) && account.accessTokenType === "session"));
+  const gbInstalled = gbStatus?.app.installed ?? false;
+  const gbIsCurrent =
+    gbStatus?.activeEmail != null &&
+    gbStatus.activeEmail.toLowerCase() === account.email.toLowerCase();
+
+  async function loginGrokBotClient() {
+    if (!gbInstalled) {
+      toast.error("本机未检测到 Grok Bot 客户端");
+      return;
+    }
+    const ok = await confirm(
+      `会把本机 Grok Bot 客户端当前登录替换为 ${shownEmail(account.email, masked)}，并自动重启 Grok Bot。`,
+      {
+        title: "登录到 Grok Bot 客户端",
+        okLabel: "立即登录",
+        danger: true,
+      },
+    );
+    if (!ok) return;
+    setGbBusy(true);
+    try {
+      await grokbotApi.switchClient(account.id);
+      toast.ok(`Grok Bot 客户端已改登 ${shownEmail(account.email, masked)}`);
+      const next = await grokbotApi.status().catch(() => null);
+      if (next) setGbStatus(next);
+    } catch (err) {
+      toast.error("登录 Grok Bot 客户端失败", { detail: err });
+    } finally {
+      setGbBusy(false);
+    }
+  }
+
   return (
-    <DrawerSection title="所在池">
+    <DrawerSection title="所在池与客户端注入">
       <div className="cdr-rows">
         {/* 不是从两个池的页面打开的（目前没有这种入口）：那一页的身份和动作单独一行，别丢掉。 */}
         {scene && scene.kind !== "switcher" && scene.kind !== "gateway" ? (
@@ -635,6 +688,49 @@ function UsedIn({
           }
           state={pools.loading || !profile ? "none" : profile.isCurrent ? "live" : "in"}
           action={sceneAt === "switcher" ? placementActions : switcherKey}
+        />
+        <StatusRow
+          label="Grok Bot 客户端"
+          value={
+            gbStatus == null
+              ? "检测中…"
+              : !gbInstalled
+                ? "未安装 Grok Bot"
+                : gbIsCurrent
+                  ? "Grok Bot 当前登录"
+                  : gbStatus.activeEmail
+                    ? `当前登着 ${shownEmail(gbStatus.activeEmail, masked)}`
+                    : gbStatus.app.running
+                      ? "已安装 · 运行中"
+                      : "已安装 · 未运行"
+          }
+          state={!gbInstalled ? "none" : gbIsCurrent ? "live" : "in"}
+          action={
+            gbIsCurrent ? (
+              <button type="button" className="btn btn-sm" disabled>
+                当前登录
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy != null || gbBusy || !gbInstalled || !canLoginGrokBot}
+                title={
+                  !gbInstalled
+                    ? "本机未安装 Grok Bot 客户端"
+                    : canLoginGrokBot
+                      ? "直接将该账号写入本机 Grok Bot 客户端并重启登录"
+                      : account.accessTokenType === "web"
+                        ? "网站会话（type=web）不能直接登录 Grok Bot，请先转桌面会话或授权"
+                        : "需要 refresh_token 或未过期的桌面 session"
+                }
+                onClick={() => void loginGrokBotClient()}
+              >
+                {gbBusy ? <Spinner /> : null}
+                登录这个号
+              </button>
+            )
+          }
         />
         <StatusRow
           label="聚合网关 / Grok Bot"

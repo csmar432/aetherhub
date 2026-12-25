@@ -12,6 +12,7 @@ use aetherhub_crsr::CrsrService;
 use aetherhub_cursor::{Cursor, CursorControl};
 use aetherhub_gateway::{GatewayService, SubscriptionServices};
 use aetherhub_gemini_web::GeminiWebService;
+use aetherhub_grokbot::GrokBotService;
 use aetherhub_kiro::KiroService;
 use aetherhub_playground::PlaygroundService;
 use aetherhub_qoder::QoderService;
@@ -39,6 +40,8 @@ pub struct AppState {
     pub accounts: Arc<AccountsService>,
     /// CRSR 补丁：原生 Agent 面板走账号里的 `crsr_` User API Key。
     pub crsr: Arc<CrsrService>,
+    /// 本机 Grok Bot 客户端桥：探测安装/登录状态、把 Cursor 账号注入写入 Grok Bot 客户端并重启。
+    pub grokbot: Arc<GrokBotService>,
     /// ChatGPT 订阅号：本地网关的第二种号源。和 Cursor 账号两张表、互不认识（ARCHITECTURE §5.3）。
     pub chatgpt: Arc<ChatGptService>,
     /// Kiro：第三种号源，同样分表。
@@ -95,6 +98,7 @@ impl AppState {
             Arc::new(cursor.control()),
             accounts.clone(),
         ));
+        let grokbot = Arc::new(GrokBotService::new(data_dir));
         let chatgpt = Arc::new(ChatGptService::new(db.clone(), secrets.clone()));
         let kiro = Arc::new(KiroService::new(db.clone(), secrets.clone()));
         let zcode = Arc::new(ZcodeService::new(db.clone(), secrets.clone()));
@@ -146,6 +150,7 @@ impl AppState {
                 .unwrap_or_else(|| user_data_dir.to_path_buf()),
             client_backups_dir: user_data_dir.join("backups").join("clients"),
             crsr,
+            grokbot,
             chatgpt,
             kiro,
             zcode,

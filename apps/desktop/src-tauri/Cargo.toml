@@ -29,6 +29,7 @@ aetherhub-claude.workspace = true
 aetherhub-antigravity.workspace = true
 aetherhub-gemini-web.workspace = true
 aetherhub-crsr.workspace = true
+aetherhub-grokbot.workspace = true
 aetherhub-gateway.workspace = true
 aetherhub-playground.workspace = true
 aetherhub-connect.workspace = true

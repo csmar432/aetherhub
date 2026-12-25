@@ -2433,4 +2433,32 @@ export interface ZcodeQuotaSummary {
   checkedAt: string;
 }
 
+/** 本机 Grok Bot 桌面客户端状态。 */
+export interface GrokBotAppStatus {
+  installed: boolean;
+  running: boolean;
+  appVersion: string | null;
+  signedIn: boolean | null;
+}
+
+export interface GrokBotStatus {
+  app: GrokBotAppStatus;
+  activeEmail: string | null;
+  activeSlot: string | null;
+  directStale: boolean;
+}
+
+export interface GrokBotIdentity {
+  email: string | null;
+  name: string | null;
+  subject: string | null;
+  hasRefresh: boolean;
+}
+
+export interface GrokBotClientSwitched {
+  email: string;
+  slot: string;
+}
+
+
 

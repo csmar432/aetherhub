@@ -40,6 +40,9 @@ import type {
   ClashVergeDetection,
   DailyActionLedgerEntry,
   DailyTaskSweepReport,
+  GrokBotClientSwitched,
+  GrokBotIdentity,
+  GrokBotStatus,
   KeepalivePreset,
   KeepaliveStatus,
   KeepaliveSweepReport,
@@ -390,6 +393,23 @@ export const crsr = {
   directLaunchRemote: (backendUrl: string, accessJwt: string) =>
     call<DirectTakeoverStatus>("cursor_direct_launch_remote", { backendUrl, accessJwt }),
   directDetach: (relaunch = true) => call<DirectTakeoverStatus>("cursor_direct_detach", { relaunch }),
+};
+
+// ── Grok Bot 客户端登录注入 ──────────────────────────────────────────────────
+
+export const grokbot = {
+  /** 只读状态：装没装、是否在运行、当前登录槽（不弹钥匙串授权）。 */
+  status: () => call<GrokBotStatus>("grokbot_status"),
+  /** 打开（或前置）本机 Grok Bot 客户端。 */
+  launch: () => call<void>("grokbot_launch"),
+  /** 识别本机 Grok Bot 当前登着哪个账号（解钥匙串 / DPAPI，首次可能弹系统授权）。 */
+  identify: () => call<GrokBotIdentity>("grokbot_identify"),
+  /** 把账号库里选中的 Cursor 账号直接注入写入本机 Grok Bot 客户端并重启登录。 */
+  switchClient: (id: string) => call<GrokBotClientSwitched>("grokbot_switch_client", { id }),
+  /** 把本机 Grok Bot 当前登着的账号收进 Cursor 账号库。 */
+  importActiveAccount: () => call<Account>("grokbot_import_active_account"),
+  /** 清空内存缓存的钥匙串解析态。 */
+  forget: () => call<void>("grokbot_forget"),
 };
 
 // ── 本地网关 ─────────────────────────────────────────────────────────────────

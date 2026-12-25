@@ -48,6 +48,7 @@ import type {
 } from "../ipc/types";
 import { go, type AccountPlatform, type CursorSubTab, type ProviderCategory, type Route } from "../shell/nav";
 import { ProviderAccounts } from "./accounts/ProviderAccounts";
+import { GrokBotSwitchPage } from "./accounts/GrokBotSwitchPage";
 import { CursorPanelPage } from "./CursorPanelPage";
 import { SwitcherPage } from "./SwitcherPage";
 import {
@@ -532,6 +533,7 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
                     items={[
                       { value: "library", label: "账号库" },
                       { value: "switcher", label: "IDE 切号" },
+                      { value: "grokbot", label: "Grok Bot 切号" },
                       { value: "panel", label: "API 注入" },
                     ]}
                   />
@@ -540,11 +542,15 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
                       ? "管理 Cursor / Grok Bot 同号一体凭证与额度"
                       : cursorSub === "switcher"
                         ? "热切 / 冷切本机 Cursor IDE 登录态与机器码"
-                        : "管理 CRSR 本地计费补丁与一键无损回退"}
+                        : cursorSub === "grokbot"
+                          ? "将 Cursor 账号直接注入登录到本机 Grok Bot 客户端"
+                          : "管理 CRSR 本地计费补丁与一键无损回退"}
                   </span>
                 </div>
                 {cursorSub === "switcher" ? (
                   <SwitcherPage route={route} onGo={onGo} embedded />
+                ) : cursorSub === "grokbot" ? (
+                  <GrokBotSwitchPage onGo={onGo} />
                 ) : cursorSub === "panel" ? (
                   <CursorPanelPage route={route} onGo={onGo} embedded />
                 ) : (

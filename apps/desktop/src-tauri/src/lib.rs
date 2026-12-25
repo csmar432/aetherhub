@@ -377,6 +377,13 @@ pub fn run() {
             commands::crsr::cursor_direct_launch,
             commands::crsr::cursor_direct_launch_remote,
             commands::crsr::cursor_direct_detach,
+            // Grok Bot 客户端登录注入
+            commands::grokbot::grokbot_status,
+            commands::grokbot::grokbot_launch,
+            commands::grokbot::grokbot_identify,
+            commands::grokbot::grokbot_import_active_account,
+            commands::grokbot::grokbot_switch_client,
+            commands::grokbot::grokbot_forget,
             // 本地网关
             commands::gateway::gateway_status,
             commands::gateway::gateway_usage,

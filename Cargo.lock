@@ -233,6 +233,7 @@ dependencies = [
  "aetherhub-cursor",
  "aetherhub-gateway",
  "aetherhub-gemini-web",
+ "aetherhub-grokbot",
  "aetherhub-kiro",
  "aetherhub-mesh",
  "aetherhub-playground",

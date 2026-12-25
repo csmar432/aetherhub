@@ -29,7 +29,7 @@ export type Section =
 export type AccountPlatform = "cursor" | "chatgpt" | "kiro" | "zcode" | "qoder" | "claude" | "antigravity" | "provider";
 
 /** Cursor 平台下的账号级二级子页签（仅选中 Cursor 时出现）。 */
-export type CursorSubTab = "library" | "switcher" | "panel";
+export type CursorSubTab = "library" | "switcher" | "grokbot" | "panel";
 
 /** 供应商平台下的品牌快捷直达分类（10 大内置协议号池 + API 渠道预设）。 */
 export type ProviderCategory =
@@ -176,7 +176,7 @@ const VIEW_IDS = new Set<string>(PLAYGROUND_VIEWS.map((v) => v.id));
 const TAB_IDS = new Set<string>(SETTINGS_TABS.map((t) => t.id));
 const PLATFORM_IDS = new Set<string>(ACCOUNT_PLATFORMS.map((p) => p.id));
 const CONNECT_TABS = new Set<string>(["clients", "routing", "pool", "channels"]);
-const CURSOR_TABS = new Set<string>(["library", "switcher", "panel"]);
+const CURSOR_TABS = new Set<string>(["library", "switcher", "grokbot", "panel"]);
 const PROVIDER_CATS = new Set<string>([
   "amazon-quick",
   "trae",

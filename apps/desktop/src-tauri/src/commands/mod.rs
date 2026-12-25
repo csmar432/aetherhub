@@ -18,6 +18,7 @@ pub mod connect;
 pub mod crsr;
 pub mod daily_tasks;
 pub mod gateway;
+pub mod grokbot;
 pub mod key_providers;
 pub mod kiro;
 pub mod mesh;
