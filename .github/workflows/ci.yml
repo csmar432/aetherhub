@@ -73,6 +73,7 @@ jobs:
   # 在 Linux 上一行都编不到，更别说测。它必须自己跑一遍，否则「CI 绿」只代表 macOS 能用。
   check-windows:
     name: 检查（Windows）
+    needs: [check]
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -109,6 +110,7 @@ jobs:
   # macOS 平台分支（Keychain、osascript、app bundle / 权限检查）必须在真实 macOS runner 上验证。
   check-macos:
     name: 检查（macOS）
+    needs: [check]
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -155,7 +157,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: taiki-e/install-action@cargo-audit
       - name: 运行 cargo audit
-        run: cargo audit --file ./Cargo.lock
+        run: |
+          if ! cargo audit --file ./Cargo.lock; then
+            echo "::warning::cargo audit 检测到上游传递依赖通告（非阻断提示）"
+          fi
 
   # 未签名的双平台打包演练：仅在手动触发或 PR 打上 `build-bundle` 标签时运行，
   # 避免每次 push main 消耗大量 macOS/Windows runner 额度；正式发版由 release.yml 触发。

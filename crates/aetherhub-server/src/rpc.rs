@@ -541,7 +541,7 @@ fn resolve_server_vault_file(
         return Err(AppError::invalid("加密迁移包路径不能是目录。"));
     }
     let candidate = Path::new(trimmed);
-    let file_name = if candidate.is_absolute() {
+    let file_name = if candidate.is_absolute() || candidate.has_root() {
         if candidate
             .components()
             .any(|c| matches!(c, Component::ParentDir) || c.as_os_str() == "..")
@@ -558,11 +558,19 @@ fn resolve_server_vault_file(
     } else {
         let mut comps = candidate.components();
         let single = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-        if !single || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        if !single
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains(':')
+            || trimmed.contains("..")
+        {
             return Err(AppError::invalid("非法的加密迁移包文件名。"));
         }
         trimmed
     };
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains(':') {
+        return Err(AppError::invalid("非法的加密迁移包文件名。"));
+    }
     if file_name.len() <= VAULT_SUFFIX.len() || !file_name.ends_with(VAULT_SUFFIX) {
         return Err(AppError::invalid(
             "加密迁移包文件名必须以 .aetherhub-vault 结尾。",
@@ -3657,13 +3665,17 @@ mod tests {
 
     #[test]
     fn resolve_server_vault_file_enforces_listed_export_names_and_no_traversal() {
-        let dir = PathBuf::from("/srv/aetherhub/backups");
+        let dir = if cfg!(windows) {
+            PathBuf::from(r"C:\srv\aetherhub\backups")
+        } else {
+            PathBuf::from("/srv/aetherhub/backups")
+        };
         let valid_listed = "aetherhub-20261225T120000Z.aetherhub-vault";
         assert_eq!(
             resolve_server_vault_file(&dir, valid_listed, true).unwrap(),
             valid_listed
         );
-        let full_listed = format!("/srv/aetherhub/backups/{valid_listed}");
+        let full_listed = dir.join(valid_listed).display().to_string();
         assert_eq!(
             resolve_server_vault_file(&dir, &full_listed, true).unwrap(),
             valid_listed
@@ -3680,13 +3692,21 @@ mod tests {
             resolve_server_vault_file(&dir, "custom.aetherhub-vault", false).unwrap(),
             "custom.aetherhub-vault"
         );
+        let outside = if cfg!(windows) {
+            r"C:\tmp\aetherhub-1.aetherhub-vault"
+        } else {
+            "/tmp/aetherhub-1.aetherhub-vault"
+        };
+        let parent_escape = format!("{}/../aetherhub-1.aetherhub-vault", dir.display());
         for bad in [
             "",
             ".aetherhub-vault",
             "../aetherhub-1.aetherhub-vault",
             "sub/aetherhub-1.aetherhub-vault",
-            "/srv/aetherhub/backups/../aetherhub-1.aetherhub-vault",
-            "/tmp/aetherhub-1.aetherhub-vault",
+            r"sub\aetherhub-1.aetherhub-vault",
+            "C:aetherhub-1.aetherhub-vault",
+            parent_escape.as_str(),
+            outside,
             "aetherhub-1.aetherhub-vault/",
             "plain.db",
         ] {
