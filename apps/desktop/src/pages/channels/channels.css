@@ -1105,6 +1105,25 @@
   font-size: 11px;
 }
 
+.sk-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.sk-daily-row {
+  margin-top: 3px;
+}
+
+.sk-rule-pill {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sk-mask {
   color: var(--color-ink-2);
   font-size: 12px;

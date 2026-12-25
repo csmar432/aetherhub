@@ -523,12 +523,12 @@ export interface ExportOutcome {
   count: number;
 }
 
-/** `~/.roviix/backups` 里的一份整库快照。只是文件的元信息，内容不经过 IPC。 */
+/** `~/.aetherhub/backups` 里的一份整库快照。只是文件的元信息，内容不经过 IPC。 */
 export interface LocalBackup {
   fileName: string;
   path: string;
-  /** `manual`，或 `pre-restore`（还原前自动留的那份）。 */
-  reason: "manual" | "pre-restore";
+  /** `manual`、`pre-restore`（还原前自动留的那份），或 `encrypted-vault`（加密保险箱）。 */
+  reason: "manual" | "pre-restore" | "encrypted-vault";
   createdAt: string;
   sizeBytes: number;
 }
@@ -749,7 +749,9 @@ export type ChannelPlatform =
   | "workbuddy"
   | "doubao"
   | "qwen-code"
-  | "iflow";
+  | "iflow"
+  | "bailian-coding"
+  | "opencode-zen";
 
 /** 用户挑进一条通道的号。`id` 是平台账号表里的主键（供应商是供应商 id），`label` 是加进来时的显示名。 */
 export interface ChannelMember {
@@ -817,9 +819,13 @@ export interface SubKeyView {
   multiplierBps: number;
   perRequestMicros?: number | null;
   allowedChannels?: string[] | null;
+  allowedModels?: string[] | null;
   clientRoutes?: Record<string, ClientRoute> | null;
   quotaMicros?: number | null;
   usedMicros: number;
+  dailyQuotaMicros?: number | null;
+  dailyUsedMicros?: number;
+  dailyDayUtc?: number;
   periodAnchorMs: number;
   expiresAtMs?: number | null;
   rpmLimit?: number | null;
@@ -834,8 +840,10 @@ export interface SubKeyInput {
   multiplierBps?: number | null;
   perRequestMicros?: number | null;
   allowedChannels?: string[] | null;
+  allowedModels?: string[] | null;
   clientRoutes?: Record<string, ClientRoute> | null;
   quotaMicros?: number | null;
+  dailyQuotaMicros?: number | null;
   expiresAtMs?: number | null;
   rpmLimit?: number | null;
   note?: string | null;
@@ -847,8 +855,10 @@ export interface SubKeyPatch {
   multiplierBps?: number | null;
   perRequestMicros?: number | null;
   allowedChannels?: string[] | null;
+  allowedModels?: string[] | null;
   clientRoutes?: Record<string, ClientRoute> | null;
   quotaMicros?: number | null;
+  dailyQuotaMicros?: number | null;
   expiresAtMs?: number | null;
   rpmLimit?: number | null;
   note?: string | null;
@@ -1411,7 +1421,7 @@ export interface EnvConflict {
 }
 
 export interface ClientState {
-  tool: "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "gemini" | "qwencode";
+  tool: "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "gemini" | "qwencode" | "droid" | "aider" | "goose";
   /** 主配置文件（Claude 的 settings.json / Codex 的 config.toml / Pi 的 models.json / dsh 的 cordis.patch.yml）。 */
   path: string;
   exists: boolean;
@@ -1481,7 +1491,9 @@ export type ApiFormat =
   | "catpaw"
   | "amazon_quick"
   | "qwen_code"
-  | "iflow";
+  | "iflow"
+  | "bailian_coding"
+  | "opencode_zen";
 export type AuthField = "auth_token" | "api_key";
 
 /** 一家 API Key 供应商——网关 `provider/` 通道里的一个「号」。与 Rust `key_providers::KeyProvider` 对齐。 */
@@ -2325,7 +2337,9 @@ export type WebviewLoginPlatform =
   | "workbuddy"
   | "doubao"
   | "qwen-code"
-  | "iflow";
+  | "iflow"
+  | "bailian-coding"
+  | "opencode-zen";
 
 export interface WebviewLoginStartRequest {
   platform: WebviewLoginPlatform | (string & {});

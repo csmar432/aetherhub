@@ -9,7 +9,20 @@ import type { ClientRoute } from "../ipc/types";
 import type { ClientId } from "../shell/nav";
 import { homePath, PLATFORM, type Platform } from "../ui/platform";
 
-export type Tool = "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "gemini" | "qwencode" | "cline" | "sdk";
+export type Tool =
+  | "claude"
+  | "codex"
+  | "opencode"
+  | "grok"
+  | "pi"
+  | "dsh"
+  | "gemini"
+  | "qwencode"
+  | "droid"
+  | "aider"
+  | "goose"
+  | "cline"
+  | "sdk";
 export type Protocol = "openai" | "anthropic" | "responses" | "gemini";
 export type Lang = "curl" | "python" | "js";
 
@@ -108,6 +121,33 @@ export const TOOLS: ToolMeta[] = [
     glyph: "Q",
     protocol: "openai",
     configRel: ".qwen/settings.json",
+    where: "",
+  },
+  {
+    id: "droid",
+    label: "Factory Droid",
+    sub: "Anthropic 协议",
+    glyph: "F",
+    protocol: "anthropic",
+    configRel: ".factory/settings.json",
+    where: "",
+  },
+  {
+    id: "aider",
+    label: "Aider",
+    sub: "OpenAI 兼容",
+    glyph: "A",
+    protocol: "openai",
+    configRel: ".aider.conf.yml",
+    where: "",
+  },
+  {
+    id: "goose",
+    label: "Goose",
+    sub: "OpenAI 兼容",
+    glyph: "g",
+    protocol: "openai",
+    configRel: ".config/goose/config.yaml",
     where: "",
   },
   {
@@ -475,6 +515,71 @@ export function qwencodeEnv(ep: Endpoint, key: string, model: string): string {
   ].join("\n");
 }
 
+/** Factory Droid CLI 的 `.factory/settings.json`：与 `aetherhub_connect::droid::merge` 对齐，写入 `customModels`（Anthropic 协议）。 */
+export function droidSettingsJson(ep: Endpoint, key: string, model: string): string {
+  const m = clientModelId(model);
+  return (
+    JSON.stringify(
+      {
+        customModels: [
+          {
+            displayName: `AetherHub (${m})`,
+            model: m,
+            baseUrl: clientEndpoint(ep, "droid").root,
+            apiKey: key,
+            provider: "anthropic",
+            maxOutputTokens: 65536,
+          },
+        ],
+      },
+      null,
+      2,
+    ) + "\n"
+  );
+}
+
+/** Aider CLI 的 `.aider.conf.yml`：与 `aetherhub_connect::aider::merge` 对齐，模型归一化为 `openai/<model>`。 */
+export function aiderConfigYaml(ep: Endpoint, key: string, model: string): string {
+  const bare = clientModelId(model).replace(/^openai\//, "");
+  return [
+    `model: ${yamlStr(`openai/${bare}`)}`,
+    `openai-api-base: ${yamlStr(clientEndpoint(ep, "aider").v1)}`,
+    `openai-api-key: ${yamlStr(key)}`,
+  ].join("\n");
+}
+
+/** Block Goose CLI 的 `.config/goose/config.yaml`：与 `aetherhub_connect::goose::merge_config` 对齐，`OPENAI_HOST` 不带 `/v1`。 */
+export function gooseConfigYaml(ep: Endpoint, model: string): string {
+  const m = clientModelId(model);
+  return [
+    "GOOSE_PROVIDER: openai",
+    `GOOSE_MODEL: ${yamlStr(m)}`,
+    `OPENAI_HOST: ${yamlStr(clientEndpoint(ep, "goose").root)}`,
+    "OPENAI_BASE_PATH: v1/chat/completions",
+  ].join("\n");
+}
+
+/** Block Goose CLI 的 `.config/goose/.env`：仅存放 `OPENAI_API_KEY`。 */
+export function gooseEnv(key: string): string {
+  return `OPENAI_API_KEY=${key}`;
+}
+
+/** Continue IDE (`~/.continue/config.yaml`)：直接走通用 `/v1`，保留模型通道前缀以精确选路。 */
+export function continueYaml(ep: Endpoint, key: string, model: string): string {
+  const m = model.trim() || "auto";
+  return [
+    "name: AetherHub",
+    "version: 1.0.0",
+    "schema: v1",
+    "models:",
+    `  - name: ${yamlStr(`AetherHub (${m})`)}`,
+    "    provider: openai",
+    `    model: ${yamlStr(m)}`,
+    `    apiBase: ${yamlStr(ep.v1)}`,
+    `    apiKey: ${yamlStr(key)}`,
+  ].join("\n");
+}
+
 export interface Field {
   label: string;
   value: string;
@@ -525,10 +630,28 @@ export function envLines(
               ["OPENAI_API_KEY", key],
               ["OPENAI_MODEL", model],
             ]
-          : [
-              ["OPENAI_BASE_URL", ep.v1],
-              ["OPENAI_API_KEY", key],
-            ];
+          : tool === "droid"
+            ? [
+                ["ANTHROPIC_BASE_URL", clientEndpoint(ep, "droid").root],
+                ["ANTHROPIC_API_KEY", key],
+                ["ANTHROPIC_MODEL", model],
+              ]
+            : tool === "aider"
+              ? [
+                  ["OPENAI_API_BASE", clientEndpoint(ep, "aider").v1],
+                  ["OPENAI_API_KEY", key],
+                ]
+              : tool === "goose"
+                ? [
+                    ["GOOSE_PROVIDER", "openai"],
+                    ["GOOSE_MODEL", model],
+                    ["OPENAI_HOST", clientEndpoint(ep, "goose").root],
+                    ["OPENAI_API_KEY", key],
+                  ]
+                : [
+                    ["OPENAI_BASE_URL", ep.v1],
+                    ["OPENAI_API_KEY", key],
+                  ];
   return pairs.map(([k, v]) =>
     platform === "windows"
       ? `$env:${k} = "${v}"`

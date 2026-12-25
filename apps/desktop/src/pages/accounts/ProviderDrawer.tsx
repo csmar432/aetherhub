@@ -61,6 +61,8 @@ const QUOTA_CAPABLE_POOL_IDS = new Set([
   "kimicode",
   "qwen-code",
   "iflow",
+  "bailian-coding",
+  "opencode-zen",
 ]);
 
 const CHECKIN_CAPABLE_POOL_IDS = new Set([

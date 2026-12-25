@@ -3740,3 +3740,728 @@ async fn sim_wave4_qwen_code_iflow_gemini_v1beta_and_embeddings() {
         "Wave-4 mock assertions failed: {mock_errors:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 13. Wave-5 E2E: bailian-coding, opencode-zen (free & keyed), Sub-Key model
+//     ACL + daily quota rollover, /v1/rerank, binary-safe /v1/audio/*
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Wave5MockState {
+    bailian_chat_hits: AtomicUsize,
+    zen_chat_hits: AtomicUsize,
+    zen_auth_headers: Mutex<Vec<String>>,
+    rerank_hits: AtomicUsize,
+    stt_hits: AtomicUsize,
+    tts_hits: AtomicUsize,
+    assertions: Mutex<Vec<String>>,
+}
+
+impl Wave5MockState {
+    fn fail(&self, msg: impl Into<String>) {
+        self.assertions.lock().unwrap().push(msg.into());
+    }
+}
+
+#[tokio::test]
+async fn sim_wave5_bailian_coding_opencode_zen_subkey_model_acl_daily_quota_rerank_and_audio() {
+    use crate::channel::{self, ChannelRegistry};
+    use crate::ledger::{self, Ledger};
+    use crate::provider::{self, bailian_coding, opencode_zen, ProviderLane};
+    use crate::reqlog::RequestLog;
+    use crate::routes::ClientRoute;
+    use crate::server::{self, Gateway};
+    use crate::sub_keys::{utc_day, SubKeyInput, SubKeyStore};
+    use axum::body::Bytes;
+
+    let _guard = enter_sim_env().await;
+
+    let state = Arc::new(Wave5MockState::default());
+    const TTS_AUDIO_BYTES: &[u8] = b"\x49\x44\x33\x04\x00\xff\xfb\x90\x64MP3W5";
+    const STT_BIN_MARKER: &[u8] = b"\xff\xfb\x90\x64\x00\xfe";
+
+    let mock_app = Router::new()
+        .route(
+            "/bailian/v1/chat/completions",
+            post(
+                |State(st): State<Arc<Wave5MockState>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    st.bailian_chat_hits.fetch_add(1, Ordering::SeqCst);
+                    let ua = header_str(&headers, "user-agent");
+                    if ua != bailian_coding::CODING_USER_AGENT {
+                        st.fail(format!(
+                            "bailian-coding unexpected User-Agent: got {ua:?}, want {:?}",
+                            bailian_coding::CODING_USER_AGENT
+                        ));
+                    }
+                    let ds_ua = header_str(&headers, "x-dashscope-useragent");
+                    if ds_ua != bailian_coding::DASH_SCOPE_USER_AGENT {
+                        st.fail(format!(
+                            "bailian-coding unexpected X-DashScope-UserAgent: got {ds_ua:?}, want {:?}",
+                            bailian_coding::DASH_SCOPE_USER_AGENT
+                        ));
+                    }
+                    if header_str(&headers, "authorization") != "Bearer sk-sp-test1" {
+                        st.fail(format!(
+                            "bailian-coding unexpected authorization: {:?}",
+                            header_str(&headers, "authorization")
+                        ));
+                    }
+                    if body.get("model").and_then(Value::as_str) != Some("qwen3-coder-plus") {
+                        st.fail(format!(
+                            "bailian-coding unexpected model in body: {:?}",
+                            body.get("model")
+                        ));
+                    }
+                    let sse = concat!(
+                        "data: {\"id\":\"b1\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen3-coder-plus\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                        "data: {\"id\":\"b1\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen3-coder-plus\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Bailian\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"id\":\"b1\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen3-coder-plus\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                },
+            ),
+        )
+        .route(
+            "/zen/v1/chat/completions",
+            post(
+                |State(st): State<Arc<Wave5MockState>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let hit = st.zen_chat_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let ua = header_str(&headers, "user-agent");
+                    if ua != opencode_zen::OPENCODE_USER_AGENT {
+                        st.fail(format!(
+                            "opencode-zen unexpected User-Agent: got {ua:?}, want {:?}",
+                            opencode_zen::OPENCODE_USER_AGENT
+                        ));
+                    }
+                    let referer = header_str(&headers, "http-referer");
+                    if referer != opencode_zen::OPENCODE_REFERER {
+                        st.fail(format!(
+                            "opencode-zen unexpected HTTP-Referer: got {referer:?}, want {:?}",
+                            opencode_zen::OPENCODE_REFERER
+                        ));
+                    }
+                    let auth = header_str(&headers, "authorization").to_string();
+                    let label = if auth == "Bearer public" {
+                        "Zen Free"
+                    } else if auth == "Bearer oc_test_1" {
+                        "Zen Key"
+                    } else {
+                        st.fail(format!(
+                            "opencode-zen unexpected authorization on hit {hit}: {auth:?}"
+                        ));
+                        "Zen Unknown"
+                    };
+                    st.zen_auth_headers.lock().unwrap().push(auth);
+                    let model = body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("deepseek-v4-flash-free");
+                    let sse = format!(
+                        "data: {{\"id\":\"z{hit}\",\"object\":\"chat.completion.chunk\",\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Hello \"}}}}]}}\n\n\
+data: {{\"id\":\"z{hit}\",\"object\":\"chat.completion.chunk\",\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{label}\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
+data: {{\"id\":\"z{hit}\",\"object\":\"chat.completion.chunk\",\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":6,\"completion_tokens\":4,\"total_tokens\":10}}}}\n\n\
+data: [DONE]\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                },
+            ),
+        )
+        .route(
+            "/mm/v1/rerank",
+            post(
+                |State(st): State<Arc<Wave5MockState>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    st.rerank_hits.fetch_add(1, Ordering::SeqCst);
+                    if header_str(&headers, "authorization") != "Bearer tok_test_mm" {
+                        st.fail(format!(
+                            "rerank unexpected authorization: {:?}",
+                            header_str(&headers, "authorization")
+                        ));
+                    }
+                    if body.get("model").and_then(Value::as_str) != Some("bge-reranker-v2-m3") {
+                        st.fail(format!(
+                            "rerank expected stripped model bge-reranker-v2-m3, got {:?}",
+                            body.get("model")
+                        ));
+                    }
+                    Json(json!({
+                        "model": body["model"],
+                        "results": [
+                            { "index": 0, "relevance_score": 0.96 },
+                            { "index": 1, "relevance_score": 0.11 }
+                        ],
+                        "usage": { "total_tokens": 120 }
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/mm/v1/audio/transcriptions",
+            post(
+                |State(st): State<Arc<Wave5MockState>>, headers: HeaderMap, body: Bytes| async move {
+                    st.stt_hits.fetch_add(1, Ordering::SeqCst);
+                    if header_str(&headers, "authorization") != "Bearer tok_test_mm" {
+                        st.fail(format!(
+                            "audio STT unexpected authorization: {:?}",
+                            header_str(&headers, "authorization")
+                        ));
+                    }
+                    let ct = header_str(&headers, "content-type");
+                    if !ct.starts_with("multipart/form-data; boundary=w5bnd") {
+                        st.fail(format!("audio STT unexpected content-type: {ct:?}"));
+                    }
+                    if !body.windows(STT_BIN_MARKER.len()).any(|w| w == STT_BIN_MARKER) {
+                        st.fail("audio STT corrupted non-UTF8 binary audio bytes");
+                    }
+                    if body.windows(18).any(|w| w == b"local-mm/whisper-1") {
+                        st.fail("audio STT leaked internal routing prefix local-mm/whisper-1");
+                    }
+                    if !body.windows(9).any(|w| w == b"whisper-1") {
+                        st.fail("audio STT missing rewritten upstream model whisper-1");
+                    }
+                    Json(json!({
+                        "text": "wave5 audio",
+                        "usage": { "input_tokens": 30, "output_tokens": 8 }
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/mm/v1/audio/speech",
+            post(
+                |State(st): State<Arc<Wave5MockState>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    st.tts_hits.fetch_add(1, Ordering::SeqCst);
+                    if header_str(&headers, "authorization") != "Bearer tok_test_mm" {
+                        st.fail(format!(
+                            "audio TTS unexpected authorization: {:?}",
+                            header_str(&headers, "authorization")
+                        ));
+                    }
+                    if body.get("model").and_then(Value::as_str) != Some("tts-1") {
+                        st.fail(format!(
+                            "audio TTS expected stripped model tts-1, got {:?}",
+                            body.get("model")
+                        ));
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "audio/mpeg")
+                        .body(Body::from(TTS_AUDIO_BYTES))
+                        .unwrap()
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let origin = spawn_mock_server(mock_app).await;
+
+    let db = Arc::new(Db::open_in_memory().expect("open in-memory db"));
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::durable_for_tests());
+
+    // 1. 保存 bailian-coding、opencode-zen (免费 public) 与 local-mm 供应商。
+    let _bc_prov = key_providers::save(
+        &db,
+        secrets.as_ref(),
+        KeyProviderInput {
+            id: None,
+            name: "Bailian W5".to_string(),
+            website: Some(origin.clone()),
+            base_url: format!("{origin}/bailian/v1"),
+            api_format: ApiFormat::BailianCoding,
+            auth_field: AuthField::AuthToken,
+            api_key: Some("sk-sp-test1".to_string()),
+            models: vec!["qwen3-coder-plus".to_string(), "claude-opus-5".to_string()],
+            enabled: Some(true),
+        },
+    )
+    .expect("save bailian-coding provider");
+
+    let zen_free = key_providers::save(
+        &db,
+        secrets.as_ref(),
+        KeyProviderInput {
+            id: None,
+            name: "OpenCode Zen Free W5".to_string(),
+            website: Some(origin.clone()),
+            base_url: format!("{origin}/zen/v1"),
+            api_format: ApiFormat::OpencodeZen,
+            auth_field: AuthField::AuthToken,
+            api_key: Some(opencode_zen::PUBLIC_FREE_KEY.to_string()),
+            models: vec![
+                "deepseek-v4-flash-free".to_string(),
+                "claude-opus-5".to_string(),
+            ],
+            enabled: Some(true),
+        },
+    )
+    .expect("save opencode-zen free provider");
+
+    let _mm_prov = key_providers::save(
+        &db,
+        secrets.as_ref(),
+        KeyProviderInput {
+            id: None,
+            name: "local-mm".to_string(),
+            website: None,
+            base_url: format!("{origin}/mm/v1"),
+            api_format: ApiFormat::OpenaiChat,
+            auth_field: AuthField::AuthToken,
+            api_key: Some("tok_test_mm".to_string()),
+            models: vec![
+                "bge-reranker-v2-m3".to_string(),
+                "whisper-1".to_string(),
+                "tts-1".to_string(),
+            ],
+            enabled: Some(true),
+        },
+    )
+    .expect("save local-mm provider");
+
+    let bc_spec = provider::builtin_pool_spec(channel::BAILIAN_CODING).expect("bailian spec");
+    let bc_lane = Arc::new(ProviderLane::with_format(
+        db.clone(),
+        secrets.clone(),
+        bc_spec.format,
+        bc_spec.prefixes,
+    ));
+    let bc_ch = provider::builtin_pool_channel_with_lane(bc_spec, bc_lane, db.clone());
+
+    let oz_spec = provider::builtin_pool_spec(channel::OPENCODE_ZEN).expect("opencode-zen spec");
+    let oz_lane = Arc::new(ProviderLane::with_format(
+        db.clone(),
+        secrets.clone(),
+        oz_spec.format,
+        oz_spec.prefixes,
+    ));
+    let oz_ch = provider::builtin_pool_channel_with_lane(oz_spec, oz_lane, db.clone());
+
+    let prov_lane = Arc::new(ProviderLane::new(db.clone(), secrets.clone()));
+    let prov_ch = provider::provider_channel(prov_lane, db.clone());
+
+    let reg = ChannelRegistry::new(channel::unavailable_cursor_channel(
+        Arc::new(ProviderLane::new(db.clone(), secrets.clone())),
+        Arc::new(crate::upstream::CursorUpstream::new(Default::default())),
+        None,
+    ))
+    .with(bc_ch)
+    .with(oz_ch)
+    .with(prov_ch);
+
+    let log = Arc::new(RequestLog::new());
+    let ledger = Arc::new(Ledger::new(db.clone()));
+    let sk_store = Arc::new(SubKeyStore::load(
+        db.clone(),
+        secrets.clone(),
+        Some("tok_w5_master".to_string()),
+    ));
+
+    let acl_sub = sk_store
+        .create(SubKeyInput {
+            label: "W5 Model ACL".to_string(),
+            allowed_models: Some(vec!["*-free".to_string(), "qwen3-*".to_string()]),
+            ..Default::default()
+        })
+        .expect("create acl_sub");
+
+    let mut claude_routes = BTreeMap::new();
+    claude_routes.insert(
+        "claude".to_string(),
+        ClientRoute {
+            model: "bailian-coding/qwen3-coder-plus".to_string(),
+            ..Default::default()
+        },
+    );
+    let home_scoped_sub = sk_store
+        .create(SubKeyInput {
+            label: "W5 Scoped Home".to_string(),
+            allowed_models: Some(vec!["bailian-coding/*".to_string()]),
+            client_routes: Some(claude_routes),
+            ..Default::default()
+        })
+        .expect("create home_scoped_sub");
+
+    let daily_sub = sk_store
+        .create(SubKeyInput {
+            label: "W5 Daily Cap".to_string(),
+            allowed_models: Some(vec!["qwen3-*".to_string()]),
+            per_request_micros: Some(1_000),
+            daily_quota_micros: Some(1_000),
+            ..Default::default()
+        })
+        .expect("create daily_sub");
+
+    let rerank_only = sk_store
+        .create(SubKeyInput {
+            label: "W5 Rerank Only".to_string(),
+            allowed_channels: Some(vec![channel::PROVIDER.to_string()]),
+            allowed_models: Some(vec!["*rerank*".to_string()]),
+            ..Default::default()
+        })
+        .expect("create rerank_only");
+
+    let gw = Arc::new(Gateway {
+        channels: reg.into(),
+        api_key: None,
+        keyring: sk_store.keyring(),
+        sub_keys: Some(sk_store.clone()),
+        channel_store: None,
+        ledger: Some(ledger),
+        media_jobs: None,
+        routes: Arc::default(),
+        log: Some(log.clone()),
+        mesh: None,
+        bound_port: None,
+        public_url: Arc::default(),
+        response_cache: Arc::default(),
+        session_affinity: Arc::default(),
+    });
+    let gw_listener = server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    tokio::spawn(server::serve(
+        gw_listener,
+        server::router(gw),
+        std::future::pending(),
+    ));
+    let gw_base = format!("http://{gw_addr}");
+    let client = reqwest::Client::new();
+
+    // 2. bailian-coding SSE 流式请求（验证 User-Agent coding header）。
+    let bc_res = client
+        .post(format!("{gw_base}/v1/chat/completions"))
+        .bearer_auth(&acl_sub.key)
+        .json(&json!({
+            "model": "bailian-coding/qwen3-coder-plus",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "ping bailian" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bc_res.status(), 200);
+    let bc_sse = bc_res.text().await.unwrap();
+    assert!(bc_sse.contains("Hello "), "{bc_sse}");
+    assert!(bc_sse.contains("Bailian"), "{bc_sse}");
+    assert_eq!(state.bailian_chat_hits.load(Ordering::SeqCst), 1);
+
+    // 3a. opencode-zen 免费 public 池 SSE 流式请求。
+    let zen_free_res = client
+        .post(format!("{gw_base}/v1/chat/completions"))
+        .bearer_auth(&acl_sub.key)
+        .json(&json!({
+            "model": "opencode-zen/deepseek-v4-flash-free",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "ping zen free" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zen_free_res.status(), 200);
+    let zen_free_sse = zen_free_res.text().await.unwrap();
+    assert!(zen_free_sse.contains("Zen Free"), "{zen_free_sse}");
+
+    // 3b. 切换到 opencode-zen API Key（oc_test_1）并再次验证 SSE 流式请求。
+    key_providers::save(
+        &db,
+        secrets.as_ref(),
+        KeyProviderInput {
+            id: Some(zen_free.id.clone()),
+            name: "OpenCode Zen Free W5".to_string(),
+            website: Some(origin.clone()),
+            base_url: format!("{origin}/zen/v1"),
+            api_format: ApiFormat::OpencodeZen,
+            auth_field: AuthField::AuthToken,
+            api_key: Some(opencode_zen::PUBLIC_FREE_KEY.to_string()),
+            models: vec![
+                "deepseek-v4-flash-free".to_string(),
+                "claude-opus-5".to_string(),
+            ],
+            enabled: Some(false),
+        },
+    )
+    .expect("disable zen_free provider");
+    let _zen_keyed = key_providers::save(
+        &db,
+        secrets.as_ref(),
+        KeyProviderInput {
+            id: None,
+            name: "OpenCode Zen Key W5".to_string(),
+            website: Some(origin.clone()),
+            base_url: format!("{origin}/zen/v1"),
+            api_format: ApiFormat::OpencodeZen,
+            auth_field: AuthField::AuthToken,
+            api_key: Some("oc_test_1".to_string()),
+            models: vec![
+                "deepseek-v4-flash-free".to_string(),
+                "claude-opus-5".to_string(),
+            ],
+            enabled: Some(true),
+        },
+    )
+    .expect("save opencode-zen keyed provider");
+
+    let zen_key_res = client
+        .post(format!("{gw_base}/v1/chat/completions"))
+        .bearer_auth(&acl_sub.key)
+        .json(&json!({
+            "model": "opencode-zen/deepseek-v4-flash-free",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "ping zen key" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zen_key_res.status(), 200);
+    let zen_key_sse = zen_key_res.text().await.unwrap();
+    assert!(zen_key_sse.contains("Zen Key"), "{zen_key_sse}");
+    assert_eq!(state.zen_chat_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *state.zen_auth_headers.lock().unwrap(),
+        vec!["Bearer public".to_string(), "Bearer oc_test_1".to_string()]
+    );
+
+    // 4. Sub-Key allowed_models (["*-free", "qwen3-*"]) 过滤 /v1/models 并拦截 claude-opus-5。
+    let models_json: Value = client
+        .get(format!("{gw_base}/v1/models"))
+        .bearer_auth(&acl_sub.key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = models_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&"bailian-coding/qwen3-coder-plus"),
+        "expected qwen3-coder-plus in filtered /v1/models: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"opencode-zen/deepseek-v4-flash-free"),
+        "expected deepseek-v4-flash-free in filtered /v1/models: {ids:?}"
+    );
+    assert!(
+        !ids.iter().any(|id| id.contains("claude-opus-5")),
+        "claude-opus-5 must be filtered out: {ids:?}"
+    );
+
+    for denied_model in ["bailian-coding/claude-opus-5", "opencode-zen/claude-opus-5"] {
+        let denied = client
+            .post(format!("{gw_base}/v1/chat/completions"))
+            .bearer_auth(&acl_sub.key)
+            .json(&json!({
+                "model": denied_model,
+                "messages": [{ "role": "user", "content": "blocked" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 403, "{denied_model}");
+        let body = denied.text().await.unwrap();
+        assert!(
+            body.contains("sub-key is not allowed to access model"),
+            "{body}"
+        );
+    }
+
+    // 4b. 验证 client home-route 裸模型名按 qualify(ch.id, id) 放行（ATK-03 P1/P2）。
+    let home_models: Value = client
+        .get(format!("{gw_base}/client/claude/v1/models"))
+        .bearer_auth(&home_scoped_sub.key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let home_ids: Vec<&str> = home_models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(
+        home_ids.contains(&"qwen3-coder-plus"),
+        "expected bare qwen3-coder-plus under bailian-coding/* whitelist: {home_ids:?}"
+    );
+    let home_chat = client
+        .post(format!("{gw_base}/client/claude/v1/chat/completions"))
+        .bearer_auth(&home_scoped_sub.key)
+        .json(&json!({
+            "model": "qwen3-coder-plus",
+            "messages": [{ "role": "user", "content": "bare home route" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(home_chat.status(), 200);
+
+    // 5. daily_quota_micros 在当日消费达上限后立即 402 拦停，并在跨 UTC 午夜后恢复。
+    let daily_ok = client
+        .post(format!("{gw_base}/v1/chat/completions"))
+        .bearer_auth(&daily_sub.key)
+        .json(&json!({
+            "model": "bailian-coding/qwen3-coder-plus",
+            "messages": [{ "role": "user", "content": "spend daily cap" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(daily_ok.status(), 200);
+    let daily_view = sk_store.get(&daily_sub.sub_key.id).unwrap();
+    assert_eq!(daily_view.used_micros, 1_000);
+    assert_eq!(daily_view.daily_used_micros, 1_000);
+
+    let daily_blocked = client
+        .post(format!("{gw_base}/v1/chat/completions"))
+        .bearer_auth(&daily_sub.key)
+        .json(&json!({
+            "model": "bailian-coding/qwen3-coder-plus",
+            "messages": [{ "role": "user", "content": "over daily cap" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(daily_blocked.status(), 402);
+    let daily_err = daily_blocked.text().await.unwrap();
+    assert!(
+        daily_err.contains("sub-key daily quota exceeded"),
+        "{daily_err}"
+    );
+    let daily_rt = sk_store
+        .keyring()
+        .read()
+        .unwrap()
+        .sub_key_by_id(&daily_sub.sub_key.id)
+        .unwrap();
+    let next_day_ms = (utc_day(ledger::now_ms()) + 1) * 86_400_000 + 1_000;
+    assert_eq!(daily_rt.current_daily_used(next_day_ms), 0);
+    assert!(daily_rt.check_quota_at(next_day_ms).is_ok());
+
+    // 6. POST /v1/rerank、二进制安全 multipart POST /v1/audio/transcriptions 与 POST /v1/audio/speech。
+    let rerank_res = client
+        .post(format!("{gw_base}/v1/rerank"))
+        .bearer_auth(&rerank_only.key)
+        .json(&json!({
+            "model": "local-mm/bge-reranker-v2-m3",
+            "query": "aetherhub",
+            "documents": ["aetherhub gateway", "unrelated"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rerank_res.status(), 200);
+    let rerank_json: Value = rerank_res.json().await.unwrap();
+    assert_eq!(rerank_json["model"], "bge-reranker-v2-m3");
+    assert_eq!(rerank_json["results"][0]["index"], 0);
+    assert_eq!(state.rerank_hits.load(Ordering::SeqCst), 1);
+
+    let mut stt_body = Vec::new();
+    stt_body.extend_from_slice(
+        b"--w5bnd\r\nContent-Disposition: form-data; name=\"model\"; filename*=UTF-8''decoy.wav\r\nContent-Type: audio/mpeg\r\n\r\n",
+    );
+    stt_body.extend_from_slice(STT_BIN_MARKER);
+    stt_body.extend_from_slice(
+        b"\r\n--w5bnd\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nlocal-mm/whisper-1\r\n--w5bnd--\r\n",
+    );
+    let stt_res = client
+        .post(format!("{gw_base}/v1/audio/transcriptions"))
+        .bearer_auth("tok_w5_master")
+        .header("content-type", "multipart/form-data; boundary=w5bnd")
+        .body(stt_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stt_res.status(), 200);
+    let stt_json: Value = stt_res.json().await.unwrap();
+    assert_eq!(stt_json["text"], "wave5 audio");
+    assert_eq!(state.stt_hits.load(Ordering::SeqCst), 1);
+
+    let tts_res = client
+        .post(format!("{gw_base}/v1/audio/speech"))
+        .bearer_auth("tok_w5_master")
+        .json(&json!({
+            "model": "local-mm/tts-1",
+            "input": "hello wave5",
+            "voice": "alloy"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tts_res.status(), 200);
+    assert_eq!(
+        tts_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("audio/mpeg")
+    );
+    assert_eq!(tts_res.bytes().await.unwrap().as_ref(), TTS_AUDIO_BYTES);
+    assert_eq!(state.tts_hits.load(Ordering::SeqCst), 1);
+
+    // 7. *rerank* 裸通配不得误放行显示名含 rerank 的供应商下的 whisper-1（ATK-04 P2）。
+    let _rerank_hub = key_providers::save(
+        &db,
+        secrets.as_ref(),
+        KeyProviderInput {
+            id: None,
+            name: "rerank-hub".to_string(),
+            website: None,
+            base_url: format!("{origin}/mm/v1"),
+            api_format: ApiFormat::OpenaiChat,
+            auth_field: AuthField::AuthToken,
+            api_key: Some("tok_test_rh".to_string()),
+            models: vec!["whisper-1".to_string()],
+            enabled: Some(true),
+        },
+    )
+    .expect("save rerank-hub provider");
+    let spoof_denied = client
+        .post(format!("{gw_base}/v1/audio/transcriptions"))
+        .bearer_auth(&rerank_only.key)
+        .header("content-type", "multipart/form-data; boundary=w5bnd")
+        .body(b"--w5bnd\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nrerank-hub/whisper-1\r\n--w5bnd--\r\n".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_denied.status(), 403);
+    assert_eq!(state.stt_hits.load(Ordering::SeqCst), 1);
+
+    let entries = log.recent(40);
+    assert!(entries.iter().any(|e| e.dialect == "rerank" && e.ok));
+    assert!(entries.iter().any(|e| e.dialect == "audio_stt" && e.ok));
+    assert!(entries.iter().any(|e| e.dialect == "audio_tts" && e.ok));
+    assert!(entries
+        .iter()
+        .any(|e| e.dialect == "audio_stt" && e.status == 403));
+    let log_dump = serde_json::to_string(&entries).unwrap();
+    assert!(!log_dump.contains(&acl_sub.key));
+    assert!(!log_dump.contains(&daily_sub.key));
+    assert!(!log_dump.contains(&home_scoped_sub.key));
+    assert!(!log_dump.contains(&rerank_only.key));
+
+    let mock_errors = state.assertions.lock().unwrap();
+    assert!(
+        mock_errors.is_empty(),
+        "Wave-5 mock assertions failed: {mock_errors:?}"
+    );
+}

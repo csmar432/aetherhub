@@ -32,6 +32,8 @@ const DAILY_QUOTA_PLATFORMS = new Set([
   "kimicode",
   "qwen-code",
   "iflow",
+  "bailian-coding",
+  "opencode-zen",
 ]);
 
 function isActiveWebviewStatus(status?: string | null): boolean {

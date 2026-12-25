@@ -506,12 +506,17 @@ pub fn run() {
             commands::accounts::accounts_launch_isolated,
             commands::accounts::accounts_probe_health,
             commands::accounts::accounts_export_dump,
-            // 本地备份（~/.roviix）
+            // 本地备份（~/.aetherhub）
             commands::backup::backup_list,
             commands::backup::backup_create,
             commands::backup::backup_restore,
             commands::backup::backup_remove,
             commands::backup::backup_reveal,
+            commands::backup::backup_export_vault,
+            commands::backup::backup_import_vault,
+            commands::backup::backup_pick_vault_file,
+            commands::backup::backup_pick_vault_open,
+            commands::backup::backup_pick_vault_save,
             // CRSR 补丁（原生 Agent 面板走 crsr_ API Key）
             commands::crsr::crsr_status,
             commands::crsr::crsr_install,
@@ -713,6 +718,7 @@ pub fn run() {
             // 供应商出口形态切换与内置号池原生登录（WorkBuddy/Trae + Loomy + 商汤小浣熊）
             providers_commands::provider_set_client_surface,
             providers_commands::provider_client_surfaces,
+            providers_commands::provider_opencode_zen_enable_free,
             providers_commands::loomy_sms_send,
             providers_commands::loomy_sms_verify,
             providers_commands::loomy_wechat_qr_start,

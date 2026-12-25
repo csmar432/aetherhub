@@ -19,8 +19,9 @@
 use crate::state::AppState;
 use aetherhub_core::AppError;
 use aetherhub_gateway::provider::{
-    self, catpaw, codearts, doubao, iflow, kimicode, loomy, quwork, qwen_code, raccoon, trae,
-    workbuddy, WORKBUDDY_DEFAULT_BASE_URL_CN, WORKBUDDY_DEFAULT_BASE_URL_INTL,
+    self, bailian_coding, catpaw, codearts, doubao, iflow, kimicode, loomy, opencode_zen, quwork,
+    qwen_code, raccoon, trae, workbuddy, WORKBUDDY_DEFAULT_BASE_URL_CN,
+    WORKBUDDY_DEFAULT_BASE_URL_INTL,
 };
 use aetherhub_gateway::UpstreamKind;
 use aetherhub_store::activity;
@@ -346,6 +347,10 @@ fn normalize_platform(raw: &str) -> String {
         "kimi-code" => "kimicode".to_string(),
         "qwencode" | "qwen_code" => "qwen-code".to_string(),
         "iflow-cli" | "iflow_cli" | "xinliu" => "iflow".to_string(),
+        "opencode_zen" | "opencodezen" | "zen" => "opencode-zen".to_string(),
+        "bailian_coding" | "bailian-coding-plan" | "dashscope-coding" => {
+            "bailian-coding".to_string()
+        }
         "amazon_quick" => "amazon-quick".to_string(),
         other => other.to_string(),
     }
@@ -426,6 +431,19 @@ fn resolve_platform_spec(
             mode: LoginMode::CookieCapture,
             start_url: iflow::WEBSITE_URL.into(),
             title: "心流 iFlow 官方隔离登录（登录后自动捕获 BXAuth / API Key 入池）".into(),
+            init_script: Some(LOCALSTORAGE_SENTINEL_SCRIPT),
+        }),
+        "opencode-zen" => Ok(PlatformLaunchSpec {
+            mode: LoginMode::CookieCapture,
+            start_url: opencode_zen::WEBSITE_URL.into(),
+            title: "OpenCode Zen 官方隔离登录（自动捕获 oc_sk_ 密钥或会话令牌）".into(),
+            init_script: Some(LOCALSTORAGE_SENTINEL_SCRIPT),
+        }),
+        "bailian-coding" => Ok(PlatformLaunchSpec {
+            mode: LoginMode::CookieCapture,
+            start_url: bailian_coding::WEBSITE_URL.into(),
+            title: "阿里云百炼 Coding Plan 隔离控制台（检测到 sk-sp- 自动入池，或登录后复制粘贴）"
+                .into(),
             init_script: Some(LOCALSTORAGE_SENTINEL_SCRIPT),
         }),
         "workbuddy" => {
@@ -619,6 +637,9 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
     if (kl.indexOf('bxauth') !== -1 || kl.indexOf('bx_auth') !== -1) {
       return looksUseful(s, 12);
     }
+    if (s.startsWith('oc_sk_') || s.startsWith('sk-sp-')) {
+      return looksUseful(s, 10);
+    }
     if ((kl === 'apikey' || kl === 'api_key') && s.startsWith('sk-')) {
       return looksUseful(s, 16);
     }
@@ -645,7 +666,7 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
         var kl = k.toLowerCase();
         if (kl === 'cookie') {
           if (looksUsefulCookie(v)) return true;
-        } else if (nestedAuthKeys.indexOf(k) !== -1 || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1 || kl.indexOf('bxauth') !== -1 || kl.indexOf('bx_auth') !== -1) {
+        } else if (nestedAuthKeys.indexOf(k) !== -1 || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1 || kl.indexOf('bxauth') !== -1 || kl.indexOf('bx_auth') !== -1 || v.trim().startsWith('oc_sk_') || v.trim().startsWith('sk-sp-')) {
           if (looksUsefulForKey(k, v)) return true;
         }
       } else if (v && typeof v === 'object') {
@@ -671,7 +692,9 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
         var kl = k.toLowerCase();
         var isExact = exactTokenKeys.indexOf(k) !== -1;
         var isCompanion = !!companionIdentityKeys[kl];
-        var isAuthishKey = isExact || isCompanion || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('auth') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('session') !== -1 || kl.indexOf('user') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1;
+        var vt = v.trim();
+        var hasKnownKeyPrefix = vt.length < 32768 && (vt.indexOf('oc_sk_') !== -1 || vt.indexOf('sk-sp-') !== -1);
+        var isAuthishKey = isExact || isCompanion || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('auth') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('session') !== -1 || kl.indexOf('user') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1 || hasKnownKeyPrefix;
         if (!isAuthishKey) continue;
         var trimmed = v.trim();
         var matchedAuth = false;
@@ -689,7 +712,7 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
             }
           } catch (_) {}
         } else {
-          var isStrictTokenKey = isExact || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1 || kl.indexOf('bxauth') !== -1 || kl.indexOf('bx_auth') !== -1;
+          var isStrictTokenKey = isExact || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1 || kl.indexOf('bxauth') !== -1 || kl.indexOf('bx_auth') !== -1 || trimmed.startsWith('oc_sk_') || trimmed.startsWith('sk-sp-');
           if ((isStrictTokenKey && looksUsefulForKey(k, trimmed)) || isJwt(trimmed)) {
             found[k] = trimmed;
             hit = true;
@@ -1290,6 +1313,50 @@ fn extract_iflow_from_cookie_pairs(pairs: &[(String, String)]) -> Option<String>
     Some(Value::Object(obj).to_string())
 }
 
+fn extract_opencode_zen_from_cookie_pairs(pairs: &[(String, String)]) -> Option<String> {
+    let oc_key = pairs.iter().find_map(|(_, v)| {
+        let s = v.trim();
+        (s.starts_with("oc_sk_") && s.len() >= 10 && !s.chars().any(char::is_whitespace))
+            .then_some(s)
+    });
+    let session_tok = if oc_key.is_none() {
+        find_cookie_ci(
+            pairs,
+            &[
+                "session",
+                "sessionToken",
+                "session_token",
+                "auth_token",
+                "access_token",
+                "accessToken",
+            ],
+        )
+        .filter(|s| s.len() >= 16 && !s.chars().any(char::is_whitespace))
+    } else {
+        None
+    };
+    let key = oc_key.or(session_tok)?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("api_key".into(), Value::String(key.to_string()));
+    if let Some(email) = find_cookie_ci(pairs, &["email", "user_email", "userEmail"]) {
+        obj.insert("email".into(), Value::String(email.to_string()));
+    }
+    Some(Value::Object(obj).to_string())
+}
+
+fn extract_bailian_coding_from_cookie_pairs(pairs: &[(String, String)]) -> Option<String> {
+    let key = pairs.iter().find_map(|(_, v)| {
+        let s = v.trim();
+        (bailian_coding::is_coding_plan_key(s) && s.len() >= 10).then_some(s)
+    })?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("api_key".into(), Value::String(key.to_string()));
+    if let Some(email) = find_cookie_ci(pairs, &["email", "user_email", "userEmail"]) {
+        obj.insert("email".into(), Value::String(email.to_string()));
+    }
+    Some(Value::Object(obj).to_string())
+}
+
 fn extract_from_cookies_for_platform(
     platform: &str,
     cookies: &[tauri::webview::Cookie<'static>],
@@ -1350,6 +1417,14 @@ fn extract_from_cookies_for_platform(
         "iflow" => {
             let pairs = collect_domain_cookies(cookies, &["iflow.cn"]);
             extract_iflow_from_cookie_pairs(&pairs)
+        }
+        "opencode-zen" => {
+            let pairs = collect_domain_cookies(cookies, &["opencode.ai"]);
+            extract_opencode_zen_from_cookie_pairs(&pairs)
+        }
+        "bailian-coding" => {
+            let pairs = collect_domain_cookies(cookies, &["aliyun.com", "dashscope.aliyuncs.com"]);
+            extract_bailian_coding_from_cookie_pairs(&pairs)
         }
         "workbuddy" => {
             let pairs = collect_domain_cookies(
@@ -1430,6 +1505,29 @@ fn find_json_single_key_recursive(v: &Value, wanted: &str) -> Option<String> {
         Value::Array(items) => items
             .iter()
             .find_map(|item| find_json_single_key_recursive(item, wanted)),
+        _ => None,
+    }
+}
+
+fn find_json_string_with_prefix_recursive(
+    v: &Value,
+    prefix: &str,
+    min_len: usize,
+) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (trimmed.starts_with(prefix)
+                && trimmed.len() >= min_len
+                && !trimmed.chars().any(char::is_whitespace))
+            .then(|| trimmed.to_string())
+        }
+        Value::Object(map) => map
+            .values()
+            .find_map(|child| find_json_string_with_prefix_recursive(child, prefix, min_len)),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_json_string_with_prefix_recursive(item, prefix, min_len)),
         _ => None,
     }
 }
@@ -1618,6 +1716,54 @@ fn extract_from_sentinel_payload(platform: &str, raw_json: &str) -> Option<Strin
             }
             Some(Value::Object(obj).to_string())
         }
+        "opencode-zen" => {
+            let oc_key = find_json_string_with_prefix_recursive(storage, "oc_sk_", 10);
+            let fallback_tok = if oc_key.is_none() {
+                find_json_string_recursive(
+                    storage,
+                    &[
+                        "api_key",
+                        "apiKey",
+                        "session",
+                        "sessionToken",
+                        "session_token",
+                        "access_token",
+                        "accessToken",
+                        "auth_token",
+                        "token",
+                    ],
+                )
+                .filter(|s| s.len() >= 16 && !s.chars().any(char::is_whitespace))
+            } else {
+                None
+            };
+            let key = oc_key.or(fallback_tok)?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("api_key".into(), Value::String(key));
+            if let Some(email) = find_json_string_recursive(storage, &["email"]) {
+                obj.insert("email".into(), Value::String(email));
+            }
+            if let Some(label) =
+                find_json_string_recursive(storage, &["label", "user_name", "userName", "username"])
+            {
+                obj.insert("label".into(), Value::String(label));
+            }
+            Some(Value::Object(obj).to_string())
+        }
+        "bailian-coding" => {
+            let key = find_json_string_with_prefix_recursive(storage, "sk-sp-", 10)?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("api_key".into(), Value::String(key));
+            if let Some(email) = find_json_string_recursive(storage, &["email"]) {
+                obj.insert("email".into(), Value::String(email));
+            }
+            if let Some(label) =
+                find_json_string_recursive(storage, &["label", "user_name", "userName", "username"])
+            {
+                obj.insert("label".into(), Value::String(label));
+            }
+            Some(Value::Object(obj).to_string())
+        }
         "workbuddy" => {
             let at =
                 find_json_string_recursive(storage, &["accessToken", "access_token", "token"])?;
@@ -1781,7 +1927,14 @@ async fn verify_captured_credential_liveness(
 ) -> Result<(), String> {
     if !matches!(
         platform,
-        "catpaw" | "raccoon" | "loomy" | "quwork" | "workbuddy" | "iflow"
+        "catpaw"
+            | "raccoon"
+            | "loomy"
+            | "quwork"
+            | "workbuddy"
+            | "iflow"
+            | "opencode-zen"
+            | "bailian-coding"
     ) {
         return Ok(());
     }
@@ -1820,6 +1973,24 @@ async fn verify_captured_credential_liveness(
             let creds = iflow::IflowCredentials::parse(payload);
             if creds.api_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
                 return Err("尚未检测到有效的 iFlow API Key，等待完成换票校验".into());
+            }
+        }
+        "opencode-zen" => {
+            let creds = opencode_zen::OpencodeZenCredentials::parse(payload);
+            if creds.api_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
+                return Err("尚未检测到有效的 OpenCode Zen 密钥或会话令牌，等待完成登录".into());
+            }
+        }
+        "bailian-coding" => {
+            let creds = bailian_coding::BailianCodingCredentials::parse(payload);
+            if !creds
+                .api_key
+                .as_deref()
+                .is_some_and(bailian_coding::is_coding_plan_key)
+            {
+                return Err(
+                    "尚未检测到有效的百炼 Coding Plan sk-sp- 密钥，等待页面显示或手动复制".into(),
+                );
             }
         }
         _ => {}
@@ -1902,6 +2073,33 @@ async fn verify_captured_credential_liveness(
             );
             let mut r = client.get(url);
             for (k, v) in iflow::request_headers(&creds, "webview-iflow") {
+                r = r.header(k, v);
+            }
+            r
+        }
+        "opencode-zen" => {
+            let creds = opencode_zen::OpencodeZenCredentials::parse(payload);
+            let url = key_providers::endpoint(
+                opencode_zen::DEFAULT_BASE_URL,
+                ApiFormat::OpencodeZen,
+                Endpoint::Models,
+            );
+            let mut r = client.get(url);
+            for (k, v) in opencode_zen::request_headers(&creds, "webview-opencode-zen") {
+                r = r.header(k, v);
+            }
+            r
+        }
+        "bailian-coding" => {
+            let creds = bailian_coding::BailianCodingCredentials::parse(payload);
+            let base = if is_intl_realm(realm) {
+                bailian_coding::DEFAULT_BASE_URL_INTL
+            } else {
+                bailian_coding::DEFAULT_BASE_URL_CN
+            };
+            let url = key_providers::endpoint(base, ApiFormat::BailianCoding, Endpoint::Models);
+            let mut r = client.get(url);
+            for (k, v) in bailian_coding::request_headers(&creds, "webview-bailian-coding") {
                 r = r.header(k, v);
             }
             r
@@ -2040,6 +2238,11 @@ fn extract_platform_identity(platform: &str, payload: &str, base_url: &str) -> O
             codearts::extract_account_identity(payload).map(|id| format!("codearts:{id}"))
         }
         "iflow" => iflow::extract_account_identity(payload).map(|id| format!("iflow:{id}")),
+        "opencode-zen" => {
+            opencode_zen::extract_account_identity(payload).map(|id| format!("opencode-zen:{id}"))
+        }
+        "bailian-coding" => bailian_coding::extract_account_identity(payload)
+            .map(|id| format!("bailian-coding:{id}")),
         "qwen-code" => {
             qwen_code::extract_account_identity(payload).map(|id| format!("qwen-code:{id}"))
         }
@@ -2681,6 +2884,53 @@ async fn save_captured_credential(
                 iflow::DEFAULT_BASE_URL,
                 iflow::WEBSITE_URL,
                 iflow::DEFAULT_MODELS,
+                parsed.to_stored_json(),
+            )
+        }
+        "opencode-zen" => {
+            let parsed = opencode_zen::OpencodeZenCredentials::parse(payload);
+            if parsed
+                .api_key
+                .as_deref()
+                .is_none_or(|k| k.trim().is_empty())
+            {
+                return Err("未提取到有效的 OpenCode Zen oc_sk_ 密钥或会话令牌".into());
+            }
+            (
+                ApiFormat::OpencodeZen,
+                opencode_zen::LOCAL_PROVIDER_NAME,
+                opencode_zen::DEFAULT_BASE_URL,
+                opencode_zen::WEBSITE_URL,
+                opencode_zen::DEFAULT_MODELS,
+                parsed.to_stored_secret(),
+            )
+        }
+        "bailian-coding" => {
+            let mut parsed = bailian_coding::BailianCodingCredentials::parse(payload);
+            if !parsed
+                .api_key
+                .as_deref()
+                .is_some_and(bailian_coding::is_coding_plan_key)
+            {
+                return Err("未提取到有效的阿里云百炼 Coding Plan sk-sp- 密钥".into());
+            }
+            let (region, base) = if intl {
+                ("intl", bailian_coding::DEFAULT_BASE_URL_INTL)
+            } else {
+                ("cn", bailian_coding::DEFAULT_BASE_URL_CN)
+            };
+            if parsed.region.is_none() {
+                parsed.region = Some(region.to_string());
+            }
+            if parsed.base_url.is_none() {
+                parsed.base_url = Some(base.to_string());
+            }
+            (
+                ApiFormat::BailianCoding,
+                bailian_coding::LOCAL_PROVIDER_NAME,
+                base,
+                bailian_coding::WEBSITE_URL,
+                bailian_coding::DEFAULT_MODELS,
                 parsed.to_stored_json(),
             )
         }
@@ -3347,6 +3597,14 @@ pub async fn webview_login_start(
         },
         (LoginMode::CookieCapture, _) if platform == "quwork" => {
             "已打开微服 QuWork 独立无痕窗口（推荐优先使用「一键同步本机 QuWork 桌面端」以获取完整凭证）；完成网页登录后将自动捕获并入库。"
+                .into()
+        }
+        (LoginMode::CookieCapture, _) if platform == "opencode-zen" => {
+            "已打开 OpenCode Zen 独立无痕登录窗口（登录后自动捕获 oc_sk_ 密钥或会话令牌，也可在面板一键启用免费公共池）。"
+                .into()
+        }
+        (LoginMode::CookieCapture, _) if platform == "bailian-coding" => {
+            "已打开阿里云百炼 Coding Plan 隔离控制台（检测到 sk-sp- 密钥将自动入池，否则请登录后复制粘贴）。"
                 .into()
         }
         (LoginMode::CookieCapture, _) => {
@@ -5066,5 +5324,87 @@ mod tests {
             resolve_device_oauth_poll_node("qwen-code", "sess-test-1", Some("__auto__"), true),
             None
         );
+    }
+
+    #[test]
+    fn opencode_zen_and_bailian_coding_specs_and_capture_work() {
+        let make_req = |platform: &str| WebviewLoginStartRequest {
+            platform: platform.into(),
+            account_name: None,
+            realm: Some("cn".into()),
+            client_surface: None,
+            proxy_node_id: None,
+            auto_pin_machine_id: None,
+            authorize_url: None,
+            oauth_session_id: None,
+        };
+
+        assert_eq!(normalize_platform("opencode_zen"), "opencode-zen");
+        assert_eq!(normalize_platform("zen"), "opencode-zen");
+        assert_eq!(normalize_platform("bailian_coding"), "bailian-coding");
+        assert_eq!(normalize_platform("dashscope-coding"), "bailian-coding");
+        assert_eq!(normalize_platform("bailian"), "bailian");
+
+        let zen_spec = resolve_platform_spec(&make_req("opencode-zen"), "opencode-zen").unwrap();
+        assert_eq!(zen_spec.mode, LoginMode::CookieCapture);
+        assert_eq!(zen_spec.start_url, "https://opencode.ai/zen");
+        assert!(zen_spec.init_script.is_some());
+
+        let bl_spec = resolve_platform_spec(&make_req("bailian-coding"), "bailian-coding").unwrap();
+        assert_eq!(bl_spec.mode, LoginMode::CookieCapture);
+        assert_eq!(bl_spec.start_url, "https://bailian.console.aliyun.com");
+        assert!(bl_spec.init_script.is_some());
+
+        let zen_cookie =
+            extract_opencode_zen_from_cookie_pairs(&[("api_key".into(), "oc_sk_test1".into())])
+                .expect("capture oc_sk_ cookie");
+        assert_eq!(
+            opencode_zen::OpencodeZenCredentials::parse(&zen_cookie)
+                .api_key
+                .as_deref(),
+            Some("oc_sk_test1")
+        );
+
+        let zen_sentinel = serde_json::json!({
+            "storage": { "zen": { "key": "oc_sk_test2" } }
+        })
+        .to_string();
+        let zen_extracted =
+            extract_from_sentinel_payload("opencode-zen", &zen_sentinel).expect("oc_sk_ sentinel");
+        assert_eq!(
+            opencode_zen::OpencodeZenCredentials::parse(&zen_extracted)
+                .api_key
+                .as_deref(),
+            Some("oc_sk_test2")
+        );
+
+        let bl_cookie_non_sp =
+            extract_bailian_coding_from_cookie_pairs(&[("api_key".into(), "sk-regular-1".into())]);
+        assert!(bl_cookie_non_sp.is_none());
+
+        let bl_cookie =
+            extract_bailian_coding_from_cookie_pairs(&[("key".into(), "sk-sp-test1".into())])
+                .expect("capture sk-sp- cookie");
+        assert_eq!(
+            bailian_coding::BailianCodingCredentials::parse(&bl_cookie)
+                .api_key
+                .as_deref(),
+            Some("sk-sp-test1")
+        );
+
+        let bl_sentinel = serde_json::json!({
+            "storage": { "cfg": { "codingKey": "sk-sp-test2" } }
+        })
+        .to_string();
+        let bl_extracted =
+            extract_from_sentinel_payload("bailian-coding", &bl_sentinel).expect("sk-sp- sentinel");
+        assert_eq!(
+            bailian_coding::BailianCodingCredentials::parse(&bl_extracted)
+                .api_key
+                .as_deref(),
+            Some("sk-sp-test2")
+        );
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("oc_sk_"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("sk-sp-"));
     }
 }

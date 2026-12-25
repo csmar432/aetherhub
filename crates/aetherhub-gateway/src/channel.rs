@@ -65,6 +65,10 @@ pub const AMAZON_QUICK: ChannelId = "amazon-quick";
 pub const QWEN_CODE: ChannelId = "qwen-code";
 /// 心流 iFlow CLI 独立号池通道（`iflow/`）。
 pub const IFLOW: ChannelId = "iflow";
+/// 阿里云百炼 Coding Plan 独立号池通道（`bailian-coding/`）。
+pub const BAILIAN_CODING: ChannelId = "bailian-coding";
+/// OpenCode Zen 独立号池通道（`opencode-zen/`）。
+pub const OPENCODE_ZEN: ChannelId = "opencode-zen";
 pub const KIRO: ChannelId = "kiro";
 pub const ZCODE: ChannelId = "zcode";
 pub const QODER: ChannelId = "qoder";
@@ -101,6 +105,8 @@ pub fn parse_id(id: &str) -> Option<ChannelId> {
         "amazon-quick" | "amazon_quick" | "aws-quick" | "quickwork" | "quick" => Some(AMAZON_QUICK),
         "qwen-code" | "qwen_code" | "qwencode" => Some(QWEN_CODE),
         "iflow" | "iflow-cli" | "xinliu" => Some(IFLOW),
+        "bailian-coding" | "bailian_coding" | "dashscope-coding" => Some(BAILIAN_CODING),
+        "opencode-zen" | "opencode_zen" | "zen" => Some(OPENCODE_ZEN),
         "kiro" => Some(KIRO),
         "zcode" | "glm" => Some(ZCODE),
         "qoder" | "qoder-cn" => Some(QODER),
@@ -114,7 +120,7 @@ pub fn parse_id(id: &str) -> Option<ChannelId> {
 }
 
 /// 设置里能填的通道 id，给报错用。
-pub const KNOWN_IDS: &str = "cursor / chatgpt / grokbot / workbuddy / doubao / loomy / quwork / raccoon / kimicode / codearts / trae / catpaw / amazon-quick / qwen-code / iflow / kiro / zcode / qoder / claude / antigravity / provider / mesh";
+pub const KNOWN_IDS: &str = "cursor / chatgpt / grokbot / workbuddy / doubao / loomy / quwork / raccoon / kimicode / codearts / trae / catpaw / amazon-quick / qwen-code / iflow / bailian-coding / opencode-zen / kiro / zcode / qoder / claude / antigravity / provider / mesh";
 
 /// 目录 / 接入用的主键：`{通道}/{模型}`。已经带了本通道前缀的原样返回，避免叠两层。
 pub fn qualify(channel: &str, model: &str) -> String {
@@ -1073,5 +1079,23 @@ mod tests {
         }
         assert!(KNOWN_IDS.contains("qwen-code"));
         assert!(KNOWN_IDS.contains("iflow"));
+    }
+
+    #[test]
+    fn parse_id_recognizes_bailian_coding_and_opencode_zen_aliases() {
+        for raw in [
+            "bailian-coding",
+            "bailian_coding",
+            "dashscope-coding",
+            "BAILIAN-CODING",
+        ] {
+            assert_eq!(parse_id(raw), Some(BAILIAN_CODING));
+        }
+        assert_eq!(parse_id("bailian"), None);
+        for raw in ["opencode-zen", "opencode_zen", "zen", "OPENCODE-ZEN"] {
+            assert_eq!(parse_id(raw), Some(OPENCODE_ZEN));
+        }
+        assert!(KNOWN_IDS.contains("bailian-coding"));
+        assert!(KNOWN_IDS.contains("opencode-zen"));
     }
 }

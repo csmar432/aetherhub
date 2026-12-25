@@ -75,6 +75,8 @@ const KNOWN_IDS: readonly string[] = [
   "catpaw",
   "qwen-code",
   "iflow",
+  "bailian-coding",
+  "opencode-zen",
 ];
 
 /**
@@ -127,6 +129,12 @@ const PREFIX_ALIASES: Record<string, LocalChannelId> = {
   iflow: "iflow",
   "iflow-cli": "iflow",
   xinliu: "iflow",
+  "bailian-coding": "bailian-coding",
+  bailian_coding: "bailian-coding",
+  "dashscope-coding": "bailian-coding",
+  "opencode-zen": "opencode-zen",
+  opencode_zen: "opencode-zen",
+  zen: "opencode-zen",
   mesh: "mesh",
   p2p: "mesh",
 };

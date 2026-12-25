@@ -86,7 +86,9 @@ pub fn dialect_of(format: ApiFormat) -> Dialect {
         | ApiFormat::Catpaw
         | ApiFormat::AmazonQuick
         | ApiFormat::QwenCode
-        | ApiFormat::Iflow => Dialect::OpenAiChat,
+        | ApiFormat::Iflow
+        | ApiFormat::BailianCoding
+        | ApiFormat::OpencodeZen => Dialect::OpenAiChat,
         ApiFormat::OpenaiResponses => Dialect::OpenAiResponses,
     }
 }
@@ -1376,6 +1378,54 @@ async fn send_shared(
                 }
                 r
             }
+            ApiFormat::BailianCoding => {
+                let scope_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
+                let creds = super::bailian_coding::BailianCodingCredentials::parse(&target.api_key);
+                let eff_base =
+                    super::bailian_coding::effective_base_url(&creds, Some(&target.base_url));
+                let eff_url = key_providers::endpoint(&eff_base, target.format, Endpoint::Chat);
+                let bc_headers = super::bailian_coding::request_headers(&creds, scope_key);
+                let has_auth = bc_headers
+                    .iter()
+                    .any(|(bk, _)| bk.eq_ignore_ascii_case("authorization"));
+                let mut r = http.post(&eff_url).json(body);
+                for (k, v) in headers {
+                    if !bc_headers.iter().any(|(bk, _)| bk.eq_ignore_ascii_case(k)) {
+                        r = r.header(k.as_str(), v.as_str());
+                    }
+                }
+                for (k, v) in bc_headers {
+                    r = r.header(k, v);
+                }
+                if !has_auth {
+                    r = r.bearer_auth(&target.api_key);
+                }
+                r
+            }
+            ApiFormat::OpencodeZen => {
+                let scope_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
+                let creds = super::opencode_zen::OpencodeZenCredentials::parse(&target.api_key);
+                let eff_base =
+                    super::opencode_zen::effective_base_url(&creds, Some(&target.base_url));
+                let eff_url = key_providers::endpoint(&eff_base, target.format, Endpoint::Chat);
+                let oz_headers = super::opencode_zen::request_headers(&creds, scope_key);
+                let has_auth = oz_headers
+                    .iter()
+                    .any(|(ok, _)| ok.eq_ignore_ascii_case("authorization"));
+                let mut r = http.post(&eff_url).json(body);
+                for (k, v) in headers {
+                    if !oz_headers.iter().any(|(ok, _)| ok.eq_ignore_ascii_case(k)) {
+                        r = r.header(k.as_str(), v.as_str());
+                    }
+                }
+                for (k, v) in oz_headers {
+                    r = r.header(k, v);
+                }
+                if !has_auth {
+                    r = r.bearer_auth(&target.api_key);
+                }
+                r
+            }
             _ => {
                 let mut r = http.post(url).json(body);
                 for (k, v) in headers {
@@ -1793,7 +1843,9 @@ async fn send_claude(
             | ApiFormat::Catpaw
             | ApiFormat::AmazonQuick
             | ApiFormat::QwenCode
-            | ApiFormat::Iflow,
+            | ApiFormat::Iflow
+            | ApiFormat::BailianCoding
+            | ApiFormat::OpencodeZen,
             _,
         ) => {
             headers.push(("authorization".into(), format!("Bearer {}", target.api_key)));
@@ -1849,7 +1901,9 @@ fn apply_auth_reqwest(req: reqwest::RequestBuilder, target: &Target) -> reqwest:
             | ApiFormat::Catpaw
             | ApiFormat::AmazonQuick
             | ApiFormat::QwenCode
-            | ApiFormat::Iflow,
+            | ApiFormat::Iflow
+            | ApiFormat::BailianCoding
+            | ApiFormat::OpencodeZen,
             _,
         ) => req.bearer_auth(&target.api_key),
     }
@@ -2122,7 +2176,9 @@ fn encode(target: &Target, request: &ChatRequest) -> Value {
         | ApiFormat::Catpaw
         | ApiFormat::AmazonQuick
         | ApiFormat::QwenCode
-        | ApiFormat::Iflow => encode_chat(target, request),
+        | ApiFormat::Iflow
+        | ApiFormat::BailianCoding
+        | ApiFormat::OpencodeZen => encode_chat(target, request),
         ApiFormat::Anthropic => encode_anthropic(target, request),
         ApiFormat::OpenaiResponses => encode_responses(target, request),
         ApiFormat::Doubao => encode_doubao(target, request),
@@ -2981,7 +3037,9 @@ fn apply_piece(
         | ApiFormat::Catpaw
         | ApiFormat::AmazonQuick
         | ApiFormat::QwenCode
-        | ApiFormat::Iflow => apply_chat(v, acc, on_delta),
+        | ApiFormat::Iflow
+        | ApiFormat::BailianCoding
+        | ApiFormat::OpencodeZen => apply_chat(v, acc, on_delta),
         ApiFormat::Anthropic => apply_anthropic(event, v, acc, on_delta),
         ApiFormat::OpenaiResponses => apply_responses(event, v, acc, on_delta),
         ApiFormat::Doubao => apply_doubao(event, v, acc, on_delta),

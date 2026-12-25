@@ -569,7 +569,37 @@ CREATE INDEX gateway_requests_at_ok ON gateway_requests(at_ms DESC, ok);
 CREATE INDEX gateway_requests_subkey_at ON gateway_requests(sub_key_id, at_ms DESC);
 "#,
         ),
+        // v28：把网关子密钥的模型白名单与每日自动重置额度列正式纳入迁移，
+        // 避免 pre-v0.14.0 快照在 `Db::restore_from` 迁移到最新后因缺列失败；
+        // 按 PRAGMA table_info 幂等补齐，兼容此前已由运行时 ensure_columns 补过列的 v27 库。
+        M::up_with_hook("", ensure_sub_key_columns_v28),
     ])
+}
+
+fn ensure_sub_key_columns_v28(tx: &Transaction<'_>) -> rusqlite_migration::HookResult {
+    let existing: Vec<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(gateway_sub_keys)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if existing.is_empty() {
+        return Ok(());
+    }
+    const COLS: &[(&str, &str)] = &[
+        ("allowed_models", "TEXT"),
+        ("daily_quota_micros", "INTEGER"),
+        ("daily_used_micros", "INTEGER NOT NULL DEFAULT 0"),
+        ("daily_day_utc", "INTEGER NOT NULL DEFAULT 0"),
+    ];
+    for (name, ty) in COLS {
+        if !existing.iter().any(|col| col.eq_ignore_ascii_case(name)) {
+            tx.execute(
+                &format!("ALTER TABLE gateway_sub_keys ADD COLUMN {name} {ty}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// 还原时**不**灌回去的表：`machine_original` 是这台真机的原始机器码，一份从别的机器
@@ -1194,6 +1224,66 @@ mod tests {
             .unwrap();
         assert_eq!(source, "local", "老备份里的 synced 在迁移时归为 local");
         assert_eq!(n, 0, "老备份里没有设置，当前的设置要被清掉");
+    }
+
+    #[test]
+    fn v27_sub_key_ext_columns_migrate_idempotently_to_v28() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_without = dir.path().join("nexus-v27-plain.db");
+        {
+            let mut c = Connection::open(&snap_without).unwrap();
+            migrations().to_version(&mut c, 27).unwrap();
+            c.execute(
+                "INSERT INTO gateway_sub_keys
+                 (id, label, key_hash, key_hint, secret_ref, period_anchor_ms, created_at, updated_at)
+                 VALUES ('sk1', 'k', 'h1', 'hint', 'subkey/sk1', 0, 't', 't')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(dir.path().join("nexus.db")).unwrap();
+        db.restore_from(&snap_without).unwrap();
+        let (allowed, daily_used): (Option<String>, i64) = db
+            .with(|c| {
+                c.query_row(
+                    "SELECT allowed_models, daily_used_micros FROM gateway_sub_keys WHERE id = 'sk1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(allowed, None);
+        assert_eq!(daily_used, 0);
+
+        let snap_with = dir.path().join("nexus-v27-preadded.db");
+        {
+            let mut c = Connection::open(&snap_with).unwrap();
+            migrations().to_version(&mut c, 27).unwrap();
+            c.execute_batch(
+                "ALTER TABLE gateway_sub_keys ADD COLUMN allowed_models TEXT;
+                 ALTER TABLE gateway_sub_keys ADD COLUMN daily_quota_micros INTEGER;
+                 ALTER TABLE gateway_sub_keys ADD COLUMN daily_used_micros INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE gateway_sub_keys ADD COLUMN daily_day_utc INTEGER NOT NULL DEFAULT 0;",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO gateway_sub_keys
+                 (id, label, key_hash, key_hint, secret_ref, period_anchor_ms, created_at, updated_at, allowed_models, daily_used_micros)
+                 VALUES ('sk2', 'k2', 'h2', 'hint2', 'subkey/sk2', 0, 't', 't', '[\"gpt-*\"]', 42)",
+                [],
+            )
+            .unwrap();
+            migrations().to_latest(&mut c).unwrap();
+            let (allowed, daily_used): (Option<String>, i64) = c
+                .query_row(
+                    "SELECT allowed_models, daily_used_micros FROM gateway_sub_keys WHERE id = 'sk2'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(allowed.as_deref(), Some("[\"gpt-*\"]"));
+            assert_eq!(daily_used, 42);
+        }
     }
 
     #[test]

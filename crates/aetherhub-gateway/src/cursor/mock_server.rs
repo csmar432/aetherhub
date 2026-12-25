@@ -94,6 +94,27 @@ pub async fn handle_inference_stream_for(
                 ),
             );
         }
+        let resolved_qualified = crate::channel::qualify(route.channel.id, &route.base_model);
+        let bare_model = route
+            .base_model
+            .rsplit_once('/')
+            .map(|(_, r)| r)
+            .unwrap_or(route.base_model.as_str())
+            .trim();
+        let allowed = sk.allows_model(bare_model)
+            || sk.allows_scoped_model(&resolved_qualified)
+            || sk.allows_scoped_model(&route.base_model)
+            || sk.allows_scoped_model(&chat_req.model)
+            || sk.allows_scoped_model(&requested_model);
+        if !allowed {
+            return connect_error_response(
+                "permission_denied",
+                &format!(
+                    "sub-key is not allowed to access model `{}`",
+                    chat_req.model
+                ),
+            );
+        }
     }
     if let Some(reason) = route.channel.gate.unavailable_reason() {
         return connect_error_response("unavailable", reason);

@@ -1008,20 +1008,41 @@ mod tests {
         assert_eq!(after_import.len(), 3);
     }
 
-    fn spawn_one_shot_http(status_line: &'static str, body: &'static str) -> String {
+    fn read_http_headers_and_reply(stream: &mut std::net::TcpStream, resp: &[u8]) {
         use std::io::{Read, Write};
+        // 切回阻塞模式并先读完请求头，优雅半关闭并排空对端 FIN，避免 Windows Winsock 在丢弃未读缓冲时发 TCP RST。
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut buf = [0u8; 4096];
+        let mut total = 0;
+        while total < buf.len() {
+            match stream.read(&mut buf[total..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total += n;
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = stream.write_all(resp);
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut drain = [0u8; 256];
+        while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+    }
+
+    fn spawn_one_shot_http(status_line: &'static str, body: &'static str) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
                 let resp = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
+                read_http_headers_and_reply(&mut stream, resp.as_bytes());
             }
         });
         format!("http://{addr}")
@@ -1201,11 +1222,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let _server = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 if let Ok((mut stream, _)) = listener.accept() {
                     hits_clone.fetch_add(1, Ordering::SeqCst);
-                    let _ = std::io::Write::write_all(
+                    read_http_headers_and_reply(
                         &mut stream,
                         b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized",
                     );

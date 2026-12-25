@@ -1664,7 +1664,8 @@ impl GatewayService {
 
     /// 通道视角的快照：谁在队里、能不能接、报哪些模型。
     /// 包含全部用户建通道 + 所有已导入账号的内置独立号池（WorkBuddy / 豆包 / Amazon Quick / Trae /
-    /// Loomy / QuWork / 商汤小浣熊 / CodeArts / Kimi Code / CatPaw 等），保证概览页与账号卡片实时一致。
+    /// Loomy / QuWork / 商汤小浣熊 / CodeArts / Kimi Code / CatPaw / Qwen Code / iFlow /
+    /// 百炼 Coding Plan / OpenCode Zen 等），保证概览页与账号卡片实时一致。
     fn channel_snapshots(&self) -> Vec<ChannelSnapshot> {
         let reg = self.view();
         let mut seen_ids = std::collections::HashSet::new();
@@ -2950,7 +2951,7 @@ impl GatewayService {
             });
         }
 
-        // 3. 内置独立格式号池（全部 13 个内置号池统一由 BUILTIN_POOL_SPECS 驱动，用 key_providers.enabled 控制参战）
+        // 3. 内置独立格式号池（全部 15 个内置号池统一由 BUILTIN_POOL_SPECS 驱动，用 key_providers.enabled 控制参战）
         let all_providers = aetherhub_store::key_providers::list(&self.db).unwrap_or_default();
         for spec in provider::BUILTIN_POOL_SPECS {
             let plat = spec.id;
@@ -4342,6 +4343,8 @@ async fn refresh_all_catalogs_with(
                 | ApiFormat::Catpaw
                 | ApiFormat::QwenCode
                 | ApiFormat::Iflow
+                | ApiFormat::BailianCoding
+                | ApiFormat::OpencodeZen
                 | ApiFormat::Copilot
         ) {
             continue;

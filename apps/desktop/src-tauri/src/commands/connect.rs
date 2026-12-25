@@ -23,10 +23,10 @@ use std::time::{Duration, Instant};
 use tauri::State;
 
 fn layout(state: &AppState) -> Layout {
-    Layout::new(state.home_dir.clone(), state.client_backups_dir.clone())
+    Layout::discover(state.home_dir.clone(), state.client_backups_dir.clone())
 }
 
-const TOOLS: [Tool; 8] = [
+const TOOLS: [Tool; 11] = [
     Tool::ClaudeCode,
     Tool::Codex,
     Tool::OpenCode,
@@ -35,12 +35,15 @@ const TOOLS: [Tool; 8] = [
     Tool::Dsh,
     Tool::Gemini,
     Tool::QwenCode,
+    Tool::Droid,
+    Tool::Aider,
+    Tool::Goose,
 ];
 
 fn tool_of(id: &str) -> Result<Tool> {
     Tool::parse(id).ok_or_else(|| {
         AppError::invalid(format!("「{id}」没有可以直接写的配置文件。"))
-            .with_hint("只有 Claude Code、Codex、OpenCode、Grok CLI、Pi、DeepSeek Harness、Gemini CLI、Qwen Code 有配置文件；其余工具照配置抄进设置面板即可。")
+            .with_hint("只有 Claude Code、Codex、OpenCode、Grok CLI、Pi、DeepSeek Harness、Gemini CLI、Qwen Code、Factory Droid、Aider、Goose 有配置文件；其余工具照配置抄进设置面板即可。")
     })
 }
 
@@ -407,11 +410,11 @@ pub async fn connect_test(
             .unwrap_or_default(),
     };
     let (url, body) = match tool {
-        Tool::ClaudeCode => (
+        Tool::ClaudeCode | Tool::Droid => (
             format!("{root}/messages"),
             json!({ "model": requested, "max_tokens": 256, "messages": [{ "role": "user", "content": prompt }] }),
         ),
-        Tool::OpenCode | Tool::Pi | Tool::Dsh | Tool::QwenCode => (
+        Tool::OpenCode | Tool::Pi | Tool::Dsh | Tool::QwenCode | Tool::Aider | Tool::Goose => (
             format!("{root}/chat/completions"),
             json!({ "model": requested, "max_tokens": 256, "messages": [{ "role": "user", "content": prompt }] }),
         ),
@@ -577,10 +580,19 @@ mod tests {
         assert_eq!(tool_of("codex").unwrap(), Tool::Codex);
         assert_eq!(tool_of("gemini").unwrap(), Tool::Gemini);
         assert_eq!(tool_of("qwencode").unwrap(), Tool::QwenCode);
+        assert_eq!(tool_of("droid").unwrap(), Tool::Droid);
+        assert_eq!(tool_of("aider").unwrap(), Tool::Aider);
+        assert_eq!(tool_of("goose").unwrap(), Tool::Goose);
         assert!(TOOLS.contains(&Tool::Gemini));
         assert!(TOOLS.contains(&Tool::QwenCode));
+        assert!(TOOLS.contains(&Tool::Droid));
+        assert!(TOOLS.contains(&Tool::Aider));
+        assert!(TOOLS.contains(&Tool::Goose));
         assert!(err.hint.as_deref().unwrap().contains("Gemini CLI"));
         assert!(err.hint.as_deref().unwrap().contains("Qwen Code"));
+        assert!(err.hint.as_deref().unwrap().contains("Factory Droid"));
+        assert!(err.hint.as_deref().unwrap().contains("Aider"));
+        assert!(err.hint.as_deref().unwrap().contains("Goose"));
     }
 
     #[test]
@@ -601,6 +613,12 @@ mod tests {
             "http://127.0.0.1:8787/client/qwencode/v1",
             Tool::QwenCode
         ));
+        assert!(is_scoped("http://127.0.0.1:8787/client/droid", Tool::Droid));
+        assert!(is_scoped(
+            "http://127.0.0.1:8787/client/aider/v1",
+            Tool::Aider
+        ));
+        assert!(is_scoped("http://127.0.0.1:8787/client/goose", Tool::Goose));
         assert!(!is_scoped("http://127.0.0.1:8787/v1", Tool::Codex));
         assert!(!is_scoped(
             "http://127.0.0.1:8787/client/claude",

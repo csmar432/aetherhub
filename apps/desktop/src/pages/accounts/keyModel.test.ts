@@ -32,10 +32,16 @@ describe("provider model lists", () => {
 
   it("labels formats, their paths and where the key goes", () => {
     expect(formatLabel("openai_chat")).toBe("OpenAI Chat");
+    expect(formatLabel("bailian_coding")).toBe("百炼 Coding Plan");
+    expect(formatLabel("opencode_zen")).toBe("OpenCode Zen");
     expect(formatPath("anthropic")).toBe("/v1/messages");
     expect(formatPath("openai_responses")).toBe("/responses");
+    expect(formatPath("bailian_coding")).toBe("/v1/chat/completions");
+    expect(formatPath("opencode_zen")).toBe("/zen/v1/chat/completions");
     expect(authHeaderLabel("anthropic", "api_key")).toBe("x-api-key");
     expect(authHeaderLabel("anthropic", "auth_token")).toBe("Authorization: Bearer");
+    expect(authHeaderLabel("bailian_coding", "auth_token")).toBe("Bearer (sk-sp-* + Coding UA)");
+    expect(authHeaderLabel("opencode_zen", "auth_token")).toBe("Bearer (oc_sk_* / public)");
     // OpenAI 兼容的两种只认 Bearer：表单里存着的 authField 对它们不起作用。
     expect(authHeaderLabel("openai_chat", "api_key")).toBe("Authorization: Bearer");
   });

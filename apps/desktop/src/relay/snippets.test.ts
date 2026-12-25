@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 import type { LocalChannel } from "../gateway/channels";
 import {
+  aiderConfigYaml,
   CLAUDE_ALIASES,
   claudeSettings,
   clientEndpoint,
@@ -11,10 +12,14 @@ import {
   roleModel,
   clineFields,
   codexToml,
+  continueYaml,
+  droidSettingsJson,
   endpointOf,
   envLines,
   geminiEnv,
   geminiSettingsJson,
+  gooseConfigYaml,
+  gooseEnv,
   grokToml,
   KEY_PLACEHOLDER,
   opencodeJson,
@@ -289,6 +294,114 @@ describe("SDK snippets", () => {
       '$env:OPENAI_API_KEY = "sk_test_123"',
       '$env:OPENAI_MODEL = "qwen3-coder-plus"',
     ]);
+  });
+
+  it("generates Droid, Aider, Goose, and Continue snippets and envLines", () => {
+    expect(toolMeta("droid").configRel).toBe(".factory/settings.json");
+    expect(toolMeta("aider").configRel).toBe(".aider.conf.yml");
+    expect(toolMeta("goose").configRel).toBe(".config/goose/config.yaml");
+
+    expect(JSON.parse(droidSettingsJson(LOCAL, "tok_test_1", "claude/claude-sonnet-5"))).toEqual({
+      customModels: [
+        {
+          displayName: "AetherHub (claude-sonnet-5)",
+          model: "claude-sonnet-5",
+          baseUrl: "http://127.0.0.1:8787/client/droid",
+          apiKey: "tok_test_1",
+          provider: "anthropic",
+          maxOutputTokens: 65536,
+        },
+      ],
+    });
+
+    expect(aiderConfigYaml(LOCAL, "tok_test_1", "bailian-coding/qwen3-coder-plus")).toBe(
+      [
+        "model: openai/qwen3-coder-plus",
+        'openai-api-base: "http://127.0.0.1:8787/client/aider/v1"',
+        "openai-api-key: tok_test_1",
+      ].join("\n"),
+    );
+
+    expect(gooseConfigYaml(LOCAL, "opencode-zen/deepseek-v4-flash-free")).toBe(
+      [
+        "GOOSE_PROVIDER: openai",
+        "GOOSE_MODEL: deepseek-v4-flash-free",
+        'OPENAI_HOST: "http://127.0.0.1:8787/client/goose"',
+        "OPENAI_BASE_PATH: v1/chat/completions",
+      ].join("\n"),
+    );
+    expect(gooseEnv("tok_test_1")).toBe("OPENAI_API_KEY=tok_test_1");
+
+    const cont = continueYaml(LOCAL, "oc_test_1", "opencode-zen/deepseek-v4-flash-free");
+    expect(cont).toContain("name: AetherHub");
+    expect(cont).toContain("provider: openai");
+    expect(cont).toContain("model: opencode-zen/deepseek-v4-flash-free");
+    expect(cont).toContain('apiBase: "http://127.0.0.1:8787/v1"');
+    expect(cont).toContain("apiKey: oc_test_1");
+
+    expect(envLines("droid", LOCAL, "tok_test_1", "claude-sonnet-5", "macos")).toEqual([
+      "export ANTHROPIC_BASE_URL='http://127.0.0.1:8787/client/droid'",
+      "export ANTHROPIC_API_KEY='tok_test_1'",
+      "export ANTHROPIC_MODEL='claude-sonnet-5'",
+    ]);
+    expect(envLines("aider", LOCAL, "tok_test_1", "qwen3-coder-plus", "macos")).toEqual([
+      "export OPENAI_API_BASE='http://127.0.0.1:8787/client/aider/v1'",
+      "export OPENAI_API_KEY='tok_test_1'",
+    ]);
+    expect(envLines("goose", LOCAL, "tok_test_1", "deepseek-v4-flash-free", "macos")).toEqual([
+      "export GOOSE_PROVIDER='openai'",
+      "export GOOSE_MODEL='deepseek-v4-flash-free'",
+      "export OPENAI_HOST='http://127.0.0.1:8787/client/goose'",
+      "export OPENAI_API_KEY='tok_test_1'",
+    ]);
+  });
+
+  it("handles Windows paths/envLines, prefix normalization, and YAML quoting for Droid/Aider/Goose/Continue", () => {
+    expect(toolWhere(toolMeta("droid"), "windows")).toBe("%USERPROFILE%\\.factory\\settings.json");
+    expect(toolWhere(toolMeta("aider"), "windows")).toBe("%USERPROFILE%\\.aider.conf.yml");
+    expect(toolWhere(toolMeta("goose"), "windows")).toBe("%USERPROFILE%\\.config\\goose\\config.yaml");
+
+    expect(envLines("droid", LOCAL, "sk-sp-test1", "claude-sonnet-5", "windows")).toEqual([
+      '$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8787/client/droid"',
+      '$env:ANTHROPIC_API_KEY = "sk-sp-test1"',
+      '$env:ANTHROPIC_MODEL = "claude-sonnet-5"',
+    ]);
+    expect(envLines("aider", LOCAL, "sk-sp-test1", "qwen3-coder-plus", "windows")).toEqual([
+      '$env:OPENAI_API_BASE = "http://127.0.0.1:8787/client/aider/v1"',
+      '$env:OPENAI_API_KEY = "sk-sp-test1"',
+    ]);
+    expect(envLines("goose", LOCAL, "oc_test_1", "deepseek-v4-flash-free", "windows")).toEqual([
+      '$env:GOOSE_PROVIDER = "openai"',
+      '$env:GOOSE_MODEL = "deepseek-v4-flash-free"',
+      '$env:OPENAI_HOST = "http://127.0.0.1:8787/client/goose"',
+      '$env:OPENAI_API_KEY = "oc_test_1"',
+    ]);
+
+    // Already-scoped endpoints must not double up `/client/<tool>`.
+    expect(JSON.parse(droidSettingsJson(clientEndpoint(LOCAL, "droid"), "tok_test_1", "claude-sonnet-5")).customModels[0].baseUrl).toBe(
+      "http://127.0.0.1:8787/client/droid",
+    );
+    expect(gooseConfigYaml(clientEndpoint(LOCAL, "goose"), "opencode-zen/deepseek-v4-flash-free")).toContain(
+      'OPENAI_HOST: "http://127.0.0.1:8787/client/goose"',
+    );
+
+    // Aider avoids double `openai/openai/` and safely quotes YAML-special values.
+    expect(aiderConfigYaml(LOCAL, "tok:1 #comment", "openai/gpt-5.4")).toBe(
+      [
+        "model: openai/gpt-5.4",
+        'openai-api-base: "http://127.0.0.1:8787/client/aider/v1"',
+        'openai-api-key: "tok:1 #comment"',
+      ].join("\n"),
+    );
+
+    // Continue preserves channel prefix, quotes special chars, and falls back to `auto`.
+    const bailianCont = continueYaml(LOCAL, "sk-sp:test #1", "bailian-coding/qwen3-coder-plus");
+    expect(bailianCont).toContain("model: bailian-coding/qwen3-coder-plus");
+    expect(bailianCont).toContain('name: "AetherHub (bailian-coding/qwen3-coder-plus)"');
+    expect(bailianCont).toContain('apiKey: "sk-sp:test #1"');
+    const blankCont = continueYaml(CLOUD, "oc_test_1", "   ");
+    expect(blankCont).toContain("model: auto");
+    expect(blankCont).toContain('apiBase: "https://relay.example.com/v1"');
   });
 });
 

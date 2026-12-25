@@ -218,10 +218,23 @@ fn vendor_of(id: &str) -> (&'static str, &'static str) {
         ("google", "Google")
     } else if id.starts_with("grok-") {
         ("xai", "xAI")
-    } else if id.starts_with("qwen") || matches!(id, "coder-model" | "vision-model") {
+    } else if id.starts_with("qwen")
+        || id.starts_with("bailian")
+        || matches!(id, "coder-model" | "vision-model")
+    {
         ("alibaba", "阿里")
     } else if id.starts_with("iflow") {
         ("iflow", "心流")
+    } else if id.starts_with("kimi-") {
+        ("moonshot", "月之暗面")
+    } else if id.starts_with("glm-") {
+        ("zhipu", "智谱")
+    } else if id.starts_with("MiniMax") || id.starts_with("minimax") {
+        ("minimax", "MiniMax")
+    } else if id.starts_with("deepseek-") {
+        ("deepseek", "DeepSeek")
+    } else if id.starts_with("opencode") || id == "big-pickle" {
+        ("opencode", "OpenCode")
     } else {
         ("cursor", "Cursor")
     }
@@ -745,5 +758,12 @@ mod tests {
         assert_eq!(vendor_of("coder-model"), ("alibaba", "阿里"));
         assert_eq!(vendor_of("vision-model"), ("alibaba", "阿里"));
         assert_eq!(vendor_of("iflow-rome-30ba3b"), ("iflow", "心流"));
+        assert_eq!(vendor_of("bailian-coding"), ("alibaba", "阿里"));
+        assert_eq!(vendor_of("kimi-k2.5"), ("moonshot", "月之暗面"));
+        assert_eq!(vendor_of("glm-5"), ("zhipu", "智谱"));
+        assert_eq!(vendor_of("MiniMax-M2.5"), ("minimax", "MiniMax"));
+        assert_eq!(vendor_of("deepseek-v3.2"), ("deepseek", "DeepSeek"));
+        assert_eq!(vendor_of("big-pickle"), ("opencode", "OpenCode"));
+        assert_eq!(vendor_of("opencode-zen"), ("opencode", "OpenCode"));
     }
 }

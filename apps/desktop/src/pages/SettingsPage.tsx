@@ -121,8 +121,8 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
             tone="warn"
             title={
               status.cursor.dbPresent
-                ? "Cursor / Grok Build 的登录态格式与预期不符，切号已降级为只读"
-                : "没找到 Cursor 或 Grok Build，切号已降级为只读"
+                ? "Cursor 的登录态格式与预期不符，切号已降级为只读"
+                : "没找到 Cursor，切号已降级为只读"
             }
             hint={status.cursor.blockedReason ?? undefined}
             action={
@@ -396,8 +396,8 @@ function AdvancedTab({ status, busy, isServer, onSave }: { status: AppStatus; bu
           <div className="opts">
             <PathOpt
               icon="folder"
-              title="Cursor / Grok Build 数据目录"
-              desc="登录态所在（兼容新版 Grok Build），切号读写它"
+              title="Cursor 数据目录"
+              desc="登录态所在，切号读写它"
               saved={status.cursorUserDir}
               busy={busy}
               folder
@@ -412,8 +412,8 @@ function AdvancedTab({ status, busy, isServer, onSave }: { status: AppStatus; bu
             />
             <PathOpt
               icon="box"
-              title="Cursor / Grok Build 安装目录"
-              desc="程序本体（自动识别 Grok Build 与旧版 Cursor），启动与补丁要它"
+              title="Cursor 安装目录"
+              desc="程序本体，启动与补丁要它"
               saved={status.cursorAppDirSetting || status.cursorAppDir || ""}
               placeholder="留空则自动探测"
               busy={busy}
@@ -422,7 +422,7 @@ function AdvancedTab({ status, busy, isServer, onSave }: { status: AppStatus; bu
                 status.cursorAppDir ? (
                   <Health tone="ok">{status.cursorVersion ? `已找到 · ${status.cursorVersion}` : "已找到"}</Health>
                 ) : status.cursorAppDirSetting.trim() ? (
-                  <Health tone="warn">这个目录里没有 Cursor / Grok Build</Health>
+                  <Health tone="warn">这个目录里没有 Cursor</Health>
                 ) : (
                   <Health tone="warn">未检测到</Health>
                 )
@@ -433,7 +433,7 @@ function AdvancedTab({ status, busy, isServer, onSave }: { status: AppStatus; bu
         </Sect>
       )}
 
-      <LocalBackups />
+      <LocalBackups isServer={isServer} />
     </>
   );
 }
@@ -892,7 +892,15 @@ function AboutTab({ status, writable, isServer }: { status: AppStatus; writable:
               className="btn btn-sm btn-icon btn-soft tip-end"
               data-tip="打开 GitHub 仓库"
               aria-label="打开 GitHub 仓库"
-              onClick={() => void openUrl(REPO_URL)}
+              onClick={() => {
+                if (isServer) {
+                  window.open(REPO_URL, "_blank", "noopener,noreferrer");
+                  return;
+                }
+                openUrl(REPO_URL).catch((err) => {
+                  toast.error("打不开仓库链接", { detail: err });
+                });
+              }}
             >
               <Icon name="external" size={13} />
             </button>

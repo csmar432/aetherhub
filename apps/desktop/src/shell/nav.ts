@@ -31,7 +31,7 @@ export type AccountPlatform = "cursor" | "chatgpt" | "kiro" | "zcode" | "qoder" 
 /** Cursor 平台下的账号级二级子页签（仅选中 Cursor 时出现）。 */
 export type CursorSubTab = "library" | "switcher" | "grokbot" | "panel";
 
-/** 供应商平台下的品牌快捷直达分类（12 大内置协议号池 + API 渠道预设）。 */
+/** 供应商平台下的品牌快捷直达分类（14 大内置协议号池 + API 渠道预设）。 */
 export type ProviderCategory =
   | "amazon-quick"
   | "trae"
@@ -45,13 +45,27 @@ export type ProviderCategory =
   | "doubao"
   | "qwen-code"
   | "iflow"
+  | "bailian-coding"
+  | "opencode-zen"
   | "presets";
 
 /** 接入页的一级模块页签：本地客户端 / 模型分配 / 聚合号池 / 通道与分发。 */
 export type ConnectTab = "clients" | "routing" | "pool" | "channels";
 
 /** 能一键写配置的客户端。接入页按它选中哪一个。 */
-export type ClientId = "cursor" | "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "gemini" | "qwencode";
+export type ClientId =
+  | "cursor"
+  | "claude"
+  | "codex"
+  | "opencode"
+  | "grok"
+  | "pi"
+  | "dsh"
+  | "gemini"
+  | "qwencode"
+  | "droid"
+  | "aider"
+  | "goose";
 
 export type PlaygroundView = "chat" | "image" | "video" | "assets";
 
@@ -73,7 +87,7 @@ export interface Route {
   email?: string;
   /** 账号页平台（缺省为 cursor）。 */
   platform?: AccountPlatform;
-  /** 供应商页签下的品牌直达分类（`#accounts/provider?cat=amazon-quick|trae|loomy|quwork|raccoon|codearts|kimicode|catpaw|workbuddy|doubao|qwen-code|iflow|presets`）。 */
+  /** 供应商页签下的品牌直达分类（`#accounts/provider?cat=amazon-quick|trae|loomy|quwork|raccoon|codearts|kimicode|catpaw|workbuddy|doubao|qwen-code|iflow|bailian-coding|opencode-zen|presets`）。 */
   category?: ProviderCategory;
   /** Cursor 账号页二级子页签（`library` 缺省不写进 hash）。 */
   accountTab?: CursorSubTab;
@@ -157,7 +171,20 @@ export const ACCOUNT_PLATFORMS: AccountPlatformMeta[] = [
   { id: "provider", label: "供应商" },
 ];
 
-export const CLIENT_IDS: ClientId[] = ["cursor", "claude", "codex", "opencode", "grok", "pi", "dsh", "gemini", "qwencode"];
+export const CLIENT_IDS: ClientId[] = [
+  "cursor",
+  "claude",
+  "codex",
+  "opencode",
+  "grok",
+  "pi",
+  "dsh",
+  "gemini",
+  "qwencode",
+  "droid",
+  "aider",
+  "goose",
+];
 
 export interface SettingsTabMeta {
   id: SettingsTab;
@@ -192,6 +219,8 @@ const PROVIDER_CATS = new Set<string>([
   "doubao",
   "qwen-code",
   "iflow",
+  "bailian-coding",
+  "opencode-zen",
   "presets",
 ]);
 const MODE_IDS = new Set<string>(["native", "crsr"]);

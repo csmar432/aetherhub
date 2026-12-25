@@ -13,6 +13,7 @@
 //! 亲手声明的，所以裸名恰好对上某一家时走这里，其余照旧走默认通道。
 
 pub mod amazon_quick;
+pub mod bailian_coding;
 pub mod catpaw;
 pub mod codearts;
 pub mod common;
@@ -21,6 +22,7 @@ pub mod doubao;
 pub mod iflow;
 pub mod kimicode;
 pub mod loomy;
+pub mod opencode_zen;
 pub mod quwork;
 pub mod qwen_code;
 pub mod raccoon;
@@ -30,8 +32,9 @@ pub mod wire;
 pub mod workbuddy;
 
 use crate::channel::{
-    Capability, Channel, ChannelGate, AMAZON_QUICK, CATPAW, CODEARTS, COPILOT, DOUBAO, IFLOW,
-    KIMICODE, LOOMY, PROVIDER, QUWORK, QWEN_CODE, RACCOON, TRAE, WORKBUDDY,
+    Capability, Channel, ChannelGate, AMAZON_QUICK, BAILIAN_CODING, CATPAW, CODEARTS, COPILOT,
+    DOUBAO, IFLOW, KIMICODE, LOOMY, OPENCODE_ZEN, PROVIDER, QUWORK, QWEN_CODE, RACCOON, TRAE,
+    WORKBUDDY,
 };
 use crate::error::{UpstreamError, UpstreamKind};
 use crate::identity::DeviceIdentity;
@@ -51,7 +54,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-/// 统一号池保活守护进程返回结果（供所有 10 条内置号池渠道共用）。
+/// 统一号池保活守护进程返回结果（供所有 15 条内置号池渠道共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolKeepaliveOutcome {
     NotDue,
@@ -348,6 +351,8 @@ pub(crate) fn compiled_seed_models_for(
         ApiFormat::Kimicode => kimicode::SEED_MODELS,
         ApiFormat::QwenCode => qwen_code::DEFAULT_MODELS,
         ApiFormat::Iflow => iflow::DEFAULT_MODELS,
+        ApiFormat::BailianCoding => bailian_coding::DEFAULT_MODELS,
+        ApiFormat::OpencodeZen => opencode_zen::DEFAULT_MODELS,
         ApiFormat::Catpaw => catpaw::SEED_MODELS,
         ApiFormat::AmazonQuick => amazon_quick::SEED_MODELS,
         ApiFormat::Copilot => copilot::COPILOT_DEFAULT_MODELS,
@@ -1183,8 +1188,11 @@ pub const CATPAW_PREFIXES: &[&str] = &["catpaw/", "catdesk/", "maozhua/"];
 pub const AMAZON_QUICK_PREFIXES: &[&str] = &["amazon-quick/", "aws-quick/", "quickwork/", "quick/"];
 pub const QWEN_CODE_PREFIXES: &[&str] = &["qwen-code/", "qwen_code/", "qwencode/"];
 pub const IFLOW_PREFIXES: &[&str] = &["iflow/", "iflow-cli/", "xinliu/"];
+pub const BAILIAN_CODING_PREFIXES: &[&str] =
+    &["bailian-coding/", "bailian_coding/", "dashscope-coding/"];
+pub const OPENCODE_ZEN_PREFIXES: &[&str] = &["opencode-zen/", "opencode_zen/", "zen/"];
 
-/// 统一描述所有内置独立号池渠道的元信息（免除 11 份重复通道与池逻辑）。
+/// 统一描述所有内置独立号池渠道的元信息（免除 15 份重复通道与池逻辑）。
 #[derive(Debug, Clone, Copy)]
 pub struct BuiltinPoolSpec {
     pub id: &'static str,
@@ -1341,6 +1349,28 @@ pub const BUILTIN_POOL_SPECS: &[BuiltinPoolSpec] = &[
         default_base_url: iflow::DEFAULT_BASE_URL,
         website: iflow::WEBSITE_URL,
         default_models: iflow::DEFAULT_MODELS,
+    },
+    BuiltinPoolSpec {
+        id: BAILIAN_CODING,
+        label: "百炼 Coding Plan 号池",
+        short_label: "百炼 Coding Plan",
+        vendor: "bailian-coding",
+        format: ApiFormat::BailianCoding,
+        prefixes: BAILIAN_CODING_PREFIXES,
+        default_base_url: bailian_coding::DEFAULT_BASE_URL_CN,
+        website: bailian_coding::WEBSITE_URL,
+        default_models: bailian_coding::DEFAULT_MODELS,
+    },
+    BuiltinPoolSpec {
+        id: OPENCODE_ZEN,
+        label: "OpenCode Zen 号池",
+        short_label: "OpenCode Zen",
+        vendor: "opencode-zen",
+        format: ApiFormat::OpencodeZen,
+        prefixes: OPENCODE_ZEN_PREFIXES,
+        default_base_url: opencode_zen::DEFAULT_BASE_URL,
+        website: opencode_zen::WEBSITE_URL,
+        default_models: opencode_zen::DEFAULT_MODELS,
     },
 ];
 
@@ -1767,24 +1797,65 @@ pub fn batch_import_builtin_pool(
                                 || m.contains_key("llmToken")
                                 || m.contains_key("llm_token")
                         });
-                    let serialized =
-                        if let Some(norm) = serialize_qwen_or_iflow_creds(spec.format, &v, creds) {
-                            norm
-                        } else if preserve_quwork_full_json {
-                            serde_json::to_string(creds).unwrap_or_default()
-                        } else {
-                            creds
-                                .get("api_key")
-                                .or_else(|| creds.get("apiKey"))
+                    let serialized = if let Some(norm) =
+                        serialize_qwen_or_iflow_creds(spec.format, &v, creds)
+                    {
+                        norm
+                    } else if preserve_quwork_full_json {
+                        serde_json::to_string(creds).unwrap_or_default()
+                    } else if spec.format == ApiFormat::OpencodeZen {
+                        creds
+                            .get("api_key")
+                            .or_else(|| creds.get("apiKey"))
+                            .or_else(|| creds.get("key"))
+                            .or_else(|| creds.get("token"))
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_string()
+                    } else if spec.format == ApiFormat::BailianCoding {
+                        let mut parsed =
+                            bailian_coding::BailianCodingCredentials::parse(&v.to_string());
+                        if parsed.api_key.is_none() {
+                            parsed.api_key = creds
+                                .get("access_token")
+                                .or_else(|| creds.get("accessToken"))
+                                .or_else(|| v.get("access_token"))
+                                .or_else(|| v.get("accessToken"))
                                 .and_then(|x| x.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .or_else(|| serde_json::to_string(creds).ok())
-                                .unwrap_or_default()
-                        };
+                                .map(common::strip_bearer)
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && s.is_ascii()
+                                        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                                });
+                        }
+                        if parsed
+                            .api_key
+                            .as_deref()
+                            .is_none_or(|k| k.trim().is_empty())
+                        {
+                            String::new()
+                        } else {
+                            parsed.to_stored_json()
+                        }
+                    } else {
+                        creds
+                            .get("api_key")
+                            .or_else(|| creds.get("apiKey"))
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| serde_json::to_string(creds).ok())
+                            .unwrap_or_default()
+                    };
                     let item_kimi_base_url = if spec.format == ApiFormat::Kimicode {
                         kimicode::KimiCodeCredentials::parse(&v.to_string()).base_url
+                    } else if spec.format == ApiFormat::BailianCoding {
+                        let parsed =
+                            bailian_coding::BailianCodingCredentials::parse(&v.to_string());
+                        Some(bailian_coding::effective_base_url(&parsed, None))
                     } else {
                         None
                     };
@@ -1800,51 +1871,61 @@ pub fn batch_import_builtin_pool(
             }
             let name = resolve_pool_item_name(custom_name, used_names, spec.short_label);
             let explicit_base = base_url.map(str::trim).filter(|s| !s.is_empty());
-            let resolved_url = if spec.format == ApiFormat::Kimicode {
-                let cred_base = kimicode::KimiCodeCredentials::parse(&cred)
-                    .base_url
-                    .or(item_kimi_base_url);
-                let is_default_arg = explicit_base.is_none_or(|u| {
-                    u.trim_end_matches('/')
-                        .eq_ignore_ascii_case(spec.default_base_url.trim_end_matches('/'))
-                });
-                if is_default_arg {
-                    cred_base.unwrap_or_else(|| spec.default_base_url.to_string())
-                } else {
-                    explicit_base
-                        .map(str::to_string)
-                        .or(cred_base)
-                        .unwrap_or_else(|| spec.default_base_url.to_string())
-                }
-            } else {
-                explicit_base.map(str::to_string).unwrap_or_else(|| {
-                    if spec.format == ApiFormat::Trae {
-                        trae::TraeCredentials::parse(&cred)
-                            .map(|c| c.default_base_url().to_string())
-                            .unwrap_or_else(|_| spec.default_base_url.to_string())
-                    } else if spec.format == ApiFormat::AmazonQuick {
-                        amazon_quick::AmazonQuickCredentials::parse(
-                            &cred,
-                            Some(spec.default_base_url),
-                        )
-                        .map(|c| {
-                            format!(
-                                "https://{}",
-                                c.effective_ws_host(Some(spec.default_base_url))
-                            )
-                        })
-                        .unwrap_or_else(|_| spec.default_base_url.to_string())
-                    } else if spec.format == ApiFormat::QwenCode {
-                        let parsed = qwen_code::QwenCodeCredentials::parse(&cred);
-                        qwen_code::effective_base_url(&parsed, None)
-                    } else if spec.format == ApiFormat::Iflow {
-                        let parsed = iflow::IflowCredentials::parse(&cred);
-                        iflow::effective_base_url(&parsed, None)
+            let resolved_url =
+                if spec.format == ApiFormat::Kimicode || spec.format == ApiFormat::BailianCoding {
+                    let cred_base = if spec.format == ApiFormat::Kimicode {
+                        kimicode::KimiCodeCredentials::parse(&cred)
+                            .base_url
+                            .or(item_kimi_base_url)
                     } else {
-                        spec.default_base_url.to_string()
+                        let parsed = bailian_coding::BailianCodingCredentials::parse(&cred);
+                        item_kimi_base_url
+                            .or_else(|| Some(bailian_coding::effective_base_url(&parsed, None)))
+                    };
+                    let is_default_arg = explicit_base.is_none_or(|u| {
+                        u.trim_end_matches('/')
+                            .eq_ignore_ascii_case(spec.default_base_url.trim_end_matches('/'))
+                    });
+                    if is_default_arg {
+                        cred_base.unwrap_or_else(|| spec.default_base_url.to_string())
+                    } else {
+                        explicit_base
+                            .map(str::to_string)
+                            .or(cred_base)
+                            .unwrap_or_else(|| spec.default_base_url.to_string())
                     }
-                })
-            };
+                } else {
+                    explicit_base.map(str::to_string).unwrap_or_else(|| {
+                        if spec.format == ApiFormat::Trae {
+                            trae::TraeCredentials::parse(&cred)
+                                .map(|c| c.default_base_url().to_string())
+                                .unwrap_or_else(|_| spec.default_base_url.to_string())
+                        } else if spec.format == ApiFormat::AmazonQuick {
+                            amazon_quick::AmazonQuickCredentials::parse(
+                                &cred,
+                                Some(spec.default_base_url),
+                            )
+                            .map(|c| {
+                                format!(
+                                    "https://{}",
+                                    c.effective_ws_host(Some(spec.default_base_url))
+                                )
+                            })
+                            .unwrap_or_else(|_| spec.default_base_url.to_string())
+                        } else if spec.format == ApiFormat::QwenCode {
+                            let parsed = qwen_code::QwenCodeCredentials::parse(&cred);
+                            qwen_code::effective_base_url(&parsed, None)
+                        } else if spec.format == ApiFormat::Iflow {
+                            let parsed = iflow::IflowCredentials::parse(&cred);
+                            iflow::effective_base_url(&parsed, None)
+                        } else if spec.format == ApiFormat::OpencodeZen {
+                            let parsed = opencode_zen::OpencodeZenCredentials::parse(&cred);
+                            opencode_zen::effective_base_url(&parsed, None)
+                        } else {
+                            spec.default_base_url.to_string()
+                        }
+                    })
+                };
             let model_list: Vec<String> =
                 models.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| {
                     if spec.format == ApiFormat::Trae
@@ -2455,6 +2536,42 @@ pub fn batch_import_preset_provider(
             ApiFormat::OpenaiChat,
             &["step-3", "step-2-16k", "step-1o-turbo-vision"],
         ),
+        "together" => (
+            "Together AI",
+            "https://api.together.ai",
+            "https://api.together.xyz/v1",
+            ApiFormat::OpenaiChat,
+            &[
+                "deepseek-ai/DeepSeek-R1",
+                "Qwen/Qwen3-235B-A22B-fp8-tput",
+                "meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8",
+            ],
+        ),
+        "fireworks" => (
+            "Fireworks AI",
+            "https://fireworks.ai",
+            "https://api.fireworks.ai/inference/v1",
+            ApiFormat::OpenaiChat,
+            &[
+                "accounts/fireworks/models/deepseek-r1-0528",
+                "accounts/fireworks/models/qwen3-235b-a22b",
+                "accounts/fireworks/models/llama4-maverick-instruct-basic",
+            ],
+        ),
+        "perplexity" => (
+            "Perplexity Sonar",
+            "https://docs.perplexity.ai",
+            "https://api.perplexity.ai",
+            ApiFormat::OpenaiChat,
+            &["sonar-pro", "sonar-reasoning-pro", "sonar"],
+        ),
+        "hunyuan" => (
+            "腾讯混元",
+            "https://cloud.tencent.com/product/hunyuan",
+            "https://api.hunyuan.cloud.tencent.com/v1",
+            ApiFormat::OpenaiChat,
+            &["hunyuan-turbos-latest", "hunyuan-t1-latest", "hunyuan-pro"],
+        ),
         "lmstudio" => (
             "本地 LM Studio",
             "https://lmstudio.ai",
@@ -2582,6 +2699,8 @@ pub async fn probe_provider_models(
             ApiFormat::Kimicode => kimicode::DEFAULT_BASE_URL,
             ApiFormat::QwenCode => qwen_code::DEFAULT_BASE_URL,
             ApiFormat::Iflow => iflow::DEFAULT_BASE_URL,
+            ApiFormat::BailianCoding => bailian_coding::DEFAULT_BASE_URL_CN,
+            ApiFormat::OpencodeZen => opencode_zen::DEFAULT_BASE_URL,
             ApiFormat::Catpaw => catpaw::DEFAULT_BASE_URL,
             ApiFormat::Copilot => copilot::COPILOT_DEFAULT_API_BASE,
             _ => base_url,
@@ -3032,6 +3151,74 @@ pub async fn probe_provider_models(
             }
             return Err(AppError::upstream("iFlow 模型目录拉取失败。"));
         }
+        ApiFormat::BailianCoding => {
+            let scope_key = scope_opt.unwrap_or("bailian-coding");
+            let creds = bailian_coding::BailianCodingCredentials::parse(&key);
+            let eff_base = bailian_coding::effective_base_url(&creds, Some(&base));
+            let url = key_providers::endpoint(&eff_base, api_format, Endpoint::Models);
+            let extra = bailian_coding::request_headers(&creds, scope_key);
+            let has_auth = extra
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+            let mut req = http.get(&url).timeout(Duration::from_secs(30));
+            for (k, v) in extra {
+                req = req.header(k, v);
+            }
+            if !has_auth {
+                req = req.bearer_auth(&key);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| AppError::network(format!("连不上百炼 Coding Plan 模型目录：{e}")))?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                return Err(probe_upstream_error(status, &text));
+            }
+            let ids = parse_probe_model_ids(&text);
+            if ids.is_empty() {
+                return Ok(bailian_coding::DEFAULT_MODELS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect());
+            }
+            return Ok(ids);
+        }
+        ApiFormat::OpencodeZen => {
+            let scope_key = scope_opt.unwrap_or("opencode-zen");
+            let creds = opencode_zen::OpencodeZenCredentials::parse(&key);
+            let eff_base = opencode_zen::effective_base_url(&creds, Some(&base));
+            let url = key_providers::endpoint(&eff_base, api_format, Endpoint::Models);
+            let extra = opencode_zen::request_headers(&creds, scope_key);
+            let has_auth = extra
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+            let mut req = http.get(&url).timeout(Duration::from_secs(30));
+            for (k, v) in extra {
+                req = req.header(k, v);
+            }
+            if !has_auth {
+                req = req.bearer_auth(&key);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| AppError::network(format!("连不上 OpenCode Zen 模型目录：{e}")))?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                return Err(probe_upstream_error(status, &text));
+            }
+            let ids = parse_probe_model_ids(&text);
+            if ids.is_empty() {
+                return Ok(opencode_zen::DEFAULT_MODELS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect());
+            }
+            return Ok(ids);
+        }
         ApiFormat::Loomy => {
             let url = key_providers::endpoint(&base, api_format, Endpoint::Models);
             let mut req = http.get(&url).timeout(Duration::from_secs(30));
@@ -3213,7 +3400,7 @@ pub async fn sync_provider_models(
 
 /// 统一供应商/内置号池实时探活（返回 `(reply_text, model, duration_ms)`）：
 /// - 严格校验强隔离守卫并通过 `http_client_for_account` 走账号隔离代理；
-/// - 所有 11 条内置号池（WorkBuddy / 豆包 / Copilot / Loomy / QuWork / 小浣熊 / Kimi Code / CodeArts / Trae / CatPaw / Amazon Quick）
+/// - 所有 15 条内置号池（WorkBuddy / 豆包 / Copilot / Loomy / QuWork / 小浣熊 / Kimi Code / CodeArts / Trae / CatPaw / Amazon Quick / Qwen Code / iFlow / 百炼 Coding Plan / OpenCode Zen）
 ///   统一经由真实网关 `wire::execute` 探活，自动覆盖 `doubao::completion_url`、单飞刷新、原生协议与 `Set-Cookie` 吸收。
 pub async fn ping_provider_live(
     _db: &Db,
@@ -3697,6 +3884,10 @@ mod tests {
             "mistral",
             "infini",
             "stepfun",
+            "together",
+            "fireworks",
+            "perplexity",
+            "hunyuan",
             "lmstudio",
             "ollama",
             "ark-coding",
@@ -4400,5 +4591,51 @@ mod tests {
         assert!(
             serialize_qwen_or_iflow_creds(ApiFormat::Quwork, &iflow_full, &iflow_full).is_none()
         );
+    }
+
+    #[test]
+    fn batch_import_bailian_coding_preserves_intl_url_metadata_and_access_token() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db.clone());
+        let payload = r#"[
+            {"access_token":"sk-sp-test1","region":"intl","label":"intl-acc","email":"dev@example.com"},
+            {"env":{"ANTHROPIC_AUTH_TOKEN":"sk-sp-test2","ANTHROPIC_BASE_URL":"https://coding-intl.dashscope.aliyuncs.com/apps/anthropic"}}
+        ]"#;
+        let res = batch_import_builtin_pool(
+            &db,
+            &secrets,
+            BAILIAN_CODING,
+            payload,
+            Some(bailian_coding::DEFAULT_BASE_URL_CN),
+            None,
+        );
+        assert_eq!(res.imported, 2, "{:?}", res.errors);
+        assert_eq!(res.skipped, 0);
+
+        let providers = key_providers::list(&db).unwrap();
+        assert_eq!(providers.len(), 2);
+        for p in &providers {
+            assert_eq!(p.api_format, ApiFormat::BailianCoding);
+            assert_eq!(p.base_url, bailian_coding::DEFAULT_BASE_URL_INTL);
+        }
+        let first = providers
+            .iter()
+            .find(|p| {
+                bailian_coding::BailianCodingCredentials::parse(
+                    key_providers::load_key(&secrets, &p.id).unwrap().expose(),
+                )
+                .api_key
+                .as_deref()
+                    == Some("sk-sp-test1")
+            })
+            .unwrap();
+        let first_creds = bailian_coding::BailianCodingCredentials::parse(
+            key_providers::load_key(&secrets, &first.id)
+                .unwrap()
+                .expose(),
+        );
+        assert_eq!(first_creds.region.as_deref(), Some("intl"));
+        assert_eq!(first_creds.email.as_deref(), Some("dev@example.com"));
+        assert_eq!(first_creds.label.as_deref(), Some("intl-acc"));
     }
 }

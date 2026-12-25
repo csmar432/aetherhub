@@ -53,6 +53,10 @@ pub enum ApiFormat {
     QwenCode,
     /// 心流 iFlow CLI 原生协议（BXAuth 换取 API Key 与 apis.iflow.cn 兼容端点）。
     Iflow,
+    /// 阿里云百炼 Coding Plan 编程套餐原生协议（coding.dashscope.aliyuncs.com/v1）。
+    BailianCoding,
+    /// OpenCode Zen 协议（opencode.ai/zen/v1，支持公共免费池与个人 API Key）。
+    OpencodeZen,
 }
 
 impl ApiFormat {
@@ -74,6 +78,8 @@ impl ApiFormat {
             ApiFormat::AmazonQuick => "amazon_quick",
             ApiFormat::QwenCode => "qwen_code",
             ApiFormat::Iflow => "iflow",
+            ApiFormat::BailianCoding => "bailian_coding",
+            ApiFormat::OpencodeZen => "opencode_zen",
         }
     }
 
@@ -93,6 +99,8 @@ impl ApiFormat {
             ApiFormat::AmazonQuick => Some("amazon-quick"),
             ApiFormat::QwenCode => Some("qwen-code"),
             ApiFormat::Iflow => Some("iflow"),
+            ApiFormat::BailianCoding => Some("bailian-coding"),
+            ApiFormat::OpencodeZen => Some("opencode-zen"),
             ApiFormat::Anthropic | ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses => None,
         }
     }
@@ -115,6 +123,8 @@ impl ApiFormat {
             "amazon_quick" | "amazon-quick" => Ok(ApiFormat::AmazonQuick),
             "qwen_code" | "qwen-code" | "qwencode" => Ok(ApiFormat::QwenCode),
             "iflow" | "iflow-cli" => Ok(ApiFormat::Iflow),
+            "bailian_coding" | "bailian-coding" => Ok(ApiFormat::BailianCoding),
+            "opencode_zen" | "opencode-zen" => Ok(ApiFormat::OpencodeZen),
             other => Err(AppError::internal(format!("未知的 API 格式：{other}"))),
         }
     }
@@ -352,11 +362,16 @@ pub fn endpoint(base_url: &str, format: ApiFormat, kind: Endpoint) -> String {
             Endpoint::Chat => format!("{root}/streaming/quickwork-chat-bidirectional-stream"),
             Endpoint::Models => format!("{root}/integration/quick-work/user-info"),
         },
-        ApiFormat::QwenCode | ApiFormat::Iflow => {
+        ApiFormat::QwenCode
+        | ApiFormat::Iflow
+        | ApiFormat::BailianCoding
+        | ApiFormat::OpencodeZen => {
             let root = if root.is_empty() {
                 match format {
                     ApiFormat::QwenCode => "https://portal.qwen.ai/v1",
                     ApiFormat::Iflow => "https://apis.iflow.cn/v1",
+                    ApiFormat::BailianCoding => "https://coding.dashscope.aliyuncs.com/v1",
+                    ApiFormat::OpencodeZen => "https://opencode.ai/zen/v1",
                     _ => unreachable!(),
                 }
             } else {
@@ -470,7 +485,9 @@ pub fn save(db: &Db, secrets: &dyn SecretStore, input: KeyProviderInput) -> Resu
         | ApiFormat::Catpaw
         | ApiFormat::AmazonQuick
         | ApiFormat::QwenCode
-        | ApiFormat::Iflow => {
+        | ApiFormat::Iflow
+        | ApiFormat::BailianCoding
+        | ApiFormat::OpencodeZen => {
             // 这类渠道支持完整 JSON 凭证包（含 refresh_token / device_id / PEM 等），允许换行与空白，上限 32 KiB。
             if api_key.len() > 32 * 1024 {
                 return Err(AppError::invalid("凭证内容过长（上限 32 KiB）。")
@@ -1411,6 +1428,158 @@ mod tests {
 
         let oversized = "x".repeat(32 * 1024 + 1);
         for fmt in [ApiFormat::QwenCode, ApiFormat::Iflow] {
+            let err = save(
+                &db,
+                &secrets,
+                KeyProviderInput {
+                    id: None,
+                    name: format!("TooBig-{}", fmt.as_str()),
+                    website: None,
+                    base_url: "https://example.com/v1".into(),
+                    api_format: fmt,
+                    auth_field: AuthField::AuthToken,
+                    models: vec!["m1".into()],
+                    enabled: Some(true),
+                    api_key: Some(oversized.clone()),
+                },
+            )
+            .unwrap_err();
+            assert!(err.message.contains("32 KiB"));
+        }
+    }
+
+    #[test]
+    fn bailian_coding_and_opencode_zen_formats_parse_route_and_store_bundles() {
+        assert_eq!(ApiFormat::BailianCoding.as_str(), "bailian_coding");
+        assert_eq!(
+            ApiFormat::BailianCoding.builtin_pool_id(),
+            Some("bailian-coding")
+        );
+        for raw in ["bailian_coding", "bailian-coding"] {
+            assert_eq!(ApiFormat::parse(raw).unwrap(), ApiFormat::BailianCoding);
+        }
+        assert_eq!(
+            serde_json::to_string(&ApiFormat::BailianCoding).unwrap(),
+            "\"bailian_coding\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ApiFormat>("\"bailian_coding\"").unwrap(),
+            ApiFormat::BailianCoding
+        );
+
+        assert_eq!(ApiFormat::OpencodeZen.as_str(), "opencode_zen");
+        assert_eq!(
+            ApiFormat::OpencodeZen.builtin_pool_id(),
+            Some("opencode-zen")
+        );
+        for raw in ["opencode_zen", "opencode-zen"] {
+            assert_eq!(ApiFormat::parse(raw).unwrap(), ApiFormat::OpencodeZen);
+        }
+        assert_eq!(
+            serde_json::to_string(&ApiFormat::OpencodeZen).unwrap(),
+            "\"opencode_zen\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ApiFormat>("\"opencode_zen\"").unwrap(),
+            ApiFormat::OpencodeZen
+        );
+
+        assert_eq!(
+            endpoint("", ApiFormat::BailianCoding, Endpoint::Chat),
+            "https://coding.dashscope.aliyuncs.com/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("", ApiFormat::BailianCoding, Endpoint::Models),
+            "https://coding.dashscope.aliyuncs.com/v1/models"
+        );
+        assert_eq!(
+            endpoint(
+                "https://coding.dashscope.aliyuncs.com",
+                ApiFormat::BailianCoding,
+                Endpoint::Chat
+            ),
+            "https://coding.dashscope.aliyuncs.com/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint(
+                "https://coding-intl.dashscope.aliyuncs.com/v1",
+                ApiFormat::BailianCoding,
+                Endpoint::Models
+            ),
+            "https://coding-intl.dashscope.aliyuncs.com/v1/models"
+        );
+
+        assert_eq!(
+            endpoint("", ApiFormat::OpencodeZen, Endpoint::Chat),
+            "https://opencode.ai/zen/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("", ApiFormat::OpencodeZen, Endpoint::Models),
+            "https://opencode.ai/zen/v1/models"
+        );
+        assert_eq!(
+            endpoint(
+                "https://opencode.ai/zen",
+                ApiFormat::OpencodeZen,
+                Endpoint::Chat
+            ),
+            "https://opencode.ai/zen/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint(
+                "https://opencode.ai/zen/v1",
+                ApiFormat::OpencodeZen,
+                Endpoint::Models
+            ),
+            "https://opencode.ai/zen/v1/models"
+        );
+
+        let (db, secrets) = env();
+        let bailian_saved = save(
+            &db,
+            &secrets,
+            KeyProviderInput {
+                id: None,
+                name: "BailianCoding-1".into(),
+                website: Some("https://bailian.console.aliyun.com".into()),
+                base_url: "https://coding.dashscope.aliyuncs.com/v1".into(),
+                api_format: ApiFormat::BailianCoding,
+                auth_field: AuthField::AuthToken,
+                models: vec!["qwen3-coder-plus".into()],
+                enabled: Some(true),
+                api_key: Some("sk-sp-test1".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load_key(&secrets, &bailian_saved.id).unwrap().expose(),
+            "sk-sp-test1"
+        );
+
+        let zen_json = "{\n  \"apiKey\": \"oc_test_1\",\n  \"token\": \"tok_test_1\"\n}";
+        let zen_saved = save(
+            &db,
+            &secrets,
+            KeyProviderInput {
+                id: None,
+                name: "OpencodeZen-1".into(),
+                website: Some("https://opencode.ai".into()),
+                base_url: "https://opencode.ai/zen/v1".into(),
+                api_format: ApiFormat::OpencodeZen,
+                auth_field: AuthField::AuthToken,
+                models: vec!["zen-free".into()],
+                enabled: Some(true),
+                api_key: Some(zen_json.into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load_key(&secrets, &zen_saved.id).unwrap().expose(),
+            zen_json
+        );
+
+        let oversized = "x".repeat(32 * 1024 + 1);
+        for fmt in [ApiFormat::BailianCoding, ApiFormat::OpencodeZen] {
             let err = save(
                 &db,
                 &secrets,

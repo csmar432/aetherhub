@@ -695,7 +695,7 @@ impl GatewayService {
             }
         }
 
-        // 10. API Key Providers 与全部内置独立号池（WorkBuddy / 豆包 / Amazon Quick / Trae / Loomy / QuWork / 商汤小浣熊 / CodeArts / Kimi Code / CatPaw / Copilot）
+        // 10. API Key Providers 与全部内置独立号池（WorkBuddy / 豆包 / Amazon Quick / Trae / Loomy / QuWork / 商汤小浣熊 / CodeArts / Kimi Code / CatPaw / Copilot / Qwen Code / iFlow / 百炼 Coding Plan / OpenCode Zen）
         for p in key_providers::list(&self.db)? {
             let plat = p.api_format.builtin_pool_id().unwrap_or("provider");
             if !want_platform(plat) && !(plat != "provider" && want_platform("provider")) {
@@ -1540,6 +1540,10 @@ impl GatewayService {
                     }
                     "qwen_code" | "qwen-code" | "qwencode" => ApiFormat::QwenCode,
                     "iflow" | "iflow-cli" | "xinliu" => ApiFormat::Iflow,
+                    "bailian_coding" | "bailian-coding" | "dashscope-coding" => {
+                        ApiFormat::BailianCoding
+                    }
+                    "opencode_zen" | "opencode-zen" | "zen" => ApiFormat::OpencodeZen,
                     _ => ApiFormat::OpenaiChat,
                 };
                 let auth_raw =
@@ -1637,7 +1641,7 @@ impl GatewayService {
         }
     }
 
-    /// 导入任意内置独立号池平台（WorkBuddy / 豆包 / Amazon Quick / Trae / Loomy / QuWork / 商汤小浣熊 / CodeArts / Kimi Code / CatPaw / Copilot）的 JSON 凭证。
+    /// 导入任意内置独立号池平台（WorkBuddy / 豆包 / Amazon Quick / Trae / Loomy / QuWork / 商汤小浣熊 / CodeArts / Kimi Code / CatPaw / Copilot / Qwen Code / iFlow / 百炼 Coding Plan / OpenCode Zen）的 JSON 凭证。
     fn import_builtin_pool_json(
         &self,
         plat: &str,
@@ -1825,6 +1829,35 @@ impl GatewayService {
             })
             .ok_or_else(|| AppError::invalid("Copilot JSON 缺少 token 字段"))?
             .to_string(),
+            ApiFormat::BailianCoding => {
+                let parsed_creds = crate::provider::bailian_coding::BailianCodingCredentials::parse(
+                    &creds.to_string(),
+                );
+                let parsed = if parsed_creds.api_key.is_some() {
+                    parsed_creds
+                } else {
+                    crate::provider::bailian_coding::BailianCodingCredentials::parse(
+                        &item.to_string(),
+                    )
+                };
+                if parsed.api_key.is_none() {
+                    return Err(AppError::invalid("百炼 Coding Plan JSON 缺少 API Key 字段"));
+                }
+                parsed.to_stored_json()
+            }
+            ApiFormat::OpencodeZen => {
+                let parsed_creds = crate::provider::opencode_zen::OpencodeZenCredentials::parse(
+                    &creds.to_string(),
+                );
+                let parsed = if parsed_creds.api_key.is_some() {
+                    parsed_creds
+                } else {
+                    crate::provider::opencode_zen::OpencodeZenCredentials::parse(&item.to_string())
+                };
+                parsed
+                    .api_key
+                    .ok_or_else(|| AppError::invalid("OpenCode Zen JSON 缺少 API Key 字段"))?
+            }
             _ => {
                 // 其余高级/JSON 型渠道优先看已有 `credentials.api_key`（如 AetherHub 自身导出的包），
                 // 但 QwenCode / iFlow 必须经 `serialize_qwen_or_iflow_creds` 解包并保留完整凭证字段，
@@ -1923,6 +1956,22 @@ impl GatewayService {
                     crate::provider::qwen_code::effective_base_url(&parsed, None)
                 }
                 ApiFormat::Iflow => spec.default_base_url.to_string(),
+                ApiFormat::BailianCoding => {
+                    let parsed_item =
+                        crate::provider::bailian_coding::BailianCodingCredentials::parse(
+                            &item.to_string(),
+                        );
+                    let mut parsed =
+                        crate::provider::bailian_coding::BailianCodingCredentials::parse(&api_key);
+                    if parsed.region.is_none() {
+                        parsed.region = parsed_item.region;
+                    }
+                    if parsed.base_url.is_none() {
+                        parsed.base_url = parsed_item.base_url;
+                    }
+                    crate::provider::bailian_coding::effective_base_url(&parsed, None)
+                }
+                ApiFormat::OpencodeZen => spec.default_base_url.to_string(),
                 _ => spec.default_base_url.to_string(),
             }
         };

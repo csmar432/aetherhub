@@ -447,7 +447,7 @@ function IsolatedLaunchKey({ account, shown }: { account: Account; shown: string
       onClick={() => void launch()}
       title={
         canLaunch
-          ? "用独立配置目录新开一个 Grok Build / Cursor 窗口（绑定固定机器码、共享扩展，磁盘增量约 20MB），不中断当前正在跑的主窗口"
+          ? "用独立配置目录新开一个 Cursor 窗口（绑定固定机器码、共享扩展，磁盘增量约 20MB），不中断当前正在跑的主窗口"
           : account.accessTokenType === "web"
             ? "网站 web 会话不能直接多开，请先转成桌面 session 或重新授权"
             : "需要 refresh token 或未过期的桌面 session"

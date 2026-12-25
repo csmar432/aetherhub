@@ -144,6 +144,52 @@ fn rules(tool: Tool) -> &'static [Rule] {
                 "终端环境变量里的 OPENAI_MODEL 会覆盖 ~/.qwen/.env 里接入写入的默认模型。",
             ),
         ],
+        Tool::Droid => &[
+            Rule::Exact(
+                "FACTORY_API_KEY",
+                "Factory Droid 会优先尝试使用 FACTORY_API_KEY 登录官方服务，若未走网关请确认已在 /model 中选择 AetherHub 自定义模型。",
+            ),
+            Rule::Exact(
+                "ANTHROPIC_API_KEY",
+                "终端环境变量里的 ANTHROPIC_API_KEY 可能干扰自定义模型鉴权，与 ~/.factory/settings.json 里的网关口令冲突。",
+            ),
+            Rule::Exact(
+                "ANTHROPIC_BASE_URL",
+                "终端环境变量里的 ANTHROPIC_BASE_URL 可能覆盖 ~/.factory/settings.json 里的网关地址。",
+            ),
+        ],
+        Tool::Aider => &[
+            Rule::Exact(
+                "OPENAI_API_BASE",
+                "终端环境变量里的 OPENAI_API_BASE 可能与 ~/.aider.conf.yml 里的 openai-api-base 冲突。",
+            ),
+            Rule::Exact(
+                "OPENAI_API_KEY",
+                "终端环境变量里的 OPENAI_API_KEY 可能覆盖 ~/.aider.conf.yml 里接入写入的网关口令。",
+            ),
+            Rule::Exact(
+                "AIDER_MODEL",
+                "终端环境变量里的 AIDER_MODEL 会覆盖 ~/.aider.conf.yml 里接入写入的 model。",
+            ),
+        ],
+        Tool::Goose => &[
+            Rule::Exact(
+                "GOOSE_PROVIDER",
+                "终端环境变量里的 GOOSE_PROVIDER 会覆盖 ~/.config/goose/config.yaml 里的 provider 设置。",
+            ),
+            Rule::Exact(
+                "GOOSE_MODEL",
+                "终端环境变量里的 GOOSE_MODEL 会覆盖 ~/.config/goose/config.yaml 里的默认模型。",
+            ),
+            Rule::Exact(
+                "OPENAI_HOST",
+                "终端环境变量里的 OPENAI_HOST 会覆盖 ~/.config/goose/config.yaml 里接入写入的网关根地址。",
+            ),
+            Rule::Exact(
+                "OPENAI_API_KEY",
+                "终端环境变量里的 OPENAI_API_KEY 会覆盖 ~/.config/goose/.env 里接入写入的网关口令。",
+            ),
+        ],
     }
 }
 
@@ -735,5 +781,66 @@ mod tests {
             read_dotenv_key(Some(env_text), "OPENAI_MODEL").as_deref(),
             Some("qwen3-coder")
         );
+    }
+
+    #[test]
+    fn droid_aider_and_goose_report_expected_env_conflicts() {
+        let home = tempfile::tempdir().unwrap();
+
+        let droid_found = scan(
+            Tool::Droid,
+            home.path(),
+            vec![
+                ("FACTORY_API_KEY".to_string(), "tok_test_1".to_string()),
+                ("ANTHROPIC_API_KEY".to_string(), "sk-sp-test1".to_string()),
+                (
+                    "ANTHROPIC_BASE_URL".to_string(),
+                    "https://api.anthropic.com".to_string(),
+                ),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(droid_found.len(), 3);
+        assert_eq!(droid_found[0].name, "FACTORY_API_KEY");
+        assert_eq!(droid_found[1].name, "ANTHROPIC_API_KEY");
+        assert_eq!(droid_found[2].name, "ANTHROPIC_BASE_URL");
+
+        let aider_found = scan(
+            Tool::Aider,
+            home.path(),
+            vec![
+                (
+                    "OPENAI_API_BASE".to_string(),
+                    "https://api.openai.com/v1".to_string(),
+                ),
+                ("OPENAI_API_KEY".to_string(), "oc_test_1".to_string()),
+                ("AIDER_MODEL".to_string(), "openai/gpt-4.1".to_string()),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(aider_found.len(), 3);
+        assert_eq!(aider_found[0].name, "OPENAI_API_BASE");
+        assert_eq!(aider_found[1].name, "OPENAI_API_KEY");
+        assert_eq!(aider_found[2].name, "AIDER_MODEL");
+
+        let goose_found = scan(
+            Tool::Goose,
+            home.path(),
+            vec![
+                ("GOOSE_PROVIDER".to_string(), "anthropic".to_string()),
+                ("GOOSE_MODEL".to_string(), "claude-sonnet-5".to_string()),
+                (
+                    "OPENAI_HOST".to_string(),
+                    "https://api.openai.com".to_string(),
+                ),
+                ("OPENAI_API_KEY".to_string(), "tok_test_1".to_string()),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(goose_found.len(), 4);
+        assert_eq!(goose_found[0].name, "GOOSE_PROVIDER");
+        assert_eq!(goose_found[1].name, "GOOSE_MODEL");
+        assert_eq!(goose_found[2].name, "OPENAI_HOST");
+        assert_eq!(goose_found[3].name, "OPENAI_API_KEY");
     }
 }

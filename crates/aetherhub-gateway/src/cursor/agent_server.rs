@@ -4965,6 +4965,25 @@ async fn drive_agent_turn(
             GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
             return;
         }
+        let resolved_qualified = crate::channel::qualify(channel_id, &route.base_model);
+        let bare_model = route
+            .base_model
+            .rsplit_once('/')
+            .map(|(_, r)| r)
+            .unwrap_or(route.base_model.as_str())
+            .trim();
+        let allowed = sk.allows_model(bare_model)
+            || sk.allows_scoped_model(&resolved_qualified)
+            || sk.allows_scoped_model(&route.base_model)
+            || sk.allows_scoped_model(&chat_req.model);
+        if !allowed {
+            warn!(request_id = %request_id, model = %chat_req.model, "子密钥无权访问 Agent 目标模型");
+            let err_frame =
+                encode_error_end_stream("permission_denied", "该子密钥无权使用所选模型");
+            let _ = tx.send(Ok(err_frame));
+            GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
+            return;
+        }
     }
 
     if let Some(reason) = route.channel.gate.unavailable_reason() {

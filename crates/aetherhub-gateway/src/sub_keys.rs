@@ -31,6 +31,13 @@ use uuid::Uuid;
 const DEFAULT_JWT_EXP_SECS: i64 = 4_070_908_800;
 /// 默认美元兑人民币参考汇率。
 pub const DEFAULT_CNY_RATE: f64 = 7.25;
+/// 一个 UTC 自然日的毫秒数。
+const MS_PER_UTC_DAY: i64 = 86_400_000;
+
+/// 将 Unix 毫秒时间戳折算为 UTC 日索引。
+pub fn utc_day(now_ms: i64) -> i64 {
+    now_ms.div_euclid(MS_PER_UTC_DAY)
+}
 
 // ── 零外部依赖 FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 ────────────────────
 
@@ -186,11 +193,19 @@ pub struct SubKeyView {
     #[serde(default)]
     pub allowed_channels: Option<Vec<String>>,
     #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
     pub client_routes: Option<ClientRoutes>,
     #[serde(default)]
     pub quota_micros: Option<i64>,
     #[serde(default)]
     pub used_micros: i64,
+    #[serde(default)]
+    pub daily_quota_micros: Option<i64>,
+    #[serde(default)]
+    pub daily_used_micros: i64,
+    #[serde(default)]
+    pub daily_day_utc: i64,
     pub period_anchor_ms: i64,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
@@ -215,9 +230,13 @@ pub struct SubKeyInput {
     #[serde(default)]
     pub allowed_channels: Option<Vec<String>>,
     #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
     pub client_routes: Option<ClientRoutes>,
     #[serde(default)]
     pub quota_micros: Option<i64>,
+    #[serde(default)]
+    pub daily_quota_micros: Option<i64>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
     #[serde(default)]
@@ -228,10 +247,12 @@ pub struct SubKeyInput {
 
 /// 更新子密钥。遵循全仓 Patch 约定：`None` 表示不动；
 /// - `quota_micros`: `Some(v <= 0)` 清空为不限额；
+/// - `daily_quota_micros`: `Some(v <= 0)` 清空为不限日额；
 /// - `per_request_micros`: `Some(v < 0)` 清空回按 token 倍率计费；
 /// - `expires_at_ms`: `Some(v <= 0)` 清空为永不过期；
 /// - `rpm_limit`: `Some(0)` 清空为不限速；
 /// - `allowed_channels`: `Some([])` 清空为允许全部通道；
+/// - `allowed_models`: `Some([])` 清空为允许全部模型；
 /// - `client_routes`: `Some({})` 清空覆盖路由；
 /// - `note`: `Some("")` 清空备注。
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -248,9 +269,13 @@ pub struct SubKeyPatch {
     #[serde(default)]
     pub allowed_channels: Option<Vec<String>>,
     #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
     pub client_routes: Option<ClientRoutes>,
     #[serde(default)]
     pub quota_micros: Option<i64>,
+    #[serde(default)]
+    pub daily_quota_micros: Option<i64>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
     #[serde(default)]
@@ -434,9 +459,14 @@ pub struct RuntimeSubKey {
     pub multiplier_bps: u32,
     pub per_request_micros: Option<i64>,
     pub allowed_channels: Option<Vec<String>>,
+    pub allowed_models: Option<Vec<String>>,
     pub client_routes: Option<ClientRoutes>,
     pub quota_micros: Option<i64>,
     pub used_micros: AtomicI64,
+    pub daily_quota_micros: Option<i64>,
+    pub daily_used_micros: AtomicI64,
+    pub daily_day_utc: AtomicI64,
+    daily_lock: Mutex<()>,
     pub period_anchor_ms: AtomicI64,
     pub expires_at_ms: Option<i64>,
     pub rpm_limit: Option<u32>,
@@ -451,8 +481,43 @@ impl std::fmt::Debug for RuntimeSubKey {
             .field("enabled", &self.enabled)
             .field("multiplier_bps", &self.multiplier_bps)
             .field("used_micros", &self.used_micros.load(Ordering::Relaxed))
+            .field("daily_quota_micros", &self.daily_quota_micros)
+            .field(
+                "daily_used_micros",
+                &self.daily_used_micros.load(Ordering::Relaxed),
+            )
+            .field("daily_day_utc", &self.daily_day_utc.load(Ordering::Relaxed))
             .finish()
     }
+}
+
+/// 迭代式双指针通配符匹配，支持任意数量的 `*` 段（输入均已归一化为小写 UTF-8）。
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 impl RuntimeSubKey {
@@ -468,7 +533,26 @@ impl RuntimeSubKey {
         Ok(())
     }
 
-    pub fn check_quota(&self) -> std::result::Result<(), AuthError> {
+    /// 返回按 UTC 自然日自动归零后的当日已用微美元数。
+    pub fn current_daily_used(&self, now_ms: i64) -> i64 {
+        let today = utc_day(now_ms);
+        if self.daily_day_utc.load(Ordering::Acquire) == today {
+            return self.daily_used_micros.load(Ordering::Acquire);
+        }
+        let _guard = self.daily_lock.lock().expect("daily quota lock");
+        let stored_day = self.daily_day_utc.load(Ordering::Relaxed);
+        if stored_day != today {
+            if today > stored_day {
+                self.daily_used_micros.store(0, Ordering::Release);
+                self.daily_day_utc.store(today, Ordering::Release);
+            }
+            return 0;
+        }
+        self.daily_used_micros.load(Ordering::Acquire)
+    }
+
+    /// 校验总配额与当日 UTC 自动重置配额。
+    pub fn check_quota_at(&self, now_ms: i64) -> std::result::Result<(), AuthError> {
         if let Some(limit) = self.quota_micros {
             if self.used_micros.load(Ordering::Relaxed) >= limit {
                 return Err(AuthError::QuotaExceeded(
@@ -476,7 +560,16 @@ impl RuntimeSubKey {
                 ));
             }
         }
+        if let Some(daily_limit) = self.daily_quota_micros {
+            if self.current_daily_used(now_ms) >= daily_limit {
+                return Err(AuthError::QuotaExceeded("sub-key daily quota exceeded"));
+            }
+        }
         Ok(())
+    }
+
+    pub fn check_quota(&self) -> std::result::Result<(), AuthError> {
+        self.check_quota_at(ledger::now_ms())
     }
 
     pub fn check_and_record_rpm(&self, now_ms: i64) -> std::result::Result<(), AuthError> {
@@ -495,10 +588,10 @@ impl RuntimeSubKey {
         Ok(())
     }
 
-    /// 推理 / 媒体入口统一预检：启用态、过期、配额上限、60s 滑窗 RPM。
+    /// 推理 / 媒体入口统一预检：启用态、过期、配额上限（总 + 日）、60s 滑窗 RPM。
     pub fn enforce_budget(&self, now_ms: i64) -> std::result::Result<(), AuthError> {
         self.check_active(now_ms)?;
-        self.check_quota()?;
+        self.check_quota_at(now_ms)?;
         self.check_and_record_rpm(now_ms)
     }
 
@@ -510,11 +603,93 @@ impl RuntimeSubKey {
         }
     }
 
+    /// 校验子密钥是否允许访问指定模型：支持空值全放行、`*` 全放行、任意 `*` 通配段与大小写不敏感精确匹配，
+    /// 并自动对照原始名、剥离 `models/` 后的名称以及剥离 `{channel}/` 后的裸模型名。
+    pub fn allows_model(&self, requested_or_target: &str) -> bool {
+        let Some(list) = self.allowed_models.as_deref() else {
+            return true;
+        };
+        if list.is_empty() {
+            return true;
+        }
+        let full = requested_or_target.trim().to_ascii_lowercase();
+        let no_models = full.strip_prefix("models/").unwrap_or(full.as_str()).trim();
+        let bare = no_models
+            .rsplit_once('/')
+            .map(|(_, rest)| rest.trim())
+            .filter(|s| !s.is_empty());
+
+        let matches_candidate = |pat: &str, cand: &str| -> bool {
+            if pat.contains('*') {
+                glob_match(pat, cand)
+            } else {
+                pat == cand
+            }
+        };
+
+        list.iter().any(|raw_pat| {
+            let pat = raw_pat.trim().to_ascii_lowercase();
+            if pat.is_empty() {
+                return false;
+            }
+            if pat == "*" {
+                return true;
+            }
+            matches_candidate(&pat, &full)
+                || matches_candidate(&pat, no_models)
+                || bare.is_some_and(|c| matches_candidate(&pat, c))
+        })
+    }
+
+    /// 仅对照包含 `/` 的限定通配符（或全放行 `*` / 空列表）校验 `{scope}/{model}`，
+    /// 防止供应商显示名或渠道名误命中裸模型通配符（如 `*rerank*` 误放行 `rerank-hub/whisper-1`）。
+    pub fn allows_scoped_model(&self, qualified: &str) -> bool {
+        let Some(list) = self.allowed_models.as_deref() else {
+            return true;
+        };
+        if list.is_empty() {
+            return true;
+        }
+        let full = qualified.trim().to_ascii_lowercase();
+        let no_models = full.strip_prefix("models/").unwrap_or(full.as_str()).trim();
+        list.iter().any(|raw_pat| {
+            let pat = raw_pat.trim().to_ascii_lowercase();
+            if pat.is_empty() {
+                return false;
+            }
+            if pat == "*" {
+                return true;
+            }
+            if !pat.contains('/') {
+                return false;
+            }
+            if pat.contains('*') {
+                glob_match(&pat, &full) || glob_match(&pat, no_models)
+            } else {
+                pat == full || pat == no_models
+            }
+        })
+    }
+
     pub fn add_used_micros(&self, delta: i64) -> i64 {
+        self.add_used_micros_at(delta, ledger::now_ms())
+    }
+
+    pub fn add_used_micros_at(&self, delta: i64, now_ms: i64) -> i64 {
         if delta <= 0 {
             return self.used_micros.load(Ordering::Relaxed);
         }
-        self.used_micros.fetch_add(delta, Ordering::Relaxed) + delta
+        let today = utc_day(now_ms);
+        let total = self.used_micros.fetch_add(delta, Ordering::Relaxed) + delta;
+        let _guard = self.daily_lock.lock().expect("daily quota lock");
+        let stored_day = self.daily_day_utc.load(Ordering::Relaxed);
+        if today > stored_day {
+            self.daily_used_micros.store(delta, Ordering::Release);
+            self.daily_day_utc.store(today, Ordering::Release);
+        } else if today == stored_day {
+            self.daily_used_micros.fetch_add(delta, Ordering::AcqRel);
+        }
+        total
     }
 }
 
@@ -808,6 +983,9 @@ pub struct SubKeyStore {
     db: Arc<Db>,
     secrets: Arc<dyn SecretStore>,
     keyring: Arc<RwLock<KeyRing>>,
+    /// 串行化扣费落库、`reload_keyring()` 与 `settle_reset()`，
+    /// 防止 `update()` 重建 `KeyRing` 时丢失在途请求对旧 `Arc<RuntimeSubKey>` 的增量。
+    charge_lock: Mutex<()>,
 }
 
 struct StoredRow {
@@ -820,9 +998,13 @@ struct StoredRow {
     multiplier_bps: u32,
     per_request_micros: Option<i64>,
     allowed_channels: Option<Vec<String>>,
+    allowed_models: Option<Vec<String>>,
     client_routes: Option<ClientRoutes>,
     quota_micros: Option<i64>,
     used_micros: i64,
+    daily_quota_micros: Option<i64>,
+    daily_used_micros: i64,
+    daily_day_utc: i64,
     period_anchor_ms: i64,
     expires_at_ms: Option<i64>,
     rpm_limit: Option<u32>,
@@ -832,7 +1014,15 @@ struct StoredRow {
 }
 
 impl StoredRow {
-    fn into_view(self) -> SubKeyView {
+    fn into_view(self, now_ms: i64) -> SubKeyView {
+        let today = utc_day(now_ms);
+        let (daily_used_micros, daily_day_utc) = if self.daily_day_utc == today {
+            (self.daily_used_micros, self.daily_day_utc)
+        } else if self.daily_day_utc < today {
+            (0, today)
+        } else {
+            (0, self.daily_day_utc)
+        };
         SubKeyView {
             id: self.id,
             label: self.label,
@@ -841,9 +1031,13 @@ impl StoredRow {
             multiplier_bps: self.multiplier_bps,
             per_request_micros: self.per_request_micros,
             allowed_channels: self.allowed_channels,
+            allowed_models: self.allowed_models,
             client_routes: self.client_routes,
             quota_micros: self.quota_micros,
             used_micros: self.used_micros,
+            daily_quota_micros: self.daily_quota_micros,
+            daily_used_micros,
+            daily_day_utc,
             period_anchor_ms: self.period_anchor_ms,
             expires_at_ms: self.expires_at_ms,
             rpm_limit: self.rpm_limit,
@@ -852,6 +1046,47 @@ impl StoredRow {
             updated_at: self.updated_at,
         }
     }
+}
+
+fn clean_models(raw: Option<Vec<String>>) -> Option<Vec<String>> {
+    let list = raw?;
+    let mut out: Vec<String> = Vec::new();
+    for item in list {
+        let pat = item.trim().to_ascii_lowercase();
+        if !pat.is_empty() && !out.contains(&pat) {
+            out.push(pat);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// 兜底补齐 `gateway_sub_keys` 扩展列并传播 SQLite 错误（注意：为兼容旧快照的
+/// `Db::restore_from`，`aetherhub-store/src/db.rs` 仍需同步补齐 v28 迁移）。
+fn ensure_columns(db: &Db) -> Result<()> {
+    db.with(|c| {
+        let mut stmt = c.prepare("PRAGMA table_info(gateway_sub_keys)")?;
+        let existing: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if existing.is_empty() {
+            return Ok(());
+        }
+        const COLS: &[(&str, &str)] = &[
+            ("allowed_models", "TEXT"),
+            ("daily_quota_micros", "INTEGER"),
+            ("daily_used_micros", "INTEGER NOT NULL DEFAULT 0"),
+            ("daily_day_utc", "INTEGER NOT NULL DEFAULT 0"),
+        ];
+        for (name, ty) in COLS {
+            if !existing.iter().any(|col| col.eq_ignore_ascii_case(name)) {
+                c.execute(
+                    &format!("ALTER TABLE gateway_sub_keys ADD COLUMN {name} {ty}"),
+                    [],
+                )?;
+            }
+        }
+        Ok(())
+    })
 }
 
 fn secret_ref_for(id: &str) -> SecretRef {
@@ -900,16 +1135,22 @@ fn clean_routes(raw: Option<ClientRoutes>) -> Option<ClientRoutes> {
 fn row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
     let allowed_json: Option<String> = r.get(8)?;
     let routes_json: Option<String> = r.get(9)?;
+    let allowed_models_json: Option<String> = r.get(18)?;
     let allowed_channels = allowed_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
         .and_then(|v| clean_channels(Some(v)));
+    let allowed_models = allowed_models_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .and_then(|v| clean_models(Some(v)));
     let client_routes = routes_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<ClientRoutes>(s).ok())
         .and_then(|v| clean_routes(Some(v)));
     let mult_i64: i64 = r.get(6)?;
     let rpm_opt: Option<i64> = r.get(14)?;
+    let daily_quota_micros: Option<i64> = r.get::<_, Option<i64>>(19)?.filter(|&v| v > 0);
 
     Ok(StoredRow {
         id: r.get(0)?,
@@ -921,9 +1162,13 @@ fn row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
         multiplier_bps: u32::try_from(mult_i64.max(0)).unwrap_or(default_multiplier_bps()),
         per_request_micros: r.get(7)?,
         allowed_channels,
+        allowed_models,
         client_routes,
         quota_micros: r.get(10)?,
         used_micros: r.get(11)?,
+        daily_quota_micros,
+        daily_used_micros: r.get(20)?,
+        daily_day_utc: r.get(21)?,
         period_anchor_ms: r.get(12)?,
         expires_at_ms: r.get(13)?,
         rpm_limit: rpm_opt
@@ -937,15 +1182,20 @@ fn row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
 
 const SELECT_COLS: &str = "id, label, key_hash, key_hint, secret_ref, enabled, multiplier_bps, \
     per_request_micros, allowed_channels, client_routes_json, quota_micros, used_micros, \
-    period_anchor_ms, expires_at_ms, rpm_limit, note, created_at, updated_at";
+    period_anchor_ms, expires_at_ms, rpm_limit, note, created_at, updated_at, \
+    allowed_models, daily_quota_micros, daily_used_micros, daily_day_utc";
 
 impl SubKeyStore {
     pub fn load(db: Arc<Db>, secrets: Arc<dyn SecretStore>, master_key: Option<String>) -> Self {
+        if let Err(err) = ensure_columns(&db) {
+            tracing::error!(%err, "补充 gateway_sub_keys 扩展列失败");
+        }
         let keyring = Arc::new(RwLock::new(KeyRing::new(master_key)));
         let store = Self {
             db,
             secrets,
             keyring,
+            charge_lock: Mutex::new(()),
         };
         store.reload_keyring();
         store
@@ -971,6 +1221,7 @@ impl SubKeyStore {
     }
 
     pub fn reload_keyring(&self) {
+        let _charge_guard = self.charge_lock.lock().expect("sub-key charge lock");
         let rows = match self.read_all_rows() {
             Ok(r) => r,
             Err(err) => {
@@ -993,13 +1244,43 @@ impl SubKeyStore {
                 .flatten()
                 .map(|s| s.expose().as_bytes().to_vec())
                 .unwrap_or_default();
-            let rpm_window = prev_by_id
-                .get(&row.id)
-                .map(|old| {
-                    let g = old.rpm_window.lock().expect("rpm window");
-                    Mutex::new(g.clone())
-                })
-                .unwrap_or_else(|| Mutex::new(VecDeque::new()));
+            let (rpm_window, used_micros, daily_used_micros, daily_day_utc) =
+                if let Some(old) = prev_by_id.get(&row.id) {
+                    let win = {
+                        let g = old.rpm_window.lock().expect("rpm window");
+                        Mutex::new(g.clone())
+                    };
+                    if old.period_anchor_ms.load(Ordering::Acquire) == row.period_anchor_ms {
+                        let used = row.used_micros.max(old.used_micros.load(Ordering::Relaxed));
+                        let (daily_used, daily_day) = {
+                            let _daily = old.daily_lock.lock().expect("daily quota lock");
+                            let old_day = old.daily_day_utc.load(Ordering::Relaxed);
+                            let old_daily = old.daily_used_micros.load(Ordering::Relaxed);
+                            if old_day > row.daily_day_utc {
+                                (old_daily, old_day)
+                            } else if old_day == row.daily_day_utc {
+                                (row.daily_used_micros.max(old_daily), row.daily_day_utc)
+                            } else {
+                                (row.daily_used_micros, row.daily_day_utc)
+                            }
+                        };
+                        (win, used, daily_used, daily_day)
+                    } else {
+                        (
+                            win,
+                            row.used_micros,
+                            row.daily_used_micros,
+                            row.daily_day_utc,
+                        )
+                    }
+                } else {
+                    (
+                        Mutex::new(VecDeque::new()),
+                        row.used_micros,
+                        row.daily_used_micros,
+                        row.daily_day_utc,
+                    )
+                };
             let rt = Arc::new(RuntimeSubKey {
                 id: row.id,
                 label: row.label,
@@ -1009,9 +1290,14 @@ impl SubKeyStore {
                 multiplier_bps: row.multiplier_bps,
                 per_request_micros: row.per_request_micros,
                 allowed_channels: row.allowed_channels,
+                allowed_models: row.allowed_models,
                 client_routes: row.client_routes,
                 quota_micros: row.quota_micros,
-                used_micros: AtomicI64::new(row.used_micros),
+                used_micros: AtomicI64::new(used_micros),
+                daily_quota_micros: row.daily_quota_micros,
+                daily_used_micros: AtomicI64::new(daily_used_micros),
+                daily_day_utc: AtomicI64::new(daily_day_utc),
+                daily_lock: Mutex::new(()),
                 period_anchor_ms: AtomicI64::new(row.period_anchor_ms),
                 expires_at_ms: row.expires_at_ms,
                 rpm_limit: row.rpm_limit,
@@ -1049,23 +1335,29 @@ impl SubKeyStore {
     pub fn list(&self) -> Result<Vec<SubKeyView>> {
         let rows = self.read_all_rows()?;
         let ring = self.keyring.read().expect("keyring");
+        let now_ms = ledger::now_ms();
         Ok(rows
             .into_iter()
             .map(|mut row| {
                 if let Some(rt) = ring.by_id.get(&row.id) {
                     row.used_micros = rt.used_micros.load(Ordering::Relaxed);
+                    row.daily_used_micros = rt.current_daily_used(now_ms);
+                    row.daily_day_utc = rt.daily_day_utc.load(Ordering::Acquire);
                 }
-                row.into_view()
+                row.into_view(now_ms)
             })
             .collect())
     }
 
     pub fn get(&self, id: &str) -> Result<SubKeyView> {
         let mut row = self.read_row(id)?;
+        let now_ms = ledger::now_ms();
         if let Some(rt) = self.keyring.read().expect("keyring").by_id.get(&row.id) {
             row.used_micros = rt.used_micros.load(Ordering::Relaxed);
+            row.daily_used_micros = rt.current_daily_used(now_ms);
+            row.daily_day_utc = rt.daily_day_utc.load(Ordering::Acquire);
         }
-        Ok(row.into_view())
+        Ok(row.into_view(now_ms))
     }
 
     pub fn create(&self, input: SubKeyInput) -> Result<SubKeyCreated> {
@@ -1079,8 +1371,10 @@ impl SubKeyStore {
         }
         let per_request_micros = input.per_request_micros.filter(|&v| v >= 0);
         let allowed_channels = clean_channels(input.allowed_channels);
+        let allowed_models = clean_models(input.allowed_models);
         let client_routes = clean_routes(input.client_routes);
         let quota_micros = input.quota_micros.filter(|&v| v > 0);
+        let daily_quota_micros = input.daily_quota_micros.filter(|&v| v > 0);
         let expires_at_ms = input.expires_at_ms.filter(|&v| v > 0);
         let rpm_limit = input.rpm_limit.filter(|&v| v > 0);
         let note = clean_note(input.note.as_deref());
@@ -1093,8 +1387,13 @@ impl SubKeyStore {
         let secret_ref = secret_ref_for(&id);
         let now = now_iso();
         let anchor_ms = ledger::now_ms();
+        let day_utc = utc_day(anchor_ms);
 
         let allowed_json = allowed_channels
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let allowed_models_json = allowed_models
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
@@ -1111,8 +1410,9 @@ impl SubKeyStore {
                 "INSERT INTO gateway_sub_keys
                    (id, label, key_hash, key_hint, secret_ref, enabled, multiplier_bps,
                     per_request_micros, allowed_channels, client_routes_json, quota_micros,
-                    used_micros, period_anchor_ms, expires_at_ms, rpm_limit, note, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?16)",
+                    used_micros, period_anchor_ms, expires_at_ms, rpm_limit, note, created_at,
+                    updated_at, allowed_models, daily_quota_micros, daily_used_micros, daily_day_utc)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?16, ?17, ?18, 0, ?19)",
                 params![
                     id,
                     label,
@@ -1130,6 +1430,9 @@ impl SubKeyStore {
                     rpm_limit.map(i64::from),
                     note,
                     now,
+                    allowed_models_json,
+                    daily_quota_micros,
+                    day_utc,
                 ],
             )
         });
@@ -1147,9 +1450,14 @@ impl SubKeyStore {
             multiplier_bps,
             per_request_micros,
             allowed_channels: allowed_channels.clone(),
+            allowed_models: allowed_models.clone(),
             client_routes: client_routes.clone(),
             quota_micros,
             used_micros: AtomicI64::new(0),
+            daily_quota_micros,
+            daily_used_micros: AtomicI64::new(0),
+            daily_day_utc: AtomicI64::new(day_utc),
+            daily_lock: Mutex::new(()),
             period_anchor_ms: AtomicI64::new(anchor_ms),
             expires_at_ms,
             rpm_limit,
@@ -1167,9 +1475,13 @@ impl SubKeyStore {
                 multiplier_bps,
                 per_request_micros,
                 allowed_channels,
+                allowed_models,
                 client_routes,
                 quota_micros,
                 used_micros: 0,
+                daily_quota_micros,
+                daily_used_micros: 0,
+                daily_day_utc: day_utc,
                 period_anchor_ms: anchor_ms,
                 expires_at_ms,
                 rpm_limit,
@@ -1202,11 +1514,17 @@ impl SubKeyStore {
         if let Some(channels) = patch.allowed_channels {
             row.allowed_channels = clean_channels(Some(channels));
         }
+        if let Some(models) = patch.allowed_models {
+            row.allowed_models = clean_models(Some(models));
+        }
         if let Some(routes) = patch.client_routes {
             row.client_routes = clean_routes(Some(routes));
         }
         if let Some(quota) = patch.quota_micros {
             row.quota_micros = (quota > 0).then_some(quota);
+        }
+        if let Some(daily_quota) = patch.daily_quota_micros {
+            row.daily_quota_micros = (daily_quota > 0).then_some(daily_quota);
         }
         if let Some(exp) = patch.expires_at_ms {
             row.expires_at_ms = (exp > 0).then_some(exp);
@@ -1224,6 +1542,11 @@ impl SubKeyStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let allowed_models_json = row
+            .allowed_models
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let routes_json = row
             .client_routes
             .as_ref()
@@ -1235,7 +1558,8 @@ impl SubKeyStore {
                 "UPDATE gateway_sub_keys
                  SET label = ?2, enabled = ?3, multiplier_bps = ?4, per_request_micros = ?5,
                      allowed_channels = ?6, client_routes_json = ?7, quota_micros = ?8,
-                     expires_at_ms = ?9, rpm_limit = ?10, note = ?11, updated_at = ?12
+                     expires_at_ms = ?9, rpm_limit = ?10, note = ?11, updated_at = ?12,
+                     allowed_models = ?13, daily_quota_micros = ?14
                  WHERE id = ?1",
                 params![
                     row.id,
@@ -1250,6 +1574,8 @@ impl SubKeyStore {
                     row.rpm_limit.map(i64::from),
                     row.note,
                     row.updated_at,
+                    allowed_models_json,
+                    row.daily_quota_micros,
                 ],
             )
         })?;
@@ -1277,17 +1603,65 @@ impl SubKeyStore {
         Ok(secret.expose().to_string())
     }
 
-    /// 记一笔子密钥消费（内存原子计数已在请求收尾时加过，这里同步累加到 SQLite 持久化）。
+    /// 记一笔子密钥消费（内存原子计数已在请求收尾时加过，这里同步累加到 SQLite 持久化，并按 UTC 日滚动日用量）。
     pub fn record_charge(&self, id: &str, billed_micros: i64) {
+        self.record_charge_at(id, billed_micros, ledger::now_ms());
+    }
+
+    pub fn record_charge_at(&self, id: &str, billed_micros: i64, now_ms: i64) {
         if billed_micros <= 0 {
             return;
         }
+        let _charge_guard = self.charge_lock.lock().expect("sub-key charge lock");
+        self.record_charge_unlocked(id, billed_micros, now_ms);
+    }
+
+    /// 以同一时间戳 `now_ms` 在 `charge_lock` 下同步完成 SQLite 落库与当前/在途 `RuntimeSubKey` 计数累加，
+    /// 避免跨 UTC 午夜时钟分裂或 `update()` 重建 `KeyRing` 导致的计数丢失。
+    pub fn charge_at(&self, held: &RuntimeSubKey, billed_micros: i64, now_ms: i64) {
+        if billed_micros <= 0 {
+            return;
+        }
+        let _charge_guard = self.charge_lock.lock().expect("sub-key charge lock");
+        self.record_charge_unlocked(&held.id, billed_micros, now_ms);
+        let current = self
+            .keyring
+            .read()
+            .expect("keyring")
+            .by_id
+            .get(&held.id)
+            .cloned();
+        match current {
+            Some(rt) => {
+                rt.add_used_micros_at(billed_micros, now_ms);
+                if !std::ptr::eq(Arc::as_ptr(&rt), held) {
+                    held.add_used_micros_at(billed_micros, now_ms);
+                }
+            }
+            None => {
+                held.add_used_micros_at(billed_micros, now_ms);
+            }
+        }
+    }
+
+    fn record_charge_unlocked(&self, id: &str, billed_micros: i64, now_ms: i64) {
+        let today = utc_day(now_ms);
         let res = self.db.with(|c| {
             c.execute(
                 "UPDATE gateway_sub_keys
-                 SET used_micros = used_micros + ?2, updated_at = ?3
+                 SET used_micros = used_micros + ?2,
+                     daily_used_micros = CASE
+                         WHEN daily_day_utc < ?4 THEN ?2
+                         WHEN daily_day_utc = ?4 THEN daily_used_micros + ?2
+                         ELSE daily_used_micros
+                     END,
+                     daily_day_utc = CASE
+                         WHEN daily_day_utc < ?4 THEN ?4
+                         ELSE daily_day_utc
+                     END,
+                     updated_at = ?3
                  WHERE id = ?1",
-                params![id, billed_micros, now_iso()],
+                params![id, billed_micros, now_iso(), today],
             )
         });
         if let Err(err) = res {
@@ -1295,44 +1669,52 @@ impl SubKeyStore {
         }
     }
 
-    /// 结清当前周期：刷盘账本、把 `used_micros` 归零并把 `period_anchor_ms` 推进到此刻之后，开启新计费周期。
+    /// 结清当前周期：刷盘账本、把 `used_micros` / `daily_used_micros` 归零并把 `period_anchor_ms` 推进到此刻之后，开启新计费周期。
     pub fn settle_reset(&self, id: &str, ledger: Option<&Ledger>) -> Result<SubKeyView> {
         if let Some(l) = ledger {
             l.flush();
         }
-        let row = self.read_row(id)?;
-        let last_req_ms: i64 = self
-            .db
-            .read(|c| {
-                c.query_row(
-                    "SELECT COALESCE(MAX(at_ms), 0) FROM gateway_requests WHERE sub_key_id = ?1",
-                    [&row.id],
-                    |r| r.get(0),
+        {
+            let _charge_guard = self.charge_lock.lock().expect("sub-key charge lock");
+            let row = self.read_row(id)?;
+            let last_req_ms: i64 = self
+                .db
+                .read(|c| {
+                    c.query_row(
+                        "SELECT COALESCE(MAX(at_ms), 0) FROM gateway_requests WHERE sub_key_id = ?1",
+                        [&row.id],
+                        |r| r.get(0),
+                    )
+                })
+                .unwrap_or(0);
+            let min_next = row
+                .period_anchor_ms
+                .saturating_add(1)
+                .max(last_req_ms.saturating_add(1));
+            let next_anchor = ledger::advance_clock_past(min_next);
+            let today = utc_day(next_anchor);
+            let now = now_iso();
+
+            self.db.with(|c| {
+                c.execute(
+                    "UPDATE gateway_sub_keys
+                     SET used_micros = 0, daily_used_micros = 0, daily_day_utc = ?4,
+                         period_anchor_ms = ?2, updated_at = ?3
+                     WHERE id = ?1",
+                    params![row.id, next_anchor, now, today],
                 )
-            })
-            .unwrap_or(0);
-        let min_next = row
-            .period_anchor_ms
-            .saturating_add(1)
-            .max(last_req_ms.saturating_add(1));
-        let next_anchor = ledger::advance_clock_past(min_next);
-        let now = now_iso();
+            })?;
 
-        self.db.with(|c| {
-            c.execute(
-                "UPDATE gateway_sub_keys
-                 SET used_micros = 0, period_anchor_ms = ?2, updated_at = ?3
-                 WHERE id = ?1",
-                params![row.id, next_anchor, now],
-            )
-        })?;
-
-        if let Some(rt) = self.keyring.read().expect("keyring").by_id.get(&row.id) {
-            rt.used_micros.store(0, Ordering::SeqCst);
-            rt.period_anchor_ms.store(next_anchor, Ordering::SeqCst);
+            if let Some(rt) = self.keyring.read().expect("keyring").by_id.get(&row.id) {
+                rt.used_micros.store(0, Ordering::SeqCst);
+                rt.period_anchor_ms.store(next_anchor, Ordering::SeqCst);
+                let _guard = rt.daily_lock.lock().expect("daily quota lock");
+                rt.daily_used_micros.store(0, Ordering::Release);
+                rt.daily_day_utc.store(today, Ordering::Release);
+            }
         }
 
-        self.get(&row.id)
+        self.get(id)
     }
 
     /// 生成当前计费周期的对账单与可直接复制发微信 / Markdown 的结算收据。
@@ -1926,5 +2308,292 @@ mod tests {
                 .status(),
             401
         );
+    }
+
+    #[test]
+    fn allows_model_supports_empty_exact_case_insensitive_and_wildcards() {
+        let (_db, store, _ledger) = setup();
+        let open_key = store
+            .create(SubKeyInput {
+                label: "Open Models".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let open_rt = store
+            .keyring()
+            .read()
+            .unwrap()
+            .sub_key_by_id(&open_key.sub_key.id)
+            .unwrap();
+        assert!(open_rt.allows_model("anything/goes"));
+
+        let restricted = store
+            .create(SubKeyInput {
+                label: "Scoped Models".into(),
+                allowed_models: Some(vec![
+                    "*-free".into(),
+                    "DeepSeek-*".into(),
+                    "*coder*".into(),
+                    "qwen-code/*".into(),
+                    "openai/gpt-4o-mini".into(),
+                    "bge-m3".into(),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            restricted.sub_key.allowed_models,
+            Some(vec![
+                "*-free".into(),
+                "deepseek-*".into(),
+                "*coder*".into(),
+                "qwen-code/*".into(),
+                "openai/gpt-4o-mini".into(),
+                "bge-m3".into(),
+            ])
+        );
+        let rt = store
+            .keyring()
+            .read()
+            .unwrap()
+            .sub_key_by_id(&restricted.sub_key.id)
+            .unwrap();
+        assert!(rt.allows_model("opencode-zen/big-pickle-free"));
+        assert!(rt.allows_model("provider/DEEPSEEK-V3"));
+        assert!(rt.allows_model("models/qwen3-coder-plus"));
+        assert!(rt.allows_model("qwen-code/any-model"));
+        assert!(rt.allows_model("models/qwen-code/other-model"));
+        assert!(rt.allows_model("openai/gpt-4o-mini"));
+        assert!(rt.allows_model("provider/bge-m3"));
+        assert!(rt.allows_model("BGE-M3"));
+
+        assert!(!rt.allows_model("anthropic/claude-opus-5"));
+        assert!(!rt.allows_model("anthropic/gpt-4o-mini"));
+        assert!(!rt.allows_model("evil/openai/gpt-4o-mini"));
+        assert!(!rt.allows_model("other/not-allowed"));
+
+        // 单独测试 "*" 与多段通配 "claude-*-4*"。
+        let star = store
+            .create(SubKeyInput {
+                label: "Star".into(),
+                allowed_models: Some(vec!["*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let star_rt = store
+            .keyring()
+            .read()
+            .unwrap()
+            .sub_key_by_id(&star.sub_key.id)
+            .unwrap();
+        assert!(star_rt.allows_model("anthropic/claude-sonnet-5"));
+
+        let multi = store
+            .create(SubKeyInput {
+                label: "Multi".into(),
+                allowed_models: Some(vec!["claude-*-4*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let multi_rt = store
+            .keyring()
+            .read()
+            .unwrap()
+            .sub_key_by_id(&multi.sub_key.id)
+            .unwrap();
+        assert!(multi_rt.allows_model("anthropic/claude-sonnet-4-6"));
+        assert!(!multi_rt.allows_model("anthropic/claude-sonnet-5"));
+    }
+
+    #[test]
+    fn daily_quota_rolls_over_at_utc_midnight_and_patch_clears_fields() {
+        let (db, store, _ledger) = setup();
+        let created = store
+            .create(SubKeyInput {
+                label: "Daily Cap".into(),
+                allowed_models: Some(vec!["gpt-*".into()]),
+                quota_micros: Some(100_000),
+                daily_quota_micros: Some(20_000),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = created.sub_key.id.clone();
+        let rt = store.keyring().read().unwrap().sub_key_by_id(&id).unwrap();
+
+        let day0_ms = ledger::now_ms();
+        let day0 = utc_day(day0_ms);
+        assert_eq!(created.sub_key.daily_quota_micros, Some(20_000));
+        assert_eq!(created.sub_key.daily_used_micros, 0);
+        assert_eq!(created.sub_key.daily_day_utc, day0);
+
+        rt.add_used_micros_at(20_000, day0_ms);
+        store.record_charge_at(&id, 20_000, day0_ms);
+        let err = rt.check_quota_at(day0_ms).unwrap_err();
+        assert_eq!(err.status(), 402);
+        assert_eq!(err.message(), "sub-key daily quota exceeded");
+        let view_day0 = store.get(&id).unwrap();
+        assert_eq!(view_day0.used_micros, 20_000);
+        assert_eq!(view_day0.daily_used_micros, 20_000);
+
+        // 跨过 UTC 午夜后，日用量自动归零，总用量仍保留。
+        let day1_ms = (day0 + 1) * MS_PER_UTC_DAY + 1_000;
+        assert_eq!(rt.current_daily_used(day1_ms), 0);
+        assert!(rt.check_quota_at(day1_ms).is_ok());
+
+        rt.add_used_micros_at(5_000, day1_ms);
+        store.record_charge_at(&id, 5_000, day1_ms);
+        let (db_used, db_daily_used, db_day): (i64, i64, i64) = db
+            .read(|c| {
+                c.query_row(
+                    "SELECT used_micros, daily_used_micros, daily_day_utc FROM gateway_sub_keys WHERE id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(db_used, 25_000);
+        assert_eq!(db_daily_used, 5_000);
+        assert_eq!(db_day, day0 + 1);
+
+        // Patch 传 [] 清空 allowed_models，传 <= 0 清空 daily_quota_micros。
+        let cleared = store
+            .update(
+                &id,
+                SubKeyPatch {
+                    allowed_models: Some(vec![]),
+                    daily_quota_micros: Some(-1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cleared.allowed_models, None);
+        assert_eq!(cleared.daily_quota_micros, None);
+    }
+
+    #[test]
+    fn sub_key_store_migrates_legacy_table_idempotently() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        db.with(|c| {
+            c.execute_batch(
+                "DROP TABLE gateway_sub_keys;
+                 CREATE TABLE gateway_sub_keys (
+                   id                 TEXT PRIMARY KEY,
+                   label              TEXT NOT NULL,
+                   key_hash           TEXT UNIQUE NOT NULL,
+                   key_hint           TEXT NOT NULL,
+                   secret_ref         TEXT NOT NULL,
+                   enabled            INTEGER NOT NULL DEFAULT 1,
+                   multiplier_bps     INTEGER NOT NULL DEFAULT 10000,
+                   per_request_micros INTEGER,
+                   allowed_channels   TEXT,
+                   client_routes_json TEXT,
+                   quota_micros       INTEGER,
+                   used_micros        INTEGER NOT NULL DEFAULT 0,
+                   period_anchor_ms   INTEGER NOT NULL,
+                   expires_at_ms      INTEGER,
+                   rpm_limit          INTEGER,
+                   note               TEXT,
+                   created_at         TEXT NOT NULL,
+                   updated_at         TEXT NOT NULL
+                 );",
+            )
+        })
+        .unwrap();
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::durable_for_tests());
+        let _store1 = SubKeyStore::load(db.clone(), secrets.clone(), Some("tok_test_1".into()));
+        let store2 = SubKeyStore::load(db, secrets, Some("tok_test_1".into()));
+        let created = store2
+            .create(SubKeyInput {
+                label: "Migrated".into(),
+                allowed_models: Some(vec!["deepseek-*".into()]),
+                daily_quota_micros: Some(10_000),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            created.sub_key.allowed_models,
+            Some(vec!["deepseek-*".into()])
+        );
+        assert_eq!(created.sub_key.daily_quota_micros, Some(10_000));
+    }
+
+    #[test]
+    fn patch_preserves_unspecified_fields_and_charge_at_survives_update_and_midnight() {
+        let (db, store, _ledger) = setup();
+        let created = store
+            .create(SubKeyInput {
+                label: "Inflight".into(),
+                allowed_models: Some(vec!["*rerank*".into(), "qwen3-*".into()]),
+                daily_quota_micros: Some(15_000),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = created.sub_key.id.clone();
+        let old_rt = store.keyring().read().unwrap().sub_key_by_id(&id).unwrap();
+
+        // allows_scoped_model 绝不让裸通配 *rerank* 误匹配供应商/渠道显示名。
+        assert!(!old_rt.allows_scoped_model("rerank-hub/whisper-1"));
+        assert!(!old_rt.allows_model("whisper-1"));
+        assert!(old_rt.allows_model("bge-reranker-v2-m3"));
+
+        // Patch 传 None 必须保留 allowed_models 与 daily_quota_micros 不变。
+        let updated = store
+            .update(
+                &id,
+                SubKeyPatch {
+                    label: Some("Inflight Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.label, "Inflight Renamed");
+        assert_eq!(
+            updated.allowed_models,
+            Some(vec!["*rerank*".into(), "qwen3-*".into()])
+        );
+        assert_eq!(updated.daily_quota_micros, Some(15_000));
+
+        // 模拟在途请求仍持有 old_rt，在 update() 替换 KeyRing 后完成扣费。
+        let day0_ms = ledger::now_ms();
+        let day0 = utc_day(day0_ms);
+        store.charge_at(&old_rt, 4_000, day0_ms);
+        let new_rt = store.keyring().read().unwrap().sub_key_by_id(&id).unwrap();
+        assert_eq!(old_rt.used_micros.load(Ordering::Relaxed), 4_000);
+        assert_eq!(new_rt.used_micros.load(Ordering::Relaxed), 4_000);
+        assert_eq!(new_rt.current_daily_used(day0_ms), 4_000);
+
+        // 跨 UTC 午夜使用同一时间戳同时落库与更新内存。
+        let day1_ms = (day0 + 1) * MS_PER_UTC_DAY + 2_000;
+        store.charge_at(&old_rt, 2_500, day1_ms);
+        assert_eq!(new_rt.used_micros.load(Ordering::Relaxed), 6_500);
+        assert_eq!(new_rt.current_daily_used(day1_ms), 2_500);
+        let (db_used, db_daily_used, db_day): (i64, i64, i64) = db
+            .read(|c| {
+                c.query_row(
+                    "SELECT used_micros, daily_used_micros, daily_day_utc FROM gateway_sub_keys WHERE id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!((db_used, db_daily_used, db_day), (6_500, 2_500, day0 + 1));
+
+        // 显式清空语义：Some(vec![]) 清空 allowed_models，Some(0) 清空 daily_quota_micros。
+        let cleared = store
+            .update(
+                &id,
+                SubKeyPatch {
+                    allowed_models: Some(vec![]),
+                    daily_quota_micros: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cleared.allowed_models, None);
+        assert_eq!(cleared.daily_quota_micros, None);
+        // 清空配置时不得回退内存计数。
+        let after_clear_rt = store.keyring().read().unwrap().sub_key_by_id(&id).unwrap();
+        assert_eq!(after_clear_rt.used_micros.load(Ordering::Relaxed), 6_500);
+        assert_eq!(after_clear_rt.current_daily_used(day1_ms), 2_500);
     }
 }

@@ -1,6 +1,6 @@
 /**
- * 账号页的品牌化号源视图：承载 12 大内置协议号池（Amazon Quick / Trae IDE / Loomy / QuWork /
- * 商汤小浣熊 / 华为 CodeArts / Kimi Code / 美团 CatPaw / WorkBuddy / 豆包 / 通义 Qwen Code / 心流 iFlow）与 API 渠道（21 预设）。
+ * 账号页的品牌化号源视图：承载 14 大内置协议号池（Amazon Quick / Trae IDE / Loomy / QuWork /
+ * 商汤小浣熊 / 华为 CodeArts / Kimi Code / 美团 CatPaw / WorkBuddy / 豆包 / 通义 Qwen Code / 心流 iFlow / 百炼 Coding Plan / OpenCode Zen）与 API 渠道（25 预设）。
  *
  * - 每个内置号池顶部提供能力驱动的标准化引导条（一键同步本机客户端 / 扫码与设备码登录 / 折叠批量粘贴）；
  * - 实时按对应通道读取网关接力状态（冷却 / 当前主用 / 耗尽）；
@@ -103,6 +103,8 @@ const QUOTA_CAPABLE_POOLS = new Set<BuiltinPoolCategory>([
   "kimicode",
   "qwen-code",
   "iflow",
+  "bailian-coding",
+  "opencode-zen",
 ]);
 
 /** 支持每日签到/福利领取的内置号池（Kimi Code 仅支持额度同步，无每日签到接口）。 */
@@ -263,6 +265,18 @@ const BRAND_PASTE_META: Record<BuiltinPoolCategory, BrandPasteMeta> = {
     pasteHint:
       "推荐使用上方「官方隔离窗口登录」（自动捕获 BXAuth）或「一键同步本机 ~/.iflow」；手动粘贴支持 sk-... API Key、BXAuth=... Cookie、Netscape Cookie 行或 ~/.iflow/settings.json。",
   },
+  "bailian-coding": {
+    subtitle: "支持阿里云百炼 Coding Plan 国内版（coding.dashscope.aliyuncs.com）与国际版（coding-intl.dashscope.aliyuncs.com），一键同步本机配置或粘贴 sk-sp-* Key。",
+    pastePlaceholder: "bailian-1----sk-sp-...\nsk-sp-...",
+    pasteHint:
+      "选择国内版或国际版区域后粘贴 sk-sp-* API Key（每行一条或 备注----sk-sp-...），网关会自动附加 Coding Plan 所需 User-Agent。",
+  },
+  "opencode-zen": {
+    subtitle: "免注册即可 1 键启用 OpenCode Zen 免费公共池，也支持一键同步本机 OpenCode auth.json 或粘贴 oc_sk_* API Key。",
+    pastePlaceholder: "zen-1----oc_sk_...\noc_sk_...\n或填入 public 启用免费公共池",
+    pasteHint:
+      '点击上方「启用 Zen 免费公共池」即可免注册激活免费编程模型；也可一键同步本机 OpenCode 凭证，或粘贴 oc_sk_* Key / auth.json（备注----oc_sk_...）。',
+  },
 };
 
 function categoryOf(p: KeyProvider): ProviderCategory {
@@ -308,6 +322,7 @@ export function ProviderAccounts({
   const isQuotaCapable = isBuiltinPool && QUOTA_CAPABLE_POOLS.has(category);
   const isCheckinCapable = isBuiltinPool && CHECKIN_CAPABLE_POOLS.has(category);
   const isQwenCode = category === "qwen-code";
+  const isOpencodeZen = category === "opencode-zen";
   const isDeviceOauthPool = category === "kimicode" || isQwenCode;
   const deviceOauthLabel = isQwenCode ? "Qwen Code" : "Kimi Code";
 
@@ -336,6 +351,7 @@ export function ProviderAccounts({
   const [quickLines, setQuickLines] = useState("");
   const [quickBusy, setQuickBusy] = useState(false);
   const [syncingLocal, setSyncingLocal] = useState(false);
+  const [enablingZenFree, setEnablingZenFree] = useState(false);
   const [poolRisk, setPoolRisk] = useState<RiskPreselectValue>(DEFAULT_RISK_PRESELECT);
 
   // 豆包探测与内置三模登录（官方隔离窗口 + 直连扫码 + 手机验证码）状态
@@ -1693,6 +1709,24 @@ export function ProviderAccounts({
     }
   }
 
+  async function enableZenFreePool() {
+    setEnablingZenFree(true);
+    try {
+      const saved = await gateway.opencodeZenEnableFree();
+      await load();
+      accountsChanged();
+      gatewayChanged();
+      triggerCatalogRefresh();
+      toast.ok(`已启用 ${saved.name || "OpenCode Zen 免费公共池"}`, {
+        detail: saved.models.length ? `已就绪 ${saved.models.length} 个模型（含免费编程模型）` : undefined,
+      });
+    } catch (err) {
+      toast.error("启用 Zen 免费公共池失败", { detail: errorText(err) });
+    } finally {
+      setEnablingZenFree(false);
+    }
+  }
+
   async function submitQuickImport() {
     const raw = quickLines.trim();
     if (!raw) {
@@ -2009,7 +2043,11 @@ export function ProviderAccounts({
           ? "一键同步本机 ~/.qwen"
           : category === "iflow"
             ? "一键同步本机 ~/.iflow"
-            : "一键同步本机";
+            : category === "opencode-zen"
+              ? "一键同步本机 OpenCode"
+              : category === "bailian-coding"
+                ? "一键同步本机百炼配置"
+                : "一键同步本机";
   const webviewButtonLabel =
     category === "loomy"
       ? webviewOpen
@@ -2058,6 +2096,17 @@ export function ProviderAccounts({
             )}
           </div>
           <div className="prov-brand-bar-acts">
+            {isOpencodeZen ? (
+              <button
+                type="button"
+                className="ti-key is-sm is-ink"
+                disabled={enablingZenFree || syncingLocal}
+                onClick={() => void enableZenFreePool()}
+              >
+                {enablingZenFree ? <Spinner /> : <Icon name="globe" size={13} />}
+                <span>{enablingZenFree ? "启用中…" : "启用 Zen 免费公共池"}</span>
+              </button>
+            ) : null}
             {hasDoubaoQr ? (
               <button
                 type="button"
@@ -2121,8 +2170,8 @@ export function ProviderAccounts({
             {canLocalHarvest ? (
               <button
                 type="button"
-                className={`ti-key is-sm${preferLocalSyncPrimary || (!hasDoubaoQr && !isDeviceOauthPool && !hasWebviewPool) ? " is-ink" : ""}`}
-                disabled={syncingLocal || (category === "doubao" && probingDoubao)}
+                className={`ti-key is-sm${preferLocalSyncPrimary || (!isOpencodeZen && !hasDoubaoQr && !isDeviceOauthPool && !hasWebviewPool) ? " is-ink" : ""}`}
+                disabled={syncingLocal || enablingZenFree || (category === "doubao" && probingDoubao)}
                 onClick={() => void syncLocalClient()}
               >
                 {syncingLocal ? <Spinner /> : <Icon name="download" size={13} />}
@@ -3150,7 +3199,11 @@ export function ProviderAccounts({
                       ? "推荐使用免装 CLI 设备码授权登录（兼容国内/国际站与额度同步），也可一键同步本机凭证或批量粘贴。"
                       : category === "iflow"
                         ? "推荐使用官方隔离窗口自动捕获 BXAuth 会话换取 API Key，也可一键同步本机 ~/.iflow 凭证或批量粘贴。"
-                        : category === "amazon-quick"
+                        : category === "opencode-zen"
+                          ? "无需注册，直接点击「启用 Zen 免费公共池」即可激活免费编程模型；也可一键同步本机 OpenCode 凭证或批量粘贴 oc_sk_* Key。"
+                          : category === "bailian-coding"
+                            ? "支持阿里云百炼 Coding Plan 国内版与国际版（sk-sp-* Key + Coding UA），可一键同步本机配置或批量粘贴。"
+                            : category === "amazon-quick"
                           ? `推荐优先使用「一键同步本机客户端 / Outpost」自动导入本机 ${brandLabel} 登录态，亦支持官方隔离窗口或批量粘贴凭证。`
                           : category === "quwork"
                             ? "推荐优先使用「一键同步本机客户端」自动导入本机微服 QuWork 桌面端会话，亦支持官方隔离窗口或批量粘贴凭证。"
@@ -3162,6 +3215,17 @@ export function ProviderAccounts({
               </p>
             </div>
             <div className="prov-pool-empty-acts">
+              {isOpencodeZen ? (
+                <button
+                  type="button"
+                  className="ti-key is-sm is-ink"
+                  disabled={enablingZenFree || syncingLocal}
+                  onClick={() => void enableZenFreePool()}
+                >
+                  {enablingZenFree ? <Spinner /> : <Icon name="globe" size={13} />}
+                  <span>{enablingZenFree ? "启用中…" : "启用 Zen 免费公共池"}</span>
+                </button>
+              ) : null}
               {preferLocalSyncPrimary && canLocalHarvest ? (
                 <button
                   type="button"
@@ -3214,7 +3278,7 @@ export function ProviderAccounts({
                 <button
                   type="button"
                   className="ti-key is-sm"
-                  disabled={syncingLocal || (category === "doubao" && probingDoubao)}
+                  disabled={syncingLocal || enablingZenFree || (category === "doubao" && probingDoubao)}
                   onClick={() => void syncLocalClient()}
                 >
                   {syncingLocal ? <Spinner /> : <Icon name="download" size={13} />}

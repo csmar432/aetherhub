@@ -425,6 +425,8 @@ fn looks_like_credential_line(line: &str) -> bool {
         || t.starts_with("gho_")
         || t.starts_with("github_pat_")
         || t.starts_with("rt_")
+        || t.starts_with("sk-sp-")
+        || t.starts_with("oc_sk_")
 }
 
 fn is_valid_json_stream(s: &str) -> bool {
@@ -866,6 +868,42 @@ fn flatten_json_entries(
                 }
             }
 
+            // 1b. OpenCode auth.json: {"opencode": {"type": "api", "key": "..."}}
+            if let Some(Value::Object(oc_map)) = map.get("opencode") {
+                let oc_key = ["key", "api_key", "apiKey", "token"].iter().find_map(|k| {
+                    oc_map
+                        .get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+                if let Some(k) = oc_key {
+                    if !has_direct_credential_fields(&map) {
+                        let mut oc_obj = oc_map.clone();
+                        oc_obj
+                            .entry("platform".to_string())
+                            .or_insert_with(|| Value::String("opencode-zen".to_string()));
+                        oc_obj
+                            .entry("api_key".to_string())
+                            .or_insert(Value::String(k));
+                        push_unique(
+                            &mut local_notes,
+                            "已解包 OpenCode auth.json（opencode.key）",
+                        );
+                        for n in &local_notes {
+                            push_unique(global_repairs, n);
+                        }
+                        out.push(RawEntry::Json {
+                            value: Value::Object(oc_obj),
+                            pre_repaired: true,
+                            notes: local_notes,
+                        });
+                        return;
+                    }
+                }
+            }
+
             let outer_plat = map
                 .get("platform")
                 .or_else(|| map.get("vendor"))
@@ -1150,6 +1188,10 @@ pub fn canonical_platform_name(raw: &str) -> Option<&'static str> {
             Some("qwen-code")
         }
         "iflow" | "iflow-cli" | "iflow_cli" | "xinliu" => Some("iflow"),
+        "bailian-coding" | "bailian_coding" | "dashscope-coding" | "bailian-coding-plan" => {
+            Some("bailian-coding")
+        }
+        "opencode-zen" | "opencode_zen" | "opencode" | "zen" => Some("opencode-zen"),
         "catpaw" | "cat-paw" | "cat_paw" | "catdesk" | "meituan-catpaw" => Some("catpaw"),
         "copilot" | "github-copilot" | "github_copilot" | "gh-copilot" | "gh_copilot" => {
             Some("copilot")
@@ -1352,6 +1394,14 @@ fn sniff_platform_from_url(url: &str) -> Option<&'static str> {
     {
         return Some("iflow");
     }
+    if lower.contains("coding.dashscope.aliyuncs.com")
+        || lower.contains("coding-intl.dashscope.aliyuncs.com")
+    {
+        return Some("bailian-coding");
+    }
+    if lower.contains("opencode.ai/zen") {
+        return Some("opencode-zen");
+    }
     if lower.contains("plato.ai.aws.dev")
         || lower.contains("quick.aws.com")
         || lower.contains("quicksight.aws.amazon.com")
@@ -1379,6 +1429,7 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
         .or_else(|| item.get("tokens"))
         .or_else(|| item.get("auth"))
         .or_else(|| item.get("token"))
+        .or_else(|| item.get("env"))
         .filter(|v| v.is_object())
         .unwrap_or(item);
 
@@ -1397,6 +1448,8 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
                 "tenantUrl",
                 "api_host",
                 "account_host",
+                "ANTHROPIC_BASE_URL",
+                "DASHSCOPE_BASE_URL",
             ],
         ),
         str_field(
@@ -1413,6 +1466,8 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
                 "tenantUrl",
                 "api_host",
                 "account_host",
+                "ANTHROPIC_BASE_URL",
+                "DASHSCOPE_BASE_URL",
             ],
         ),
     ];
@@ -1524,6 +1579,12 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
 
     if has_iflow_bxauth_json(item) {
         return Some("iflow");
+    }
+
+    if let Some(oc_val) = item.get("opencode") {
+        if str_field(oc_val, &["key", "api_key", "apiKey", "token"]).is_some() {
+            return Some("opencode-zen");
+        }
     }
 
     if item.get("sncsSession").is_some()
@@ -1682,7 +1743,17 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
     let api_key = str_field(creds, &["api_key", "apiKey", "setup_token", "setupToken"])
         .or_else(|| str_field(item, &["api_key", "apiKey", "setup_token", "setupToken"]));
 
-    for raw_k in [api_key, access].into_iter().flatten() {
+    let env_key_1 = str_field(creds, &["BAILIAN_CODING_API_KEY"])
+        .or_else(|| str_field(item, &["BAILIAN_CODING_API_KEY"]));
+    let env_key_2 = str_field(creds, &["ANTHROPIC_AUTH_TOKEN"])
+        .or_else(|| str_field(item, &["ANTHROPIC_AUTH_TOKEN"]));
+    let env_key_3 = str_field(creds, &["DASHSCOPE_API_KEY"])
+        .or_else(|| str_field(item, &["DASHSCOPE_API_KEY"]));
+
+    for raw_k in [api_key, access, env_key_1, env_key_2, env_key_3]
+        .into_iter()
+        .flatten()
+    {
         let k = strip_bearer_prefix(raw_k);
         if k.starts_with("sk-ant-") {
             return Some("claude");
@@ -1704,6 +1775,12 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
         }
         if k.starts_with("ghu_") || k.starts_with("gho_") || k.starts_with("github_pat_") {
             return Some("copilot");
+        }
+        if k.starts_with("sk-sp-") {
+            return Some("bailian-coding");
+        }
+        if k.starts_with("oc_sk_") {
+            return Some("opencode-zen");
         }
     }
 
@@ -1942,6 +2019,15 @@ pub fn classify_plain_line(line: &str, explicit_hint: Option<&str>) -> Option<&'
     }
     if bare.starts_with("crsr_") {
         return Some("cursor");
+    }
+    for seg in bare.split("----").map(str::trim) {
+        let tok_part = strip_bearer_prefix(seg);
+        if tok_part.starts_with("sk-sp-") {
+            return Some("bailian-coding");
+        }
+        if tok_part.starts_with("oc_sk_") {
+            return Some("opencode-zen");
+        }
     }
 
     let decoded_sep = bare.replace("%3A%3A", "::").replace("%3a%3a", "::");
@@ -2617,6 +2703,27 @@ fn extract_primary_json_token(platform: &str, item: &Value) -> Option<String> {
             "authToken",
             "aiOnlyToken",
         ]
+    } else if platform == "bailian-coding" {
+        &[
+            "api_key",
+            "apiKey",
+            "key",
+            "token",
+            "access_token",
+            "accessToken",
+            "BAILIAN_CODING_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "DASHSCOPE_API_KEY",
+        ]
+    } else if platform == "opencode-zen" {
+        &[
+            "api_key",
+            "apiKey",
+            "key",
+            "token",
+            "access_token",
+            "accessToken",
+        ]
     } else {
         &[
             "access_token",
@@ -3001,6 +3108,12 @@ fn validate_channel_json_rules(
         }
         "iflow" if primary_token.is_none() && !has_refresh && !has_iflow_bxauth_json(item) => {
             return Err("iFlow 凭证缺少 BXAuth Cookie 或有效 apiKey/token，已拦截".to_string());
+        }
+        "bailian-coding" if primary_token.is_none() => {
+            return Err("百炼 Coding Plan 凭证缺少 API Key，已拦截".to_string());
+        }
+        "opencode-zen" if primary_token.is_none() => {
+            return Err("OpenCode Zen 凭证缺少 API Key，已拦截".to_string());
         }
         _ => {}
     }
@@ -3441,6 +3554,7 @@ fn nested_cred_containers(item: &Value) -> Vec<&Value> {
         "data",
         "session",
         "sncsSession",
+        "env",
     ] {
         if let Some(sub) = item.get(key).filter(|v| v.is_object()) {
             out.push(sub);
@@ -4329,5 +4443,133 @@ mod tests {
             "name": "qwen-relay"
         });
         assert_eq!(classify_json_item(&relay_qwen_name, None), Some("provider"));
+    }
+
+    #[test]
+    fn bailian_coding_and_opencode_zen_auto_classify_without_colliding_with_dashscope() {
+        let empty = ExistingCredSnapshot::new();
+
+        // Bare "bailian" must NOT alias to bailian-coding
+        assert_eq!(canonical_platform_name("bailian"), None);
+        assert_eq!(
+            canonical_platform_name("bailian-coding"),
+            Some("bailian-coding")
+        );
+        assert_eq!(
+            canonical_platform_name("opencode-zen"),
+            Some("opencode-zen")
+        );
+
+        // sk-sp- plain line and named line -> bailian-coding
+        let sp_plain = audit_and_sanitize("sk-sp-test1", &GuardOptions::default(), &empty);
+        assert_eq!(sp_plain.ready.len(), 1);
+        assert_eq!(sp_plain.ready[0].platform, "bailian-coding");
+
+        let sp_named =
+            audit_and_sanitize("cn-plan----sk-sp-test1", &GuardOptions::default(), &empty);
+        assert_eq!(sp_named.ready.len(), 1);
+        assert_eq!(sp_named.ready[0].platform, "bailian-coding");
+
+        // coding & coding-intl URLs -> bailian-coding; regular dashscope -> provider
+        assert_eq!(
+            classify_json_item(
+                &json!({"base_url": "https://coding.dashscope.aliyuncs.com/v1", "api_key": "tok_test_1"}),
+                None
+            ),
+            Some("bailian-coding")
+        );
+        assert_eq!(
+            classify_json_item(
+                &json!({"base_url": "https://coding-intl.dashscope.aliyuncs.com/v1", "api_key": "tok_test_1"}),
+                None
+            ),
+            Some("bailian-coding")
+        );
+        assert_eq!(
+            classify_json_item(
+                &json!({"base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "api_key": "tok_test_1"}),
+                None
+            ),
+            Some("provider")
+        );
+
+        // oc_sk_ plain line, opencode.ai/zen URL, and OpenCode auth.json -> opencode-zen
+        let oc_plain = audit_and_sanitize("oc_sk_test1", &GuardOptions::default(), &empty);
+        assert_eq!(oc_plain.ready.len(), 1);
+        assert_eq!(oc_plain.ready[0].platform, "opencode-zen");
+
+        let oc_named =
+            audit_and_sanitize("my-zen----oc_sk_test1", &GuardOptions::default(), &empty);
+        assert_eq!(oc_named.ready.len(), 1);
+        assert_eq!(oc_named.ready[0].platform, "opencode-zen");
+
+        assert_eq!(
+            classify_json_item(
+                &json!({"base_url": "https://opencode.ai/zen/v1", "api_key": "public"}),
+                None
+            ),
+            Some("opencode-zen")
+        );
+        let auth_json = r#"{"opencode":{"type":"api","key":"oc_test_1"}}"#;
+        let auth_batch = audit_and_sanitize(auth_json, &GuardOptions::default(), &empty);
+        assert_eq!(auth_batch.ready.len(), 1, "{:?}", auth_batch.inspect.items);
+        assert_eq!(auth_batch.ready[0].platform, "opencode-zen");
+        assert_eq!(auth_batch.inspect.blocked_count, 0);
+        match &auth_batch.ready[0].payload {
+            PreparedPayload::Json(v) => {
+                assert_eq!(v.get("api_key").and_then(Value::as_str), Some("oc_test_1"));
+            }
+            PreparedPayload::PlainLine(s) => panic!("expected json payload, got {s}"),
+        }
+
+        // 3-field plain lines with email----pass----token must NOT fall through to cursor
+        let sp_3part = audit_and_sanitize(
+            "user@example.com----pass----sk-sp-test1",
+            &GuardOptions::default(),
+            &empty,
+        );
+        assert_eq!(sp_3part.ready.len(), 1);
+        assert_eq!(sp_3part.ready[0].platform, "bailian-coding");
+
+        let oc_3part = audit_and_sanitize(
+            "user@example.com----pass----oc_sk_test1",
+            &GuardOptions::default(),
+            &empty,
+        );
+        assert_eq!(oc_3part.ready.len(), 1);
+        assert_eq!(oc_3part.ready[0].platform, "opencode-zen");
+
+        // Claude/Qwen settings.json with nested env must classify and pass Ready
+        let claude_settings = r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-sp-test1","ANTHROPIC_BASE_URL":"https://coding-intl.dashscope.aliyuncs.com/apps/anthropic"}}"#;
+        let claude_batch = audit_and_sanitize(claude_settings, &GuardOptions::default(), &empty);
+        assert_eq!(
+            claude_batch.ready.len(),
+            1,
+            "{:?}",
+            claude_batch.inspect.items
+        );
+        assert_eq!(claude_batch.ready[0].platform, "bailian-coding");
+        assert_eq!(claude_batch.inspect.blocked_count, 0);
+
+        let qwen_settings = r#"{"env":{"DASHSCOPE_API_KEY":"sk-sp-test2"}}"#;
+        let qwen_batch = audit_and_sanitize(qwen_settings, &GuardOptions::default(), &empty);
+        assert_eq!(qwen_batch.ready.len(), 1, "{:?}", qwen_batch.inspect.items);
+        assert_eq!(qwen_batch.ready[0].platform, "bailian-coding");
+        assert_eq!(qwen_batch.inspect.blocked_count, 0);
+
+        let env_url_only = r#"{"env":{"BAILIAN_CODING_API_KEY":"tok_test_1","DASHSCOPE_BASE_URL":"https://coding.dashscope.aliyuncs.com/v1"}}"#;
+        let env_url_batch = audit_and_sanitize(env_url_only, &GuardOptions::default(), &empty);
+        assert_eq!(
+            env_url_batch.ready.len(),
+            1,
+            "{:?}",
+            env_url_batch.inspect.items
+        );
+        assert_eq!(env_url_batch.ready[0].platform, "bailian-coding");
+
+        // Regular non-sk-sp DashScope env settings must NOT misclassify as bailian-coding
+        let regular_ds = r#"{"env":{"DASHSCOPE_API_KEY":"sk-regular-1","ANTHROPIC_BASE_URL":"https://dashscope.aliyuncs.com/compatible-mode/v1"}}"#;
+        let regular_v: Value = serde_json::from_str(regular_ds).unwrap();
+        assert_ne!(classify_json_item(&regular_v, None), Some("bailian-coding"));
     }
 }

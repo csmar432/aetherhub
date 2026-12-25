@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CLIENT_IDS, DEFAULT_ROUTE, go, NAV_GROUPS, navOwns, parseRoute, routeHash, SECTIONS, SETTINGS_TABS } from "./nav";
-import { channelMeta, routeForChannel } from "../registry/channels";
+import { API_PRESETS, channelMeta, routeForChannel } from "../registry/channels";
 
 describe("route ⇄ hash", () => {
   it("round-trips every primary section", () => {
@@ -137,6 +137,8 @@ describe("route ⇄ hash", () => {
       "doubao",
       "qwen-code",
       "iflow",
+      "bailian-coding",
+      "opencode-zen",
       "presets",
     ] as const) {
       expect(routeHash(go("accounts", { platform: "provider", category: cat }))).toBe(`#accounts/provider?cat=${cat}`);
@@ -144,7 +146,7 @@ describe("route ⇄ hash", () => {
     }
     expect(routeHash(go("connect", { client: "codex", channel: "chatgpt" }))).toBe("#connect?client=codex&channel=chatgpt");
     expect(parseRoute("#connect?client=codex&channel=chatgpt")).toEqual({ section: "connect", client: "codex", channel: "chatgpt" });
-    for (const client of ["gemini", "qwencode"] as const) {
+    for (const client of ["gemini", "qwencode", "droid", "aider", "goose"] as const) {
       expect(routeHash(go("connect", { client }))).toBe(`#connect?client=${client}`);
       expect(parseRoute(`#connect?client=${client}`)).toEqual({ section: "connect", client });
     }
@@ -208,6 +210,40 @@ describe("sidebar groups", () => {
     expect(routeHash(go("accounts", { platform: "provider", category: "iflow" }))).toBe("#accounts/provider?cat=iflow");
     expect(parseRoute("#accounts/provider?cat=qwen-code")).toEqual({ section: "accounts", platform: "provider", category: "qwen-code" });
     expect(parseRoute("#accounts/provider?cat=iflow")).toEqual({ section: "accounts", platform: "provider", category: "iflow" });
+  });
+
+  it("maps bailian-coding and opencode-zen pool categories, channel routes, and droid/aider/goose clients", () => {
+    for (const client of ["droid", "aider", "goose"] as const) {
+      expect(CLIENT_IDS).toContain(client);
+      expect(routeHash(go("connect", { client }))).toBe(`#connect?client=${client}`);
+      expect(parseRoute(`#connect?client=${client}`)).toEqual({ section: "connect", client });
+    }
+
+    expect(channelMeta("bailian-coding")?.apiFormat).toBe("bailian_coding");
+    expect(channelMeta("bailian-coding")?.group).toBe("pools");
+    expect(channelMeta("bailian-coding")?.logoId).toBe("bailian-coding");
+    expect(channelMeta("opencode-zen")?.apiFormat).toBe("opencode_zen");
+    expect(channelMeta("opencode-zen")?.group).toBe("pools");
+    expect(channelMeta("opencode-zen")?.logoId).toBe("opencode-zen");
+    expect(routeForChannel("provider", "bailian-coding")).toEqual({ section: "accounts", platform: "provider", category: "bailian-coding" });
+    expect(routeForChannel("provider", "opencode-zen")).toEqual({ section: "accounts", platform: "provider", category: "opencode-zen" });
+    expect(routeHash(go("accounts", { platform: "provider", category: "bailian-coding" }))).toBe("#accounts/provider?cat=bailian-coding");
+    expect(routeHash(go("accounts", { platform: "provider", category: "opencode-zen" }))).toBe("#accounts/provider?cat=opencode-zen");
+    expect(parseRoute("#accounts/provider?cat=bailian-coding")).toEqual({ section: "accounts", platform: "provider", category: "bailian-coding" });
+    expect(parseRoute("#accounts/provider?cat=opencode-zen")).toEqual({ section: "accounts", platform: "provider", category: "opencode-zen" });
+
+    for (const [client, channel] of [
+      ["droid", "bailian-coding"],
+      ["aider", "bailian-coding"],
+      ["goose", "opencode-zen"],
+    ] as const) {
+      const r = go("connect", { client, channel });
+      expect(routeHash(r)).toBe(`#connect?client=${client}&channel=${channel}`);
+      expect(parseRoute(routeHash(r))).toEqual(r);
+    }
+
+    expect(API_PRESETS.find((p) => p.id === "moonshot")?.label).toBe("Kimi (Moonshot)");
+    expect(API_PRESETS.find((p) => p.id === "moonshot")?.label).not.toContain("/");
   });
 
   it("organizes use group", () => {

@@ -292,6 +292,8 @@ fn matches_local_desktop_prefix(api_format: ApiFormat, name: &str) -> bool {
         ApiFormat::Kimicode => n.starts_with(super::kimicode::LOCAL_PROVIDER_NAME),
         ApiFormat::QwenCode => n.starts_with(super::qwen_code::LOCAL_PROVIDER_NAME),
         ApiFormat::Iflow => n.starts_with(super::iflow::LOCAL_PROVIDER_NAME),
+        ApiFormat::BailianCoding => n.starts_with(super::bailian_coding::LOCAL_PROVIDER_NAME),
+        ApiFormat::OpencodeZen => n.starts_with(super::opencode_zen::LOCAL_PROVIDER_NAME),
         ApiFormat::AmazonQuick => n.starts_with(super::amazon_quick::LOCAL_PROVIDER_NAME),
         ApiFormat::Doubao => n.starts_with("豆包桌面端"),
         _ => false,

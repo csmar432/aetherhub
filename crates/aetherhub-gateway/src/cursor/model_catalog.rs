@@ -351,7 +351,12 @@ pub fn collect_nexus_models_for(
     let mut list = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    let mut add_model = |model_id: String, display_name: String| {
+    let mut add_model = |raw_candidate: &str, model_id: String, display_name: String| {
+        if let Some(sk) = principal.sub_key() {
+            if !sk.allows_model(raw_candidate) && !sk.allows_model(&model_id) {
+                return;
+            }
+        }
         let key = model_id.to_ascii_lowercase();
         if seen.insert(key) {
             list.push((model_id, display_name));
@@ -375,11 +380,16 @@ pub fn collect_nexus_models_for(
 
             // 1. Cursor 下拉列表中的专属接入模型名：如 "kiro-claude-opus-5.5-thinking (AetherHub)"
             add_model(
+                configured,
                 format!("{bare_clean} (AetherHub)"),
                 format!("{bare_clean} (AetherHub)"),
             );
             // 2. 裸模型名兼容项：如 "kiro-claude-opus-5.5-thinking"
-            add_model(bare_clean.to_string(), format!("{bare_clean} (AetherHub)"));
+            add_model(
+                configured,
+                bare_clean.to_string(),
+                format!("{bare_clean} (AetherHub)"),
+            );
         }
 
         // 用户配置的别名
@@ -395,10 +405,15 @@ pub fn collect_nexus_models_for(
                 .trim();
             let bare_clean = aetherhub_store::key_providers::bare_model(bare);
             add_model(
+                alias_clean,
                 format!("{bare_clean} (AetherHub)"),
                 format!("{bare_clean} (AetherHub)"),
             );
-            add_model(bare_clean.to_string(), format!("{bare_clean} (AetherHub)"));
+            add_model(
+                alias_clean,
+                bare_clean.to_string(),
+                format!("{bare_clean} (AetherHub)"),
+            );
         }
     }
 

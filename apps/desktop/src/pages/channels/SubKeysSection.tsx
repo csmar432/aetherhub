@@ -19,6 +19,49 @@ function notifySubKeysChanged() {
   window.dispatchEvent(new Event(SUBKEYS_EVENT));
 }
 
+async function copyToClipboard(text: string, okMsg: string, errMsg: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast.ok(okMsg);
+    return true;
+  } catch (err) {
+    toast.error(errMsg, { detail: err });
+    return false;
+  }
+}
+
+/** 将逗号、中文逗号、分号或换行分隔的模型白名单规范化并按大小写不敏感去重。 */
+function parseAllowedModels(text: string): string[] {
+  const out: string[] = [];
+  for (const raw of text.split(/[\r\n,，;；]+/)) {
+    const item = raw.trim();
+    if (!item) continue;
+    if (out.some((x) => x.toLowerCase() === item.toLowerCase())) continue;
+    out.push(item);
+  }
+  return out;
+}
+
+/** 判断子密钥的 UTC 日账本是否仍停留在今天（兼容 epoch day 与 YYYYMMDD 两种格式）。 */
+function effectiveDailyUsedMicros(k: SubKeyView): number {
+  const day = k.dailyDayUtc ?? 0;
+  if (day <= 0) return 0;
+  const now = new Date();
+  const epochDay = Math.floor(now.getTime() / 86_400_000);
+  const yyyymmdd = now.getUTCFullYear() * 10_000 + (now.getUTCMonth() + 1) * 100 + now.getUTCDate();
+  if (day === epochDay || day === yyyymmdd) {
+    return k.dailyUsedMicros ?? 0;
+  }
+  return 0;
+}
+
+function modelFilterTag(models: string[] | null | undefined): { label: string; title: string } | null {
+  if (!models || models.length === 0) return null;
+  const title = `仅允许模型：${models.join("、")}`;
+  if (models.length <= 2) return { label: `模型: ${models.join(", ")}`, title };
+  return { label: `模型: ${models[0]}, ${models[1]} +${models.length - 2}`, title };
+}
+
 /** 供通道页顶栏页签读取子密钥数量，缓存优先、零闪烁。 */
 export function useSubKeysCount(): number | null {
   const [count, setCount] = useState<number | null>(() => (cachedSubKeys ? cachedSubKeys.length : null));
@@ -166,11 +209,22 @@ export function SubKeysSection({
                   const usedUsd = (k.usedMicros / 1_000_000).toFixed(4);
                   const limitUsd = k.quotaMicros ? `$${(k.quotaMicros / 1_000_000).toFixed(2)}` : "不限额";
                   const mult = `${(k.multiplierBps / 10000).toFixed(2)}×`;
+                  const hasDailyLimit = k.dailyQuotaMicros != null && k.dailyQuotaMicros > 0;
+                  const dailyUsedUsd = hasDailyLimit ? (effectiveDailyUsedMicros(k) / 1_000_000).toFixed(2) : null;
+                  const dailyLimitUsd = hasDailyLimit ? ((k.dailyQuotaMicros ?? 0) / 1_000_000).toFixed(2) : null;
+                  const filterTag = modelFilterTag(k.allowedModels);
                   return (
                     <tr key={k.id} className={k.enabled ? undefined : "is-paused"}>
                       <td>
                         <div className="sk-name">{k.label}</div>
-                        <div className="sk-id mono">{k.id}</div>
+                        <div className="sk-meta-line">
+                          <span className="sk-id mono">{k.id}</span>
+                          {filterTag ? (
+                            <span className="pill tiny mono sk-rule-pill" title={filterTag.title}>
+                              {filterTag.label}
+                            </span>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="mono sk-mask">{k.keyHint}</td>
                       <td>
@@ -181,8 +235,20 @@ export function SubKeysSection({
                       </td>
                       <td className="is-num mono sk-mult">{mult}</td>
                       <td className="is-num mono">
-                        <span className={k.usedMicros > 0 ? "sk-used" : "sk-zero"}>${usedUsd}</span>
-                        <span className="sk-limit"> / {limitUsd}</span>
+                        <div>
+                          <span className={k.usedMicros > 0 ? "sk-used" : "sk-zero"}>${usedUsd}</span>
+                          <span className="sk-limit"> / {limitUsd}</span>
+                        </div>
+                        {hasDailyLimit && dailyUsedUsd !== null && dailyLimitUsd !== null ? (
+                          <div className="sk-daily-row">
+                            <span
+                              className="pill tiny mono sk-rule-pill"
+                              title="今日 UTC 消耗 / 每日预算上限（UTC 零点自动重置）"
+                            >
+                              今日 ${dailyUsedUsd} / ${dailyLimitUsd}
+                            </span>
+                          </div>
+                        ) : null}
                       </td>
                       <td className="is-end">
                         <div className="sk-row-acts">
@@ -273,14 +339,22 @@ function CreateSubKeyModal({
   onCreated: (res: SubKeyCreated) => void;
 }) {
   const [label, setLabel] = useState("");
-  const [multiplier, setMultiplier] = useState(1.0);
+  const [multiplier, setMultiplier] = useState("1");
   const [quota, setQuota] = useState("");
+  const [dailyQuota, setDailyQuota] = useState("");
+  const [allowedModelsText, setAllowedModelsText] = useState("");
   const [rpm, setRpm] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function submit() {
     if (!label.trim()) return;
+    const trimmedMult = multiplier.trim();
+    const mVal = trimmedMult === "" ? 1.0 : Number(trimmedMult);
+    if (!Number.isFinite(mVal) || mVal < 0.1 || mVal > 100) {
+      setError("计费倍率需在 0.1 到 100 之间");
+      return;
+    }
     let quotaMicros: number | null = null;
     if (quota.trim() !== "") {
       const qVal = Number(quota.trim());
@@ -289,6 +363,15 @@ function CreateSubKeyModal({
         return;
       }
       quotaMicros = Math.round(qVal * 1_000_000);
+    }
+    let dailyQuotaMicros: number | null = null;
+    if (dailyQuota.trim() !== "") {
+      const dVal = Number(dailyQuota.trim());
+      if (!Number.isFinite(dVal) || dVal < 0) {
+        setError("每日预算上限必须是非负数字（留空表示不限）");
+        return;
+      }
+      dailyQuotaMicros = Math.round(dVal * 1_000_000);
     }
     let rpmLimit: number | null = null;
     if (rpm.trim() !== "") {
@@ -299,13 +382,16 @@ function CreateSubKeyModal({
       }
       rpmLimit = rVal;
     }
+    const allowedModels = parseAllowedModels(allowedModelsText);
     setBusy(true);
     setError(null);
     try {
       const input: SubKeyInput = {
         label: label.trim(),
-        multiplierBps: Math.round((multiplier || 1.0) * 10000),
+        multiplierBps: Math.round(mVal * 10000),
         quotaMicros,
+        dailyQuotaMicros,
+        allowedModels: allowedModels.length ? allowedModels : null,
         rpmLimit,
       };
       const res = await gatewayApi.subKeyCreate(input);
@@ -369,8 +455,9 @@ function CreateSubKeyModal({
                 step="0.05"
                 min="0.1"
                 max="100"
+                placeholder="1"
                 value={multiplier}
-                onChange={(e) => setMultiplier(parseFloat(e.target.value) || 1.0)}
+                onChange={(e) => setMultiplier(e.target.value)}
               />
               <span className="chn-mult-unit">×</span>
             </div>
@@ -392,6 +479,37 @@ function CreateSubKeyModal({
             />
           </label>
         </div>
+
+        <label className="chn-field">
+          <span className="chn-field-head">
+            <span className="chn-field-k">每日预算上限 (USD / 天，UTC 零点自动重置)</span>
+            <span className="chn-field-hint">可选</span>
+          </span>
+          <input
+            className="chn-input mono"
+            type="number"
+            step="0.5"
+            min="0"
+            placeholder="留空不限每日预算"
+            value={dailyQuota}
+            onChange={(e) => setDailyQuota(e.target.value)}
+          />
+        </label>
+
+        <label className="chn-field">
+          <span className="chn-field-head">
+            <span className="chn-field-k">允许的模型白名单</span>
+            <span className="chn-field-hint">支持 * 通配符，留空允许全部</span>
+          </span>
+          <textarea
+            className="textarea mono"
+            rows={2}
+            placeholder="例如：*-free, deepseek-*, qwen*（逗号或换行分隔）"
+            spellCheck={false}
+            value={allowedModelsText}
+            onChange={(e) => setAllowedModelsText(e.target.value)}
+          />
+        </label>
 
         <label className="chn-field">
           <span className="chn-field-head">
@@ -425,9 +543,9 @@ function KeyRevealModal({
   const [copied, setCopied] = useState(false);
 
   async function copy() {
-    await navigator.clipboard.writeText(result.key);
-    setCopied(true);
-    toast.ok("子密钥已复制到剪贴板");
+    if (await copyToClipboard(result.key, "子密钥已复制到剪贴板", "复制子密钥失败")) {
+      setCopied(true);
+    }
   }
 
   return (
@@ -472,14 +590,28 @@ function EditSubKeyModal({
 }) {
   const [label, setLabel] = useState(subKey.label);
   const [enabled, setEnabled] = useState(subKey.enabled);
-  const [multiplier, setMultiplier] = useState(subKey.multiplierBps / 10000);
+  const [multiplier, setMultiplier] = useState(() => String(subKey.multiplierBps / 10000));
   const [quota, setQuota] = useState(subKey.quotaMicros ? String(subKey.quotaMicros / 1_000_000) : "");
+  const [dailyQuota, setDailyQuota] = useState(
+    subKey.dailyQuotaMicros != null && subKey.dailyQuotaMicros > 0
+      ? String(subKey.dailyQuotaMicros / 1_000_000)
+      : "",
+  );
+  const [allowedModelsText, setAllowedModelsText] = useState(
+    subKey.allowedModels?.length ? subKey.allowedModels.join(", ") : "",
+  );
   const [rpm, setRpm] = useState(subKey.rpmLimit ? String(subKey.rpmLimit) : "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function submit() {
     if (!label.trim()) return;
+    const trimmedMult = multiplier.trim();
+    const mVal = trimmedMult === "" ? 1.0 : Number(trimmedMult);
+    if (!Number.isFinite(mVal) || mVal < 0.1 || mVal > 100) {
+      setError("计费倍率需在 0.1 到 100 之间");
+      return;
+    }
     let quotaMicros = -1;
     if (quota.trim() !== "") {
       const qVal = Number(quota.trim());
@@ -488,6 +620,15 @@ function EditSubKeyModal({
         return;
       }
       quotaMicros = Math.round(qVal * 1_000_000);
+    }
+    let dailyQuotaMicros = -1;
+    if (dailyQuota.trim() !== "") {
+      const dVal = Number(dailyQuota.trim());
+      if (!Number.isFinite(dVal) || dVal < 0) {
+        setError("每日预算上限必须是非负数字（留空表示不限）");
+        return;
+      }
+      dailyQuotaMicros = Math.round(dVal * 1_000_000);
     }
     let rpmLimit = 0;
     if (rpm.trim() !== "") {
@@ -498,14 +639,17 @@ function EditSubKeyModal({
       }
       rpmLimit = rVal;
     }
+    const allowedModels = parseAllowedModels(allowedModelsText);
     setBusy(true);
     setError(null);
     try {
       const patch: SubKeyPatch = {
         label: label.trim(),
         enabled,
-        multiplierBps: Math.round((multiplier || 1.0) * 10000),
+        multiplierBps: Math.round(mVal * 10000),
         quotaMicros,
+        dailyQuotaMicros,
+        allowedModels,
         rpmLimit,
       };
       await gatewayApi.subKeyUpdate(subKey.id, patch);
@@ -566,8 +710,9 @@ function EditSubKeyModal({
                 step="0.05"
                 min="0.1"
                 max="100"
+                placeholder="1"
                 value={multiplier}
-                onChange={(e) => setMultiplier(parseFloat(e.target.value) || 1.0)}
+                onChange={(e) => setMultiplier(e.target.value)}
               />
               <span className="chn-mult-unit">×</span>
             </div>
@@ -588,6 +733,37 @@ function EditSubKeyModal({
             />
           </label>
         </div>
+
+        <label className="chn-field">
+          <span className="chn-field-head">
+            <span className="chn-field-k">每日预算上限 (USD / 天，UTC 零点自动重置)</span>
+            <span className="chn-field-hint">可选</span>
+          </span>
+          <input
+            className="chn-input mono"
+            type="number"
+            step="0.5"
+            min="0"
+            placeholder="留空不限每日预算"
+            value={dailyQuota}
+            onChange={(e) => setDailyQuota(e.target.value)}
+          />
+        </label>
+
+        <label className="chn-field">
+          <span className="chn-field-head">
+            <span className="chn-field-k">允许的模型白名单</span>
+            <span className="chn-field-hint">支持 * 通配符，留空允许全部</span>
+          </span>
+          <textarea
+            className="textarea mono"
+            rows={2}
+            placeholder="例如：*-free, deepseek-*, qwen*（逗号或换行分隔）"
+            spellCheck={false}
+            value={allowedModelsText}
+            onChange={(e) => setAllowedModelsText(e.target.value)}
+          />
+        </label>
 
         <label className="chn-field">
           <span className="chn-field-head">
@@ -621,19 +797,34 @@ function SubKeyStatementModal({
 }) {
   const [statement, setStatement] = useState<SubKeyStatement | null>(null);
   const [cnyRate, setCnyRate] = useState<number>(7.2);
+  const [cnyRateInput, setCnyRateInput] = useState<string>("7.2");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const reqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(
     async (rate: number) => {
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       try {
         const res = await gatewayApi.subKeyStatement(subKeyId, rate);
+        if (!mountedRef.current || seq !== reqSeqRef.current) return;
         setStatement(res);
       } catch (err) {
+        if (!mountedRef.current || seq !== reqSeqRef.current) return;
         toast.error("读取对账单失败", { detail: err });
       } finally {
-        setLoading(false);
+        if (mountedRef.current && seq === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [subKeyId],
@@ -644,10 +835,25 @@ function SubKeyStatementModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load]);
 
+  function commitRate() {
+    const trimmed = cnyRateInput.trim();
+    const parsed = Number(trimmed);
+    if (!trimmed || !Number.isFinite(parsed) || parsed <= 0) {
+      setCnyRateInput(String(cnyRate));
+      return;
+    }
+    if (parsed === cnyRate) {
+      setCnyRateInput(String(parsed));
+      return;
+    }
+    setCnyRate(parsed);
+    setCnyRateInput(String(parsed));
+    void load(parsed);
+  }
+
   async function copyWeChat() {
     if (!statement?.receiptText) return;
-    await navigator.clipboard.writeText(statement.receiptText);
-    toast.ok("微信对账文案已复制");
+    await copyToClipboard(statement.receiptText, "微信对账文案已复制", "复制微信账单失败");
   }
 
   async function handleSettleReset() {
@@ -677,7 +883,7 @@ function SubKeyStatementModal({
 
   return (
     <Modal
-      title={s ? `跑付对账单 · ${s.label}` : "正在读取对账单…"}
+      title={s ? `跑付对账单 · ${s.label}` : loading ? "正在读取对账单…" : "读取对账单失败"}
       onClose={onClose}
       footer={
         s ? (
@@ -685,7 +891,7 @@ function SubKeyStatementModal({
             <button
               type="button"
               className="ti-key is-quiet is-danger"
-              disabled={busy || s.payableUsd === 0}
+              disabled={busy || loading || s.payableUsd === 0}
               onClick={() => void handleSettleReset()}
             >
               结清归零
@@ -704,8 +910,22 @@ function SubKeyStatementModal({
         ) : undefined
       }
     >
-      {loading || !s ? (
-        <div className="skeleton" style={{ height: 220, borderRadius: 12 }} />
+      {!s ? (
+        loading ? (
+          <div className="skeleton" style={{ height: 220, borderRadius: 12 }} />
+        ) : (
+          <Empty
+            icon="info"
+            title="没能读取对账单"
+            action={
+              <button type="button" className="ti-key is-sm" onClick={() => void load(cnyRate)}>
+                重试
+              </button>
+            }
+          >
+            请稍后重试。
+          </Empty>
+        )
       ) : (
         <div className="chn-dialog">
           <div className="sk-stat-strip">
@@ -727,12 +947,16 @@ function SubKeyStatementModal({
               <input
                 type="number"
                 step="0.05"
+                min="0.01"
                 className="chn-input sk-rate-input mono"
-                value={cnyRate}
-                onChange={(e) => {
-                  const r = parseFloat(e.target.value) || 7.2;
-                  setCnyRate(r);
-                  void load(r);
+                value={cnyRateInput}
+                onChange={(e) => setCnyRateInput(e.target.value)}
+                onBlur={commitRate}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitRate();
+                  }
                 }}
               />
             </div>
@@ -798,19 +1022,24 @@ function CursorRemoteConnectModal({
   onClose: () => void;
 }) {
   const [jwt, setJwt] = useState<string | null>(null);
+  const [mintError, setMintError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [launching, setLaunching] = useState(false);
   const [method, setMethod] = useState<"cli" | "script" | "raw">("cli");
 
   useEffect(() => {
     let alive = true;
+    setMintError(null);
     gatewayApi
       .mintCursorJwt(subKey.id)
       .then((token) => {
         if (alive) setJwt(token);
       })
       .catch((err) => {
-        toast.error("生成 Cursor 凭证失败", { detail: err });
+        if (alive) {
+          setMintError(errorText(err));
+          toast.error("生成 Cursor 凭证失败", { detail: err });
+        }
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -899,14 +1128,19 @@ function CursorRemoteConnectModal({
             ]}
           />
           <div className="sk-cmd-box">
-            <code className="sk-cmd-code mono selectable">{activeCmd}</code>
+            {!loading && !jwt ? (
+              <code className="sk-cmd-code mono">{mintError ? `生成凭证失败：${mintError}` : "未能生成专属直连凭证"}</code>
+            ) : (
+              <code className="sk-cmd-code mono selectable">{activeCmd}</code>
+            )}
             <button
               type="button"
               className="ti-key is-sm"
-              disabled={loading}
+              disabled={loading || !jwt}
               onClick={() => {
-                void navigator.clipboard.writeText(activeCmd);
-                toast.ok("接入命令已复制");
+                if (jwt) {
+                  void copyToClipboard(activeCmd, "接入命令已复制", "复制接入命令失败");
+                }
               }}
             >
               <Icon name="copy" size={12} />
@@ -922,22 +1156,21 @@ function CursorRemoteConnectModal({
           </span>
           {loading ? (
             <div className="skeleton" style={{ height: 42, borderRadius: 8 }} />
-          ) : (
+          ) : jwt ? (
             <div className="sk-cmd-box">
               <code className="sk-cmd-code mono selectable">{jwt}</code>
               <button
                 type="button"
                 className="ti-key is-sm is-quiet"
                 onClick={() => {
-                  if (jwt) {
-                    void navigator.clipboard.writeText(jwt);
-                    toast.ok("JWT 已复制");
-                  }
+                  void copyToClipboard(jwt, "JWT 已复制", "复制 JWT 失败");
                 }}
               >
                 复制
               </button>
             </div>
+          ) : (
+            <Banner tone="bad" title="未能生成专属直连凭证" hint={mintError ?? "请关闭弹窗后重试。"} />
           )}
         </div>
       </div>

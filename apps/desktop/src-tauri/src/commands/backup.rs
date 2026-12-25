@@ -1,4 +1,4 @@
-//! 本地备份命令：`~/.roviix/backups` 下的整库快照（ARCHITECTURE §1.1）。
+//! 本地备份命令：`~/.aetherhub/backups` 下的整库快照与加密迁移包（ARCHITECTURE §1.1）。
 //!
 //! 机制在 `aetherhub-store::backup`；这里只把它接到 IPC 上、记活动日志、把「在 Finder 里
 //! 显示」这种系统动作留在 Rust 侧。前端拿到的永远只是文件的元信息（名字、时间、大小），
@@ -50,9 +50,113 @@ pub fn backup_remove(state: State<'_, AppState>, file_name: String) -> Result<()
     Ok(())
 }
 
+/// 导出 AES-256-GCM 加密的跨机迁移包（`.aetherhub-vault`）。
+///
+/// `dest_path` 留空时默认写入 `~/.aetherhub/backups/`。口令仅留在进程内存用于密钥派生，绝不落日志。
+#[tauri::command(async)]
+pub fn backup_export_vault(
+    state: State<'_, AppState>,
+    password: String,
+    dest_path: Option<String>,
+) -> Result<BackupFile> {
+    let dest = dest_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let made = state
+        .backups
+        .export_encrypted_vault(&state.db, &password, dest)?;
+    activity::info(
+        &state.db,
+        "app",
+        None,
+        format!("已导出加密迁移包到 {}", made.path),
+    );
+    Ok(made)
+}
+
+/// 从加密迁移包（`.aetherhub-vault`）解密并还原当前库。
+///
+/// 底层会先完成解密与 SQLite 完整性校验，再留存 `pre-restore` 安全备份并替换当前库；
+/// 日志写入**还原后**的库，前端拿到结果后应提示并触发重启。
+#[tauri::command(async)]
+pub fn backup_import_vault(
+    state: State<'_, AppState>,
+    source_path: String,
+    password: String,
+) -> Result<RestoreOutcome> {
+    let trimmed = source_path.trim();
+    let outcome = state
+        .backups
+        .import_encrypted_vault(&state.db, Path::new(trimmed), &password)?;
+    activity::warn(
+        &state.db,
+        "app",
+        None,
+        format!(
+            "已从加密迁移包 {} 还原（还原前的状态另存为 {}）",
+            outcome.restored, outcome.safety.file_name
+        ),
+    );
+    Ok(outcome)
+}
+
+async fn pick_vault_open_dialog(app: AppHandle) -> Result<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("选择 AetherHub 加密迁移包")
+            .add_filter("AetherHub Vault", &["aetherhub-vault"])
+            .pick_file()
+            .map(|p| p.display().to_string());
+        let _ = tx.send(picked);
+    })
+    .map_err(|err| AppError::internal(format!("打不开文件选择器：{err}")))?;
+    rx.await
+        .map_err(|_| AppError::internal("文件选择器没有返回。"))
+}
+
+/// 系统文件选择器（打开 `.aetherhub-vault`）。在主线程弹出以兼容 macOS AppKit。
+#[tauri::command]
+pub async fn backup_pick_vault_file(app: AppHandle) -> Result<Option<String>> {
+    pick_vault_open_dialog(app).await
+}
+
+/// 系统文件选择器（打开 `.aetherhub-vault`，与前端 `backup.pickVaultOpen` 对齐）。
+#[tauri::command]
+pub async fn backup_pick_vault_open(app: AppHandle) -> Result<Option<String>> {
+    pick_vault_open_dialog(app).await
+}
+
+/// 系统保存对话框（导出 `.aetherhub-vault`，与前端 `backup.pickVaultSave` 对齐）。
+#[tauri::command]
+pub async fn backup_pick_vault_save(app: AppHandle) -> Result<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("导出 AetherHub 加密迁移包")
+            .set_file_name("aetherhub-backup.aetherhub-vault")
+            .add_filter("AetherHub Vault", &["aetherhub-vault"])
+            .save_file()
+            .map(|p| {
+                let s = p.display().to_string();
+                if s.ends_with(".aetherhub-vault") {
+                    s
+                } else {
+                    format!("{s}.aetherhub-vault")
+                }
+            });
+        let _ = tx.send(picked);
+    })
+    .map_err(|err| AppError::internal(format!("打不开保存对话框：{err}")))?;
+    rx.await
+        .map_err(|_| AppError::internal("保存对话框没有返回。"))
+}
+
 /// 在 Finder / 资源管理器里显示某个文件；不给路径就打开备份目录。
 ///
-/// 只认 `~/.roviix` 底下的路径。前端拿到的路径都是我们自己回给它的，但「显示文件」
+/// 只认 `~/.aetherhub` 底下的路径。前端拿到的路径都是我们自己回给它的，但「显示文件」
 /// 这个能力本身不该对任意路径开放 —— 所以能力留在 Rust 侧，并在这里校验一次。
 ///
 /// **这一个必须留在主线程，不要加 `(async)`。** `reveal_item_in_dir` 在 macOS 上直接调

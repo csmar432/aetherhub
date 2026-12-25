@@ -210,4 +210,51 @@ describe("formatModelName and ordering", () => {
       { vendor: "iflow", label: "心流 iFlow", n: 1 },
     ]);
   });
+
+  it("includes bailian-coding and opencode-zen in vendor order, label mapping, and grouping", () => {
+    expect(VENDOR_ORDER).toContain("bailian-coding");
+    expect(VENDOR_ORDER).toContain("opencode-zen");
+    expect(VENDOR_ORDER.indexOf("bailian-coding")).toBeLessThan(VENDOR_ORDER.indexOf("provider"));
+    expect(VENDOR_ORDER.indexOf("opencode-zen")).toBeLessThan(VENDOR_ORDER.indexOf("provider"));
+    expect(vendorLabel("bailian-coding")).toBe("百炼 Coding Plan");
+    expect(vendorLabel("opencode-zen")).toBe("OpenCode Zen");
+    expect(vendorLabel("together")).toBe("Together AI");
+    expect(vendorLabel("fireworks")).toBe("Fireworks AI");
+    expect(vendorLabel("perplexity")).toBe("Perplexity Sonar");
+    expect(vendorLabel("hunyuan")).toBe("腾讯混元");
+
+    const list: LocalModel[] = [
+      local({ id: "bailian-coding/qwen3-coder-plus", vendor: "bailian-coding", vendorLabel: "百炼 Coding Plan" }),
+      local({ id: "opencode-zen/deepseek-v4-flash-free", vendor: "opencode-zen", vendorLabel: "OpenCode Zen" }),
+    ];
+    const groups = groupLocal(list);
+    expect(groups.map((g) => g.vendor)).toEqual(["bailian-coding", "opencode-zen"]);
+    expect(vendorRail(groups, ALL)).toEqual([
+      { vendor: "bailian-coding", label: "百炼 Coding Plan", n: 1 },
+      { vendor: "opencode-zen", label: "OpenCode Zen", n: 1 },
+    ]);
+    expect(filterCards(groups, { ...ALL, vendor: "bailian-coding" }).map((g) => g.title)).toEqual([
+      "bailian-coding/qwen3-coder-plus",
+    ]);
+    expect(filterCards(groups, { ...ALL, vendor: "opencode-zen" }).map((g) => g.title)).toEqual([
+      "opencode-zen/deepseek-v4-flash-free",
+    ]);
+
+    const bySource = new Map<string, LocalModel[]>([
+      ["bailian-coding", [list[0]!]],
+      ["opencode-zen", [list[1]!]],
+    ]);
+    const sources: SourceInput[] = [
+      { id: "bailian-coding", label: "百炼 Coding Plan" },
+      { id: "opencode-zen", label: "OpenCode Zen" },
+    ];
+    const rail = sourceRail(sources, bySource);
+    expect(rail.tabs.map((t) => [t.id, t.n])).toEqual([
+      ["bailian-coding", 1],
+      ["opencode-zen", 1],
+    ]);
+    expect(sourceModels(sources, bySource, "opencode-zen").map((m) => m.id)).toEqual([
+      "opencode-zen/deepseek-v4-flash-free",
+    ]);
+  });
 });

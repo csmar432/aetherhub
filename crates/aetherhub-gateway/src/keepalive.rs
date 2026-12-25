@@ -1,7 +1,7 @@
-//! 全渠道个性化定期保活守护引擎（Keepalive Engine — 18 Channels）。
+//! 全渠道个性化定期保活守护引擎（Keepalive Engine — 21 Channels）。
 //!
-//! 统一覆盖全部 8 大主力订阅 + 10 大内置号池，提供**表驱动、零冗余、防风控优先**的保活能力：
-//! 1. **18 渠道声明式注册表**：每条渠道独立定义协议策略（`jwt_refresh` / `pat_exchange` /
+//! 统一覆盖全部 7 大主力订阅 + 14 大内置号池，提供**表驱动、零冗余、防风控优先**的保活能力：
+//! 1. **21 渠道声明式注册表**：每条渠道独立定义协议策略（`jwt_refresh` / `pat_exchange` /
 //!    `session_heartbeat` / `health_probe`）、安全窗口上下界（WorkBuddy 硬锁 `60..=180s` 防吊销）、
 //!    是否支持本机热同步与推荐提示；
 //! 2. **个性化策略与预设**：支持全局与单渠道独立开关、`conservative` / `balanced` / `active` /
@@ -21,8 +21,8 @@ use crate::daily_tasks::{
 };
 use crate::outbound;
 use crate::provider::{
-    amazon_quick, catpaw, codearts, doubao, iflow, kimicode, loomy, quwork, qwen_code, raccoon,
-    trae, workbuddy, PoolKeepaliveOutcome,
+    amazon_quick, bailian_coding, catpaw, codearts, doubao, iflow, kimicode, loomy, opencode_zen,
+    quwork, qwen_code, raccoon, trae, workbuddy, PoolKeepaliveOutcome,
 };
 use crate::service::GatewayService;
 use aetherhub_core::{now_iso, Result};
@@ -142,7 +142,7 @@ pub struct ChannelKeepaliveSpec {
 }
 
 pub const CHANNEL_SPECS: &[ChannelKeepaliveSpec] = &[
-    // ── 8 主力订阅 ──
+    // ── 7 主力订阅 ──
     ChannelKeepaliveSpec {
         platform: "cursor",
         label: "Cursor",
@@ -245,7 +245,7 @@ pub const CHANNEL_SPECS: &[ChannelKeepaliveSpec] = &[
         recommended_hint:
             "仅对 CodingPlan 发轻量只读模型探活（默认 60 分钟一次）；自动跳过带验证码的 StartPlan",
     },
-    // ── 10 内置号池 ──
+    // ── 14 内置号池 ──
     ChannelKeepaliveSpec {
         platform: "amazon-quick",
         label: "Amazon Quick",
@@ -422,6 +422,36 @@ pub const CHANNEL_SPECS: &[ChannelKeepaliveSpec] = &[
         supports_local_resync: true,
         recommended_hint:
             "BXAuth 会话定时换取/续期 API Key 并探测可用性；支持热同步 ~/.iflow 本地凭证",
+    },
+    ChannelKeepaliveSpec {
+        platform: "bailian-coding",
+        label: "百炼 Coding Plan",
+        group: "pools",
+        strategy: KeepaliveStrategy::HealthProbe,
+        default_margin_secs: None,
+        min_margin_secs: None,
+        max_margin_secs: None,
+        default_cadence_secs: Some(3600),
+        min_cadence_secs: Some(1800),
+        max_cadence_secs: Some(24 * 3600),
+        supports_local_resync: true,
+        recommended_hint:
+            "定时只读探测阿里云百炼 Coding Plan API Key 可用性与模型目录；支持热同步本机配置",
+    },
+    ChannelKeepaliveSpec {
+        platform: "opencode-zen",
+        label: "OpenCode Zen",
+        group: "pools",
+        strategy: KeepaliveStrategy::HealthProbe,
+        default_margin_secs: None,
+        min_margin_secs: None,
+        max_margin_secs: None,
+        default_cadence_secs: Some(3600),
+        min_cadence_secs: Some(1800),
+        max_cadence_secs: Some(24 * 3600),
+        supports_local_resync: true,
+        recommended_hint:
+            "定时只读探测 OpenCode Zen 端点可用性与免费/付费模型目录；支持热同步 auth.json",
     },
 ];
 
@@ -1905,6 +1935,8 @@ impl GatewayService {
                         | ApiFormat::Catpaw
                         | ApiFormat::Quwork
                         | ApiFormat::Iflow
+                        | ApiFormat::BailianCoding
+                        | ApiFormat::OpencodeZen
                 );
             if is_heartbeat_channel && !manual_force && !self.cadence_due(&cadence_key, cadence) {
                 report.skipped += 1;
@@ -2021,6 +2053,26 @@ impl GatewayService {
                 ApiFormat::Iflow => {
                     iflow::keepalive_iflow(&self.db, self.secrets.as_ref(), p, margin, auto_resync)
                         .await
+                }
+                ApiFormat::BailianCoding => {
+                    bailian_coding::keepalive_bailian_coding(
+                        &self.db,
+                        self.secrets.as_ref(),
+                        p,
+                        margin,
+                        auto_resync,
+                    )
+                    .await
+                }
+                ApiFormat::OpencodeZen => {
+                    opencode_zen::keepalive_opencode_zen(
+                        &self.db,
+                        self.secrets.as_ref(),
+                        p,
+                        margin,
+                        auto_resync,
+                    )
+                    .await
                 }
                 _ => PoolKeepaliveOutcome::NotDue,
             };
@@ -2390,10 +2442,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_19_channels_registered_and_workbuddy_margin_hard_clamped() {
-        assert_eq!(CHANNEL_SPECS.len(), 19);
+    fn all_21_channels_registered_and_workbuddy_margin_hard_clamped() {
+        assert_eq!(CHANNEL_SPECS.len(), 21);
         assert!(channel_spec("qwen-code").is_some());
         assert!(channel_spec("iflow").is_some());
+        assert!(channel_spec("bailian-coding").is_some());
+        assert!(channel_spec("opencode-zen").is_some());
         let db = Db::open_in_memory().unwrap();
         let mut cfg = KeepaliveConfig::load(&db);
         cfg.channels.insert(
@@ -2478,6 +2532,12 @@ mod tests {
 
         let iflow = channel_spec("iflow").unwrap();
         assert!(cfg.resolve_channel(iflow).daily_enabled);
+
+        let bailian_coding = channel_spec("bailian-coding").unwrap();
+        assert!(cfg.resolve_channel(bailian_coding).daily_enabled);
+
+        let opencode_zen = channel_spec("opencode-zen").unwrap();
+        assert!(cfg.resolve_channel(opencode_zen).daily_enabled);
 
         let catpaw = channel_spec("catpaw").unwrap();
         assert!(!cfg.resolve_channel(catpaw).daily_enabled);

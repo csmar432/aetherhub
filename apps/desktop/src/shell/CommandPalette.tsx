@@ -32,6 +32,9 @@ const CLIENTS: Array<{ id: ClientId; label: string }> = [
   { id: "dsh", label: "DeepSeek Harness" },
   { id: "gemini", label: "Gemini CLI" },
   { id: "qwencode", label: "Qwen Code" },
+  { id: "droid", label: "Factory Droid" },
+  { id: "aider", label: "Aider" },
+  { id: "goose", label: "Goose" },
 ];
 
 const MODEL_LIMIT = 15;

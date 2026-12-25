@@ -1,4 +1,4 @@
-//! 服务端本机客户端配置检测、一键注入与链路自检（Claude Code / Codex / OpenCode / Grok / Pi / DSH / Gemini CLI / Qwen Code）。
+//! 服务端本机客户端配置检测、一键注入与链路自检（Claude Code / Codex / OpenCode / Grok / Pi / DSH / Gemini CLI / Qwen Code / Factory Droid / Aider / Goose）。
 
 use crate::state::ServerState;
 use aetherhub_connect::{
@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-const TOOLS: [Tool; 8] = [
+const TOOLS: [Tool; 11] = [
     Tool::ClaudeCode,
     Tool::Codex,
     Tool::OpenCode,
@@ -22,16 +22,19 @@ const TOOLS: [Tool; 8] = [
     Tool::Dsh,
     Tool::Gemini,
     Tool::QwenCode,
+    Tool::Droid,
+    Tool::Aider,
+    Tool::Goose,
 ];
 
 fn layout(state: &ServerState) -> Layout {
-    Layout::new(state.home_dir.clone(), state.client_backups_dir.clone())
+    Layout::discover(state.home_dir.clone(), state.client_backups_dir.clone())
 }
 
 pub fn tool_of(id: &str) -> Result<Tool> {
     Tool::parse(id).ok_or_else(|| {
         AppError::invalid(format!("「{id}」没有可以直接写的配置文件。")).with_hint(
-            "只有 Claude Code、Codex、OpenCode、Grok CLI、Pi、DeepSeek Harness、Gemini CLI、Qwen Code 有配置文件；其余工具照配置抄进设置面板即可。",
+            "只有 Claude Code、Codex、OpenCode、Grok CLI、Pi、DeepSeek Harness、Gemini CLI、Qwen Code、Factory Droid、Aider、Goose 有配置文件；其余工具照配置抄进设置面板即可。",
         )
     })
 }
@@ -379,11 +382,11 @@ pub async fn test(state: &ServerState, tool: &str, prompt: Option<String>) -> Re
             .unwrap_or_default(),
     };
     let (url, body) = match tool {
-        Tool::ClaudeCode => (
+        Tool::ClaudeCode | Tool::Droid => (
             format!("{root}/messages"),
             json!({ "model": requested, "max_tokens": 256, "messages": [{ "role": "user", "content": prompt }] }),
         ),
-        Tool::OpenCode | Tool::Pi | Tool::Dsh | Tool::QwenCode => (
+        Tool::OpenCode | Tool::Pi | Tool::Dsh | Tool::QwenCode | Tool::Aider | Tool::Goose => (
             format!("{root}/chat/completions"),
             json!({ "model": requested, "max_tokens": 256, "messages": [{ "role": "user", "content": prompt }] }),
         ),
@@ -519,8 +522,14 @@ mod tests {
     fn tools_include_gemini_and_qwencode_and_parse_gemini_replies() {
         assert_eq!(tool_of("gemini").unwrap(), Tool::Gemini);
         assert_eq!(tool_of("qwencode").unwrap(), Tool::QwenCode);
+        assert_eq!(tool_of("droid").unwrap(), Tool::Droid);
+        assert_eq!(tool_of("aider").unwrap(), Tool::Aider);
+        assert_eq!(tool_of("goose").unwrap(), Tool::Goose);
         assert!(TOOLS.contains(&Tool::Gemini));
         assert!(TOOLS.contains(&Tool::QwenCode));
+        assert!(TOOLS.contains(&Tool::Droid));
+        assert!(TOOLS.contains(&Tool::Aider));
+        assert!(TOOLS.contains(&Tool::Goose));
         assert!(is_scoped(
             "http://127.0.0.1:8787/client/gemini",
             Tool::Gemini
@@ -529,6 +538,12 @@ mod tests {
             "http://127.0.0.1:8787/client/qwencode/v1",
             Tool::QwenCode
         ));
+        assert!(is_scoped("http://127.0.0.1:8787/client/droid", Tool::Droid));
+        assert!(is_scoped(
+            "http://127.0.0.1:8787/client/aider/v1",
+            Tool::Aider
+        ));
+        assert!(is_scoped("http://127.0.0.1:8787/client/goose", Tool::Goose));
 
         let gemini_resp = json!({
             "candidates": [{

@@ -1,7 +1,8 @@
 //! 本机已登录桌面端 / CLI 一键收割雷达。
 //!
 //! 只读探测本机已安装并登录的 AI 客户端（豆包 / 腾讯 WorkBuddy / 商汤小浣熊 / 科大讯飞 Loomy /
-//! 微服 QuWork / 字节 Trae 国际+国内 / 美团 CatPaw / Kimi Code CLI / Amazon Quick / 华为云 CodeArts），
+//! 微服 QuWork / 字节 Trae 国际+国内 / 美团 CatPaw / Kimi Code CLI / Amazon Quick / 华为云 CodeArts /
+//! 通义 Qwen Code CLI / 心流 iFlow CLI / 阿里云百炼 Coding Plan / OpenCode Zen），
 //! 供账号页顶栏「本机收割雷达」一次性展示探测结果并支持单选或批量一键同步进对应号池。
 
 use aetherhub_core::{AppError, Result};
@@ -10,8 +11,8 @@ use aetherhub_store::{Db, SecretStore};
 use serde::Serialize;
 
 use super::{
-    amazon_quick, catpaw, codearts, doubao, iflow, kimicode, loomy, quwork, qwen_code, raccoon,
-    trae, workbuddy,
+    amazon_quick, bailian_coding, catpaw, codearts, doubao, iflow, kimicode, loomy, opencode_zen,
+    quwork, qwen_code, raccoon, trae, workbuddy,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +62,8 @@ fn build_radar_items(
     ca_probe: codearts::CodeArtsLocalProbe,
     qwen_probe: qwen_code::QwenCodeLocalProbe,
     iflow_probe: iflow::IflowLocalProbe,
+    bc_probe: bailian_coding::BailianCodingLocalProbe,
+    oz_probe: opencode_zen::OpencodeZenLocalProbe,
 ) -> Vec<LocalClientRadarItem> {
     vec![
         LocalClientRadarItem {
@@ -171,6 +174,24 @@ fn build_radar_items(
             summary: iflow_probe.message,
             path: iflow_probe.settings_path.or(iflow_probe.oauth_path),
         },
+        LocalClientRadarItem {
+            platform: "bailian-coding".into(),
+            name: "百炼 Coding Plan".into(),
+            detected: bc_probe.present,
+            can_one_click: bc_probe.has_api_key,
+            imported_count: count_format(all, ApiFormat::BailianCoding),
+            summary: bc_probe.message,
+            path: bc_probe.source_path,
+        },
+        LocalClientRadarItem {
+            platform: "opencode-zen".into(),
+            name: "OpenCode Zen".into(),
+            detected: oz_probe.present,
+            can_one_click: oz_probe.has_api_key,
+            imported_count: count_format(all, ApiFormat::OpencodeZen),
+            summary: oz_probe.message,
+            path: oz_probe.auth_path,
+        },
     ]
 }
 
@@ -191,6 +212,8 @@ pub fn scan_local_clients(db: &Db) -> Vec<LocalClientRadarItem> {
         codearts::probe_local_codearts(),
         qwen_code::probe_local_qwen_code(),
         iflow::probe_local_iflow(),
+        bailian_coding::probe_local_bailian_coding(),
+        opencode_zen::probe_local_opencode_zen(),
     )
 }
 
@@ -326,6 +349,24 @@ pub async fn import_local_client(
                 message: format!("已一键同步本机心流 iFlow CLI「{}」", p.name),
             })
         }
+        "bailian-coding" | "bailian_coding" | "dashscope-coding" => {
+            let p = bailian_coding::import_local_bailian_coding(db, secrets)?;
+            Ok(LocalClientImportOutcome {
+                platform: "bailian-coding".into(),
+                imported: 1,
+                names: vec![p.name.clone()],
+                message: format!("已一键同步本机百炼 Coding Plan「{}」", p.name),
+            })
+        }
+        "opencode-zen" | "opencode_zen" | "zen" => {
+            let p = opencode_zen::import_local_opencode_zen(db, secrets)?;
+            Ok(LocalClientImportOutcome {
+                platform: "opencode-zen".into(),
+                imported: 1,
+                names: vec![p.name.clone()],
+                message: format!("已一键同步本机 OpenCode Zen「{}」", p.name),
+            })
+        }
         other => Err(AppError::invalid(format!("不支持一键收割的平台：{other}"))),
     }
 }
@@ -335,10 +376,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn radar_lists_all_12_clients_and_gates_can_one_click_on_real_credentials() {
+    fn radar_lists_all_14_clients_and_gates_can_one_click_on_real_credentials() {
         let db = Db::open_in_memory().unwrap();
         let scanned = scan_local_clients(&db);
-        assert_eq!(scanned.len(), 12);
+        assert_eq!(scanned.len(), 14);
         let platforms: Vec<&str> = scanned.iter().map(|i| i.platform.as_str()).collect();
         for expected in [
             "doubao",
@@ -353,6 +394,8 @@ mod tests {
             "codearts",
             "qwen-code",
             "iflow",
+            "bailian-coding",
+            "opencode-zen",
         ] {
             assert!(platforms.contains(&expected), "missing platform {expected}");
         }
@@ -454,8 +497,26 @@ mod tests {
                 account_label: None,
                 message: "no cred".into(),
             },
+            bailian_coding::BailianCodingLocalProbe {
+                present: true,
+                source_path: Some("/tmp/bailian/config.json".into()),
+                region: Some("cn".into()),
+                base_url: Some(bailian_coding::DEFAULT_BASE_URL_CN.into()),
+                has_api_key: false,
+                account_label: None,
+                message: "no key".into(),
+            },
+            opencode_zen::OpencodeZenLocalProbe {
+                present: true,
+                auth_path: Some("/tmp/opencode/auth.json".into()),
+                has_api_key: false,
+                is_public_free: false,
+                skipped_self_token: false,
+                account_label: None,
+                message: "no key".into(),
+            },
         );
-        assert_eq!(empty_creds.len(), 12);
+        assert_eq!(empty_creds.len(), 14);
         for item in &empty_creds {
             assert!(
                 !item.can_one_click,
@@ -569,8 +630,26 @@ mod tests {
                 account_label: Some("alice".into()),
                 message: "ok".into(),
             },
+            bailian_coding::BailianCodingLocalProbe {
+                present: true,
+                source_path: Some("/tmp/bailian/config.json".into()),
+                region: Some("cn".into()),
+                base_url: Some(bailian_coding::DEFAULT_BASE_URL_CN.into()),
+                has_api_key: true,
+                account_label: Some("alice".into()),
+                message: "ok".into(),
+            },
+            opencode_zen::OpencodeZenLocalProbe {
+                present: true,
+                auth_path: Some("/tmp/opencode/auth.json".into()),
+                has_api_key: true,
+                is_public_free: false,
+                skipped_self_token: false,
+                account_label: Some("alice".into()),
+                message: "ok".into(),
+            },
         );
-        assert_eq!(ready.len(), 12);
+        assert_eq!(ready.len(), 14);
         for item in &ready {
             assert!(
                 item.can_one_click,

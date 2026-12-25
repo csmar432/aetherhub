@@ -14,13 +14,13 @@ Aggregate **7 major AI subscriptions + 10 built-in coding/credit pools + custom 
 ![Platform](https://img.shields.io/badge/Platform-macOS%20universal%20%7C%20Windows%20x64%20%7C%20Linux%20(aetherhubd)-lightgrey?style=flat-square)
 [![LLMs.txt](https://img.shields.io/badge/GEO-llms.txt-10b981?style=flat-square)](./llms.txt)
 
-[**📥 Download Latest AetherHub v0.13.0 (macOS / Windows)**](https://github.com/csmar432/aetherhub/releases/latest) · [中文](./README.md) · **English** · [Changelog](./CHANGELOG.md)
+[**📥 Download Latest AetherHub v0.14.0 (macOS / Windows)**](https://github.com/csmar432/aetherhub/releases/latest) · [中文](./README.md) · **English** · [Changelog](./CHANGELOG.md)
 
 </div>
 
 ---
 
-## Key Features (v0.13.0)
+## Key Features (v0.14.0)
 
 ### 1. Unified Single-Key Multi-Vendor Gateway & Model Priority Failover
 - **One Localhost Port, Full Protocol Translation**: Point any client to `http://127.0.0.1:8787/v1` with a single gateway key. Serves **OpenAI Chat Completions** (`/v1/chat/completions`), **OpenAI Responses** (`/v1/responses`), **Anthropic Messages** (`/v1/messages`, `count_tokens`), and **OpenAI Images** (`/v1/images/generations`), while `/v1/models` aggregates every active channel.
@@ -73,7 +73,7 @@ Aggregate **7 major AI subscriptions + 10 built-in coding/credit pools + custom 
 ## Quick Installation
 
 ### macOS (Apple Silicon & Intel Universal)
-1. Download `AetherHub_0.13.0_macOS_universal.dmg` from [GitHub Releases](https://github.com/csmar432/aetherhub/releases/latest).
+1. Download `AetherHub_0.14.0_macOS_universal.dmg` from [GitHub Releases](https://github.com/csmar432/aetherhub/releases/latest).
 2. Open the DMG and drag **`AetherHub.app`** into `/Applications`.
 3. Community builds use ad-hoc signing without paid Apple Developer ID notarization. If macOS Gatekeeper reports `"AetherHub" is damaged and can't be opened`, run:
    ```bash
@@ -82,7 +82,7 @@ Aggregate **7 major AI subscriptions + 10 built-in coding/credit pools + custom 
    Or use the helper script: `bash scripts/macos-fix-quarantine.sh`.
 
 ### Windows (64-bit)
-1. Download `AetherHub_0.13.0_Windows_x64-setup.exe` from [GitHub Releases](https://github.com/csmar432/aetherhub/releases/latest).
+1. Download `AetherHub_0.14.0_Windows_x64-setup.exe` from [GitHub Releases](https://github.com/csmar432/aetherhub/releases/latest).
 2. Run the installer (if SmartScreen warns about an unrecognized app, click **More info → Run anyway**).
 
 ### Headless Server `aetherhubd` (Linux / Docker / NAS)

@@ -23,16 +23,21 @@ import { gatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
 import { Highlight } from "../relay/Highlight";
 import { ModelPicker, type PickerOption } from "../relay/ModelPicker";
 import {
+  aiderConfigYaml,
   claudeSettings,
   clientEndpoint,
   clientModelId,
   clineFields,
   codexToml,
+  continueYaml,
+  droidSettingsJson,
   dshCredentialsYaml,
   dshPatchYaml,
   endpointOf,
   geminiEnv,
   geminiSettingsJson,
+  gooseConfigYaml,
+  gooseEnv,
   grokToml,
   KEY_PLACEHOLDER,
   LANG_LABEL,
@@ -90,6 +95,9 @@ const CLIENTS: Record<ClientId, ClientMeta> = {
   dsh: { id: "dsh", label: "DeepSeek Harness", dialect: "OpenAI", file: ".dsh/profiles/web/cordis.patch.yml", glyph: "D" },
   gemini: { id: "gemini", label: "Gemini CLI", dialect: "Gemini v1beta", file: ".gemini/settings.json", vendor: "google", glyph: "✦" },
   qwencode: { id: "qwencode", label: "Qwen Code", dialect: "OpenAI", file: ".qwen/settings.json", vendor: "qwen-code", glyph: "Q" },
+  droid: { id: "droid", label: "Factory Droid", dialect: "Anthropic", file: ".factory/settings.json", glyph: "F" },
+  aider: { id: "aider", label: "Aider", dialect: "OpenAI", file: ".aider.conf.yml", glyph: "A" },
+  goose: { id: "goose", label: "Goose", dialect: "OpenAI", file: ".config/goose/config.yaml", glyph: "g" },
 };
 
 /**
@@ -114,6 +122,9 @@ const PREFERRED: Record<ClientId, string[]> = {
   dsh: ["deepseek-v4-pro", "deepseek-v4-flash", "claude-sonnet-5", "gpt-6.2-sol", "gpt-6.1-sol", "gemini-4-argon"],
   gemini: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-3.8-flash", "gemini-4-argon"],
   qwencode: ["qwen3-coder-plus", "qwen3.8-coder-plus", "qwen3.8-max", "qwen3.8-flash", "coder-model"],
+  droid: ["claude-sonnet-5", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-4-6", "deepseek-v4-pro"],
+  aider: ["claude-sonnet-5", "deepseek-v4-pro", "gpt-5.6-sol", "qwen3-coder-plus", "gemini-2.5-pro"],
+  goose: ["claude-sonnet-5", "gpt-5.6-sol", "deepseek-v4-pro", "qwen3-coder-plus", "gemini-2.5-pro"],
 };
 
 /**
@@ -390,7 +401,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
             <ClientTab
               label="其他客户端 / SDK"
               glyph={<span className="mono">{"{}"}</span>}
-              hint="Cline、cURL、OpenAI / Anthropic / Gemini v1beta SDK"
+              hint="Cline、Continue、cURL、OpenAI / Anthropic / Gemini v1beta SDK"
               active={pane === "other"}
               onPick={() => choose("other")}
             />
@@ -1093,13 +1104,16 @@ function envRank(name: string): number {
   if (
     name === "ANTHROPIC_BASE_URL" ||
     name === "GOOGLE_GEMINI_BASE_URL" ||
-    name === "OPENAI_BASE_URL"
+    name === "OPENAI_BASE_URL" ||
+    name === "OPENAI_API_BASE" ||
+    name === "OPENAI_HOST"
   ) {
     return 2;
   }
   if (
     name === "ANTHROPIC_API_KEY" ||
     name === "ANTHROPIC_AUTH_TOKEN" ||
+    name === "FACTORY_API_KEY" ||
     name === "GEMINI_API_KEY" ||
     name === "GOOGLE_API_KEY" ||
     name === "OPENAI_API_KEY" ||
@@ -1131,9 +1145,16 @@ function envHeadline(name: string): string {
     case "ANTHROPIC_BASE_URL":
     case "GOOGLE_GEMINI_BASE_URL":
     case "OPENAI_BASE_URL":
+    case "OPENAI_API_BASE":
+    case "OPENAI_HOST":
       return `${name} 会改走另一个地址`;
+    case "GOOSE_PROVIDER":
+      return "GOOSE_PROVIDER 会覆盖 provider 设置";
+    case "GOOSE_MODEL":
+      return "GOOSE_MODEL 会覆盖默认模型";
     case "ANTHROPIC_API_KEY":
     case "ANTHROPIC_AUTH_TOKEN":
+    case "FACTORY_API_KEY":
     case "GEMINI_API_KEY":
     case "GOOGLE_API_KEY":
     case "OPENAI_API_KEY":
@@ -1324,6 +1345,15 @@ function previewFiles(meta: ClientMeta, ep: Endpoint, route: ClientRoute, channe
       return [
         main(() => qwencodeSettingsJson(clientEndpoint(ep, "qwencode"), written)),
         { id: "cfg-env", file: ".qwen/.env", build: (key) => qwencodeEnv(ep, key, written) },
+      ];
+    case "droid":
+      return [main((key) => droidSettingsJson(clientEndpoint(ep, "droid"), key, written))];
+    case "aider":
+      return [main((key) => aiderConfigYaml(clientEndpoint(ep, "aider"), key, written))];
+    case "goose":
+      return [
+        main(() => gooseConfigYaml(clientEndpoint(ep, "goose"), written)),
+        { id: "cfg-env", file: ".config/goose/.env", build: (key) => gooseEnv(key) },
       ];
     case "cursor":
     default:
@@ -1799,7 +1829,7 @@ function CursorClientPanel({
 function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: GatewayStatus | null; local: LocalModel[] | null; channels: LocalChannel[]; peers?: MeshPeer[]; onGo: (r: Route) => void }) {
   const [channel, setChannel] = useState<LocalChannelId | null>(null);
   const [model, setModel] = useState("");
-  const [kind, setKind] = useState<"cline" | "sdk">("cline");
+  const [kind, setKind] = useState<"cline" | "continue" | "sdk">("cline");
   const [protocol, setProtocol] = useState<Protocol>("openai");
   const [lang, setLang] = useState<Lang>("curl");
   const { k, copied, copyPlain, copyWith } = useCopyWithKey();
@@ -1868,6 +1898,7 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
                   value={kind}
                   items={[
                     { value: "cline", label: "Cline / 兼容客户端" },
+                    { value: "continue", label: "Continue IDE" },
                     { value: "sdk", label: "SDK / cURL" },
                   ]}
                   onChange={setKind}
@@ -1932,6 +1963,16 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
                     />
                   );
                 })}
+              </div>
+            ) : kind === "continue" ? (
+              <div className="stack-tight stack" style={{ gap: 12 }}>
+                <ConfigBlock
+                  title={homePath(".continue/config.yaml")}
+                  format="YAML"
+                  code={continueYaml(ep, keyText, model)}
+                  copied={copied === "continue"}
+                  onCopy={() => copyWith("continue", (key) => continueYaml(ep, key, model))}
+                />
               </div>
             ) : (
               <div className="stack-tight stack" style={{ gap: 12 }}>

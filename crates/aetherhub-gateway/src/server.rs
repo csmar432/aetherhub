@@ -387,7 +387,14 @@ impl Gateway {
                 requested: model.to_string(),
                 ok: false,
                 status,
-                kind: Some(if status == 401 { "auth" } else { "bad_request" }.to_string()),
+                kind: Some(
+                    if matches!(status, 401 | 403) {
+                        "auth"
+                    } else {
+                        "bad_request"
+                    }
+                    .to_string(),
+                ),
                 error: Some(message.to_string()),
                 attempt: 1,
                 ..LogEntry::default()
@@ -619,9 +626,11 @@ pub(crate) fn compute_and_charge_billing(
     let billed_micros = pricing::apply_multipliers(base_cost_micros, channel_bps, key_bps, per_req);
     if let Some(sk) = principal.sub_key() {
         if billed_micros > 0 {
-            sk.add_used_micros(billed_micros);
+            let now_ms = crate::ledger::now_ms();
             if let Some(store) = &gw.sub_keys {
-                store.record_charge(&sk.id, billed_micros);
+                store.charge_at(sk, billed_micros, now_ms);
+            } else {
+                sk.add_used_micros_at(billed_micros, now_ms);
             }
         }
     }
@@ -844,6 +853,8 @@ fn log_unserved(gw: &Gateway, ctx: &Ctx, channel: &str, e: &UpstreamError) {
 /// 64 MB 和出图参考图、Connect 信封同一量级；云端 TS 网关是 32 MB，本机回环多给一点，
 /// 两张 20 MB 的 data URL 也过得去。
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// 语音转写（`/v1/audio/transcriptions`）multipart 请求体上限（32 MB）。
+pub const MAX_AUDIO_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "authorization, x-api-key, x-goog-api-key, content-type, accept, \
@@ -927,6 +938,10 @@ async fn gateway_cors(req: Request, next: Next) -> Response {
 }
 
 fn v1_routes(gw: Shared, scope: Scope) -> Router {
+    let audio_stt_routes = Router::new()
+        .route("/audio/transcriptions", post(audio_transcriptions))
+        .route("/v1/audio/transcriptions", post(audio_transcriptions))
+        .layer(DefaultBodyLimit::max(MAX_AUDIO_BODY_BYTES));
     Router::new()
         .route("/chat/completions", post(chat_completions))
         .route("/messages", post(messages))
@@ -934,6 +949,8 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
         .route("/responses", post(responses))
         .route("/responses/compact", post(responses_compact))
         .route("/embeddings", post(embeddings))
+        .route("/rerank", post(rerank))
+        .route("/audio/speech", post(audio_speech))
         .route("/images/generations", post(image_generations))
         .route("/images/edits", post(image_edits))
         .route("/videos/generations", post(video_generations))
@@ -950,6 +967,8 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
         .route("/v1/responses", post(responses))
         .route("/v1/responses/compact", post(responses_compact))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/rerank", post(rerank))
+        .route("/v1/audio/speech", post(audio_speech))
         .route("/v1/images/generations", post(image_generations))
         .route("/v1/images/edits", post(image_edits))
         .route("/v1/videos/generations", post(video_generations))
@@ -959,6 +978,7 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
         .route("/v1/videos/{request_id}/content", get(video_content))
         .route("/v1/models", get(models))
         .route("/v1/models/{*model_id}", get(model_retrieve))
+        .merge(audio_stt_routes)
         .layer(Extension(scope))
         .with_state(gw)
 }
@@ -1075,13 +1095,14 @@ pub fn router_for_bind(gw: Shared, loopback_only: bool) -> Router {
         }),
     );
     let v1beta = v1beta_routes(gw.clone(), Scope(None));
-    let root_embeddings = Router::new()
+    let root_passthrough = Router::new()
         .route("/embeddings", post(embeddings))
+        .route("/rerank", post(rerank))
         .layer(Extension(Scope(None)))
         .with_state(gw.clone());
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .merge(root_embeddings)
+        .merge(root_passthrough)
         .nest("/cursor", cursor)
         .nest("/v1", v1.clone())
         .nest("/openai/v1", v1.clone())
@@ -1153,7 +1174,8 @@ async fn rewrite_payload_too_large(req: Request, next: Next) -> Response {
             &format!(
                 "本机网关没有这个接口：{method} {path}。提供的是 /v1/chat/completions、\
                  /v1/messages、/v1/messages/count_tokens、/v1/responses、/v1/embeddings、\
-                 /v1/models、/v1beta/models 和生图生视频接口"
+                 /v1/rerank、/v1/audio/transcriptions、/v1/audio/speech、/v1/models、\
+                 /v1beta/models 和生图生视频接口"
             ),
         ),
         StatusCode::METHOD_NOT_ALLOWED if from_axum => {
@@ -1251,9 +1273,10 @@ fn resolve_candidates_for_capability<'a>(
         .into_iter()
         .filter(|r| {
             forced
-                || principal
-                    .sub_key()
-                    .is_none_or(|sk| sk.allows_channel(r.channel.id))
+                || principal.sub_key().is_none_or(|sk| {
+                    sk.allows_channel(r.channel.id)
+                        && sk.allows_model(&qualify(r.channel.id, &r.base_model))
+                })
         })
         .map(|r| (r.channel, r.base_model))
         .collect();
@@ -1330,6 +1353,62 @@ fn extract_completed_response(v: &Value) -> Option<(String, Vec<Value>)> {
     }
     let output = resp.get("output")?.as_array()?.clone();
     Some((id.to_string(), output))
+}
+
+fn log_dialect_rejection(
+    gw: &Gateway,
+    client: Option<&'static str>,
+    dialect: &'static str,
+    requested: &str,
+    status: u16,
+    kind: &'static str,
+    message: &str,
+) {
+    if let Some(log) = &gw.log {
+        log.push(LogEntry {
+            client: client.map(str::to_string),
+            dialect: dialect.to_string(),
+            requested: requested.to_string(),
+            ok: false,
+            status,
+            kind: Some(kind.to_string()),
+            error: Some(message.to_string()),
+            attempt: 1,
+            ..LogEntry::default()
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_sub_key_model(
+    gw: &Gateway,
+    principal: &AuthPrincipal,
+    client: Option<&'static str>,
+    dialect: Dialect,
+    requested: &str,
+    resolved_qualified: &str,
+    model_label: &str,
+) -> Option<Response> {
+    let sk = principal.sub_key()?;
+    if sk.allows_model(resolved_qualified)
+        || (!model_label.trim().is_empty()
+            && !model_label.eq_ignore_ascii_case(resolved_qualified)
+            && sk.allows_model(model_label))
+    {
+        return None;
+    }
+    let display = if model_label.trim().is_empty() {
+        if resolved_qualified.trim().is_empty() {
+            requested
+        } else {
+            resolved_qualified
+        }
+    } else {
+        model_label
+    };
+    let msg = format!("sub-key is not allowed to access model '{display}'");
+    gw.reject(client, dialect, requested, 403, &msg);
+    Some(err_json(dialect, 403, &msg))
 }
 
 fn err_json(dialect: Dialect, status: u16, message: &str) -> Response {
@@ -1471,15 +1550,27 @@ async fn responses_compact(
             return err_json(dialect, 403, &msg);
         }
     }
+    let resolved_qualified = qualify(route.id, &resolved_base_model);
+    let model_label = if target.trim().is_empty() || did_fallback {
+        resolved_qualified.clone()
+    } else {
+        target
+    };
+    if let Some(res) = check_sub_key_model(
+        &gw,
+        &principal,
+        client,
+        dialect,
+        &requested,
+        &resolved_qualified,
+        &model_label,
+    ) {
+        return res;
+    }
     if let Some(reason) = route.gate.unavailable_reason() {
         let error = UpstreamError::new(UpstreamKind::Upstream, 503, reason);
         return error_response(dialect, 503, &error);
     }
-    let model_label = if target.trim().is_empty() || did_fallback {
-        qualify(route.id, &requested)
-    } else {
-        target
-    };
     // 当客户端走专属口（如 `/client/codex/v1/responses/compact`）把裸模型名映射到 `mesh/<peer>/<model>` 时，
     // 需要把解析后的 `resolved_base_model` 写进 `compact_body["model"]`，否则 `MeshUpstream` 拿不到对端节点前缀。
     let mut compact_body = raw_body;
@@ -1696,11 +1787,23 @@ async fn execute_chat(
             return err_json(dialect, 403, &msg);
         }
     }
+    let resolved_qualified = qualify(resolved_channel.id, &resolved_base_model);
     let model_label = if target.trim().is_empty() || did_fallback {
-        qualify(resolved_channel.id, &resolved_base_model)
+        resolved_qualified.clone()
     } else {
         target
     };
+    if let Some(res) = check_sub_key_model(
+        &gw,
+        &principal,
+        client,
+        dialect,
+        &requested,
+        &resolved_qualified,
+        &model_label,
+    ) {
+        return res;
+    }
     parsed.request.model = resolved_base_model.clone();
     parsed.request.client_headers = pick_client_headers(&headers);
     let session_key = derive_session_key(&principal_id, &headers, &body, &parsed.request);
@@ -2473,11 +2576,21 @@ async fn run_images(
             );
         }
     }
+    let resolved_qualified = crate::channel::qualify(resolved.channel.id, &resolved.base_model);
     let model_label = if req.model.trim().is_empty() {
-        crate::channel::qualify(resolved.channel.id, &resolved.base_model)
+        resolved_qualified.clone()
     } else {
         req.model.clone()
     };
+    if let Some(sk) = principal.sub_key() {
+        if !sk.allows_model(&resolved_qualified)
+            && !(model_label.contains('/') && sk.allows_scoped_model(&model_label))
+        {
+            let msg = format!("sub-key is not allowed to access model '{model_label}'");
+            log_dialect_rejection(gw, client, "images", &req.model, 403, "auth", &msg);
+            return err_json(dialect, 403, &msg);
+        }
+    }
     let one = ImageRequest {
         model: resolved.base_model.clone(),
         prompt: req.prompt.clone(),
@@ -2595,11 +2708,22 @@ async fn count_tokens(
             );
         }
     }
+    let model_label = qualify(channel.id, &base_model);
+    if let Some(res) = check_sub_key_model(
+        &gw,
+        &principal,
+        scope.0,
+        dialect,
+        asked,
+        &model_label,
+        &model_label,
+    ) {
+        return res;
+    }
     if matches!(
         channel.platform,
         crate::channel::CLAUDE | crate::channel::ANTIGRAVITY
     ) {
-        let model_label = qualify(channel.id, &base_model);
         return count_on_claude(
             channel,
             &model_label,
@@ -2744,7 +2868,16 @@ fn collect_models_data(gw: &Gateway, scope: Scope, principal: &AuthPrincipal) ->
             .get(crate::channel::CURSOR)
             .is_some_and(|channel| channel.gate.ready());
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut push_id = |id: String, vendor: &str| {
+    let mut push_id = |id: String, qualify_channel: Option<&'static str>, vendor: &str| {
+        if let Some(sk) = principal.sub_key() {
+            let allowed = match qualify_channel {
+                Some(ch_id) => sk.allows_model(&qualify(ch_id, &id)),
+                None => sk.allows_model(&id),
+            };
+            if !allowed {
+                return;
+            }
+        }
         if !seen.insert(id.to_ascii_lowercase()) {
             return;
         }
@@ -2783,19 +2916,19 @@ fn collect_models_data(gw: &Gateway, scope: Scope, principal: &AuthPrincipal) ->
                     ch.gate.models(Capability::Chat)
                 };
                 for id in ids {
-                    push_id(id, ch.vendor);
+                    push_id(id, Some(ch.id), ch.vendor);
                 }
             }
         }
     }
     if cursor_chat_ready {
         for id in STATIC_MODELS {
-            push_id(qualify(crate::channel::CURSOR, id), "cursor");
+            push_id(qualify(crate::channel::CURSOR, id), None, "cursor");
         }
     }
     if allows(crate::channel::CURSOR) {
         for (id, _) in crate::models::IMAGE_MODELS {
-            push_id(qualify(crate::channel::CURSOR, id), "cursor");
+            push_id(qualify(crate::channel::CURSOR, id), None, "cursor");
         }
     }
     for ch in reg.extras() {
@@ -2804,15 +2937,15 @@ fn collect_models_data(gw: &Gateway, scope: Scope, principal: &AuthPrincipal) ->
         }
         if ch.gate.ready() {
             for id in ch.gate.models(Capability::Chat) {
-                push_id(qualify(ch.id, &id), ch.vendor);
+                push_id(qualify(ch.id, &id), None, ch.vendor);
             }
         }
         if ch.gate.media_ready() {
             for id in ch.gate.models(Capability::Image) {
-                push_id(qualify(ch.id, &id), ch.vendor);
+                push_id(qualify(ch.id, &id), None, ch.vendor);
             }
             for id in ch.gate.models(Capability::Video) {
-                push_id(qualify(ch.id, &id), ch.vendor);
+                push_id(qualify(ch.id, &id), None, ch.vendor);
             }
         }
     }
@@ -2824,7 +2957,13 @@ fn collect_models_data(gw: &Gateway, scope: Scope, principal: &AuthPrincipal) ->
             let ready_channels: Vec<&crate::priority::ModelChannelOption> = row
                 .channels
                 .iter()
-                .filter(|c| c.ready && allows(&c.channel_id))
+                .filter(|c| {
+                    c.ready
+                        && allows(&c.channel_id)
+                        && principal
+                            .sub_key()
+                            .is_none_or(|sk| sk.allows_model(&qualify(&c.channel_id, &row.model)))
+                })
                 .collect();
             if ready_channels.is_empty() {
                 continue;
@@ -3138,11 +3277,17 @@ async fn gemini_count_tokens(
     let policy = reg.routing_policy();
     let aliased_requested = policy.apply_alias(requested);
     let target = gw.scoped_model_for(&principal, client, aliased_requested);
-    let (channel, _, _) =
+    let (channel, base_model, _) =
         resolve_for_capability(&reg, &target, aliased_requested, Capability::Chat);
     if let Some(sk) = principal.sub_key() {
         if !sk.allows_channel(channel.id) {
             let msg = format!("sub-key is not allowed to access channel '{}'", channel.id);
+            gw.reject(client, dialect, requested, 403, &msg);
+            return err_json(dialect, 403, &msg);
+        }
+        let model_label = qualify(channel.id, &base_model);
+        if !sk.allows_model(&model_label) {
+            let msg = format!("sub-key is not allowed to access model '{model_label}'");
             gw.reject(client, dialect, requested, 403, &msg);
             return err_json(dialect, 403, &msg);
         }
@@ -3189,7 +3334,89 @@ async fn handle_parsed_gemini(
     .await
 }
 
-// ---------- OpenAI `/v1/embeddings` 透明透传 ----------
+// ---------- OpenAI 兼容供应商透传（`/v1/embeddings`、`/v1/rerank`、`/v1/audio/*`） ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderKind {
+    Embeddings,
+    Rerank,
+    AudioStt,
+    AudioTts,
+}
+
+impl ProviderKind {
+    fn dialect(self) -> &'static str {
+        match self {
+            Self::Embeddings => "embeddings",
+            Self::Rerank => "rerank",
+            Self::AudioStt => "audio_stt",
+            Self::AudioTts => "audio_tts",
+        }
+    }
+
+    fn path_suffix(self) -> &'static str {
+        match self {
+            Self::Embeddings => "embeddings",
+            Self::Rerank => "rerank",
+            Self::AudioStt => "audio/transcriptions",
+            Self::AudioTts => "audio/speech",
+        }
+    }
+
+    fn display_path(self) -> &'static str {
+        match self {
+            Self::Embeddings => "/v1/embeddings",
+            Self::Rerank => "/v1/rerank",
+            Self::AudioStt => "/v1/audio/transcriptions",
+            Self::AudioTts => "/v1/audio/speech",
+        }
+    }
+
+    fn required_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Embeddings | Self::AudioTts => &["input"],
+            Self::Rerank => &["query", "documents"],
+            Self::AudioStt => &[],
+        }
+    }
+
+    fn binary_on_ok(self) -> bool {
+        matches!(self, Self::AudioTts)
+    }
+
+    fn timeout(self) -> std::time::Duration {
+        match self {
+            Self::Embeddings | Self::Rerank => EMBEDDINGS_TIMEOUT,
+            Self::AudioStt | Self::AudioTts => AUDIO_TIMEOUT,
+        }
+    }
+
+    fn looks_like_model(self, model: &str) -> bool {
+        let lower = model.to_ascii_lowercase();
+        match self {
+            Self::Embeddings => {
+                lower.contains("embed") || lower.contains("bge") || lower.contains("e5-")
+            }
+            Self::Rerank => {
+                lower.contains("rerank")
+                    || lower.contains("bge-rerank")
+                    || lower.contains("jina-rerank")
+            }
+            Self::AudioStt => {
+                lower.contains("whisper")
+                    || lower.contains("transcri")
+                    || lower.contains("sensevoice")
+                    || lower.contains("paraformer")
+            }
+            Self::AudioTts => {
+                lower.contains("tts")
+                    || lower.contains("speech")
+                    || lower.contains("cosyvoice")
+                    || lower.contains("kokoro")
+            }
+        }
+    }
+}
 
 fn is_openai_compatible_format(fmt: aetherhub_store::key_providers::ApiFormat) -> bool {
     matches!(
@@ -3199,13 +3426,9 @@ fn is_openai_compatible_format(fmt: aetherhub_store::key_providers::ApiFormat) -
     )
 }
 
-fn looks_like_embedding_model(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    lower.contains("embed") || lower.contains("bge") || lower.contains("e5-")
-}
-
-/// 选择承载 `/v1/embeddings` 的已启用 OpenAI 兼容供应商，返回 `(provider, upstream_model)`。
-fn pick_embedding_provider<'a>(
+/// 选择承载 OpenAI 兼容透传接口的已启用供应商，返回 `(provider, upstream_model)`。
+fn pick_openai_provider<'a>(
+    kind: ProviderKind,
     providers: &'a [aetherhub_store::key_providers::KeyProvider],
     requested: &str,
 ) -> Option<(&'a aetherhub_store::key_providers::KeyProvider, String)> {
@@ -3250,7 +3473,7 @@ fn pick_embedding_provider<'a>(
         if stripped.is_empty() {
             p.models
                 .iter()
-                .find(|m| looks_like_embedding_model(m))
+                .find(|m| kind.looks_like_model(m))
                 .cloned()
                 .or_else(|| p.models.first().cloned())
                 .unwrap_or_default()
@@ -3263,16 +3486,24 @@ fn pick_embedding_provider<'a>(
         return Some((p, fallback_model(p)));
     }
 
-    // 4. 多家兼容供应商时优先选声明了 embedding 模型的供应商，否则回退第一家。
+    // 4. 多家兼容供应商时优先选声明了对应能力模型的供应商，否则回退第一家。
     let chosen = compat
         .iter()
         .copied()
-        .find(|p| p.models.iter().any(|m| looks_like_embedding_model(m)))
+        .find(|p| p.models.iter().any(|m| kind.looks_like_model(m)))
         .unwrap_or(compat[0]);
     Some((chosen, fallback_model(chosen)))
 }
 
-fn embeddings_url(base_url: &str) -> String {
+#[cfg(test)]
+fn pick_embedding_provider<'a>(
+    providers: &'a [aetherhub_store::key_providers::KeyProvider],
+    requested: &str,
+) -> Option<(&'a aetherhub_store::key_providers::KeyProvider, String)> {
+    pick_openai_provider(ProviderKind::Embeddings, providers, requested)
+}
+
+fn openai_endpoint_url(base_url: &str, suffix: &str) -> String {
     let models_url = aetherhub_store::key_providers::endpoint(
         base_url,
         aetherhub_store::key_providers::ApiFormat::OpenaiChat,
@@ -3282,10 +3513,17 @@ fn embeddings_url(base_url: &str) -> String {
         .strip_suffix("/models")
         .unwrap_or(models_url.as_str())
         .trim_end_matches('/');
-    format!("{base}/embeddings")
+    let suffix = suffix.trim_start_matches('/');
+    format!("{base}/{suffix}")
+}
+
+#[cfg(test)]
+fn embeddings_url(base_url: &str) -> String {
+    openai_endpoint_url(base_url, ProviderKind::Embeddings.path_suffix())
 }
 
 const EMBEDDINGS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const AUDIO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn strip_channel_id_prefix<'a>(model: &'a str, channel_id: &str) -> Option<&'a str> {
     let m = model.trim();
@@ -3300,233 +3538,206 @@ fn strip_channel_id_prefix<'a>(model: &'a str, channel_id: &str) -> Option<&'a s
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn log_embedding_error(
-    gw: &Gateway,
+struct ProviderCallMeta<'a> {
+    kind: ProviderKind,
     client: Option<&'static str>,
-    channel_id: &str,
-    requested: &str,
-    upstream_model: &str,
-    account: Option<&str>,
-    status: u16,
-    kind: &str,
-    error: &str,
+    channel_id: &'a str,
+    provider_name: Option<&'a str>,
+    requested: &'a str,
+    upstream_model: &'a str,
     started: std::time::Instant,
+}
+
+fn log_provider_error(
+    gw: &Gateway,
+    meta: &ProviderCallMeta<'_>,
+    status: u16,
+    err_kind: &str,
+    error: &str,
 ) {
     if let Some(log) = &gw.log {
         log.push(LogEntry {
-            client: client.map(str::to_string),
-            dialect: "embeddings".to_string(),
+            client: meta.client.map(str::to_string),
+            dialect: meta.kind.dialect().to_string(),
             stream: false,
-            requested: requested.to_string(),
-            target: (!upstream_model.is_empty() && upstream_model != requested)
-                .then(|| qualify(channel_id, upstream_model)),
-            channel: Some(channel_id.to_string()),
-            account: account.map(str::to_string),
+            requested: meta.requested.to_string(),
+            target: (!meta.upstream_model.is_empty() && meta.upstream_model != meta.requested)
+                .then(|| qualify(meta.channel_id, meta.upstream_model)),
+            channel: Some(meta.channel_id.to_string()),
+            account: meta.provider_name.map(str::to_string),
             ok: false,
             status,
-            kind: Some(kind.to_string()),
+            kind: Some(err_kind.to_string()),
             error: Some(error.to_string()),
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: meta.started.elapsed().as_millis() as u64,
             attempt: 1,
             ..LogEntry::default()
         });
     }
 }
 
-async fn embeddings(
-    State(gw): State<Shared>,
-    Extension(scope): Extension<Scope>,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let started = std::time::Instant::now();
-    let client = scope.0;
-    let dialect = Dialect::OpenAiChat;
-    let principal = match authenticate_billable(&gw, &headers, uri.query()) {
-        Ok(p) => p,
-        Err(err) => {
-            log_embedding_error(
-                &gw,
-                client,
-                crate::channel::PROVIDER,
-                "",
-                "",
-                None,
-                err.status(),
-                match err.status() {
-                    401 | 403 => "auth",
-                    429 => "rate_limit",
-                    _ => "quota",
-                },
-                err.message(),
-                started,
-            );
-            return err_json(dialect, err.status(), err.message());
-        }
+fn sub_key_allows_provider_model(
+    principal: &AuthPrincipal,
+    channel_id: &str,
+    provider_name: &str,
+    upstream_model: &str,
+    requested: &str,
+) -> bool {
+    let Some(sk) = principal.sub_key() else {
+        return true;
     };
+    let model = if upstream_model.trim().is_empty() {
+        requested.trim()
+    } else {
+        upstream_model.trim()
+    };
+    let qualified_channel = qualify(channel_id, model);
+    let qualified_provider = if provider_name.trim().is_empty() {
+        String::new()
+    } else {
+        qualify(provider_name, model)
+    };
+    sk.allows_model(model)
+        || sk.allows_scoped_model(&qualified_channel)
+        || (!qualified_provider.is_empty() && sk.allows_scoped_model(&qualified_provider))
+}
+
+struct ResolvedProviderTarget {
+    provider_id: String,
+    provider_name: String,
+    channel_id: String,
+    base_url: String,
+    upstream_model: String,
+    api_key: aetherhub_core::Secret,
+}
+
+#[allow(clippy::result_large_err)]
+fn allowed_provider_channel_ids(
+    gw: &Gateway,
+    kind: ProviderKind,
+    client: Option<&'static str>,
+    principal: &AuthPrincipal,
+    started: std::time::Instant,
+) -> Result<
+    (
+        Vec<crate::channel::ChannelId>,
+        Vec<crate::channel::ChannelId>,
+    ),
+    Response,
+> {
+    let dialect = Dialect::OpenAiChat;
     let reg = gw.registry();
-    let provider_channels: Vec<&Channel> = reg
+    let provider_channels: Vec<crate::channel::ChannelId> = reg
         .iter()
         .filter(|c| c.platform == crate::channel::PROVIDER)
+        .map(|c| c.id)
         .collect();
-    let mut allowed_channel_ids: Vec<crate::channel::ChannelId> = if provider_channels.is_empty() {
+    let meta = ProviderCallMeta {
+        kind,
+        client,
+        channel_id: crate::channel::PROVIDER,
+        provider_name: None,
+        requested: "",
+        upstream_model: "",
+        started,
+    };
+    let allowed_channel_ids = if provider_channels.is_empty() {
         if principal
             .sub_key()
             .is_some_and(|sk| !sk.allows_channel(crate::channel::PROVIDER))
         {
             let msg = "sub-key is not allowed to access channel 'provider'";
-            log_embedding_error(
-                &gw,
-                client,
-                crate::channel::PROVIDER,
-                "",
-                "",
-                None,
-                403,
-                "auth",
-                msg,
-                started,
-            );
-            return err_json(dialect, 403, msg);
+            log_provider_error(gw, &meta, 403, "auth", msg);
+            return Err(err_json(dialect, 403, msg));
         }
         Vec::new()
     } else {
         let allowed: Vec<crate::channel::ChannelId> = provider_channels
             .iter()
-            .filter(|c| principal.sub_key().is_none_or(|sk| sk.allows_channel(c.id)))
-            .map(|c| c.id)
+            .copied()
+            .filter(|id| principal.sub_key().is_none_or(|sk| sk.allows_channel(id)))
             .collect();
         if allowed.is_empty() {
             let msg = "sub-key is not allowed to access any provider channel";
-            log_embedding_error(
-                &gw,
-                client,
-                crate::channel::PROVIDER,
-                "",
-                "",
-                None,
-                403,
-                "auth",
-                msg,
-                started,
-            );
-            return err_json(dialect, 403, msg);
+            log_provider_error(gw, &meta, 403, "auth", msg);
+            return Err(err_json(dialect, 403, msg));
         }
         allowed
     };
-    let mut req_body: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            let msg = format!("invalid JSON body: {e}");
-            log_embedding_error(
-                &gw,
-                client,
-                crate::channel::PROVIDER,
-                "",
-                "",
-                None,
-                400,
-                "bad_request",
-                &msg,
-                started,
-            );
-            return err_json(dialect, 400, &msg);
-        }
-    };
-    let Some(obj) = req_body.as_object_mut() else {
-        let msg = "invalid JSON body: expected object";
-        log_embedding_error(
-            &gw,
-            client,
-            crate::channel::PROVIDER,
-            "",
-            "",
-            None,
-            400,
-            "bad_request",
-            msg,
-            started,
-        );
-        return err_json(dialect, 400, msg);
-    };
-    let requested = obj
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if obj.get("input").is_none_or(Value::is_null) {
-        let msg = "input is required";
-        log_embedding_error(
-            &gw,
-            client,
-            crate::channel::PROVIDER,
-            &requested,
-            "",
-            None,
-            400,
-            "bad_request",
-            msg,
-            started,
-        );
-        return err_json(dialect, 400, msg);
-    }
+    Ok((provider_channels, allowed_channel_ids))
+}
 
-    // 若请求显式指定了某个 provider 平台通道前缀（如 team-2/model），严格校验子密钥 ACL 并收窄候选通道。
-    let mut lookup_model = requested.clone();
-    if let Some((ch, rest)) = provider_channels
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+fn resolve_provider_target(
+    gw: &Gateway,
+    kind: ProviderKind,
+    client: Option<&'static str>,
+    principal: &AuthPrincipal,
+    provider_channels: &[crate::channel::ChannelId],
+    mut allowed_channel_ids: Vec<crate::channel::ChannelId>,
+    requested: &str,
+    started: std::time::Instant,
+) -> Result<ResolvedProviderTarget, Response> {
+    let dialect = Dialect::OpenAiChat;
+    let mut lookup_model = requested.to_string();
+    if let Some((ch_id, rest)) = provider_channels
         .iter()
-        .find_map(|c| strip_channel_id_prefix(&requested, c.id).map(|r| (*c, r)))
+        .copied()
+        .find_map(|id| strip_channel_id_prefix(requested, id).map(|r| (id, r)))
     {
         if principal
             .sub_key()
-            .is_some_and(|sk| !sk.allows_channel(ch.id))
+            .is_some_and(|sk| !sk.allows_channel(ch_id))
         {
-            let msg = format!("sub-key is not allowed to access channel '{}'", ch.id);
-            log_embedding_error(
-                &gw, client, ch.id, &requested, "", None, 403, "auth", &msg, started,
-            );
-            return err_json(dialect, 403, &msg);
+            let msg = format!("sub-key is not allowed to access channel '{ch_id}'");
+            let meta = ProviderCallMeta {
+                kind,
+                client,
+                channel_id: ch_id,
+                provider_name: None,
+                requested,
+                upstream_model: "",
+                started,
+            };
+            log_provider_error(gw, &meta, 403, "auth", &msg);
+            return Err(err_json(dialect, 403, &msg));
         }
-        allowed_channel_ids = vec![ch.id];
+        allowed_channel_ids = vec![ch_id];
         lookup_model = rest.to_string();
     }
 
     let Some(sub_keys_store) = gw.sub_keys.as_ref() else {
-        let msg = "未找到可用于 /v1/embeddings 的已启用 OpenAI 兼容供应商（网关未挂载存储）。请在「账号 → API 供应商」中添加 OpenAI Chat / Responses 兼容供应商。";
-        log_embedding_error(
-            &gw,
-            client,
-            crate::channel::PROVIDER,
-            &requested,
-            "",
-            None,
-            404,
-            "not_found",
-            msg,
-            started,
+        let msg = format!(
+            "未找到可用于 {} 的已启用 OpenAI 兼容供应商（网关未挂载存储）。请在「账号 → API 供应商」中添加 OpenAI Chat / Responses 兼容供应商。",
+            kind.display_path()
         );
-        return err_json(dialect, 404, msg);
+        let meta = ProviderCallMeta {
+            kind,
+            client,
+            channel_id: crate::channel::PROVIDER,
+            provider_name: None,
+            requested,
+            upstream_model: "",
+            started,
+        };
+        log_provider_error(gw, &meta, 404, "not_found", &msg);
+        return Err(err_json(dialect, 404, &msg));
     };
     let all_providers = match aetherhub_store::key_providers::list(sub_keys_store.db()) {
         Ok(list) => list,
         Err(e) => {
             let msg = format!("failed to list API key providers: {e}");
-            log_embedding_error(
-                &gw,
+            let meta = ProviderCallMeta {
+                kind,
                 client,
-                crate::channel::PROVIDER,
-                &requested,
-                "",
-                None,
-                500,
-                "upstream",
-                &msg,
+                channel_id: crate::channel::PROVIDER,
+                provider_name: None,
+                requested,
+                upstream_model: "",
                 started,
-            );
-            return err_json(dialect, 500, &msg);
+            };
+            log_provider_error(gw, &meta, 500, "upstream", &msg);
+            return Err(err_json(dialect, 500, &msg));
         }
     };
     let allowed_stored: Option<Vec<crate::channel_store::StoredChannel>> =
@@ -3552,35 +3763,36 @@ async fn embeddings(
             .collect(),
         None => all_providers,
     };
-    let Some((prov, upstream_model)) = pick_embedding_provider(&providers, &lookup_model) else {
-        let msg = "未找到可用于 /v1/embeddings 的已启用 OpenAI 兼容供应商。请在「账号 → API 供应商」中添加 OpenAI Chat / Responses 兼容供应商（如 OpenAI、DeepSeek、Ollama、硅基流动等）并确保已启用。";
+    let Some((prov, upstream_model)) = pick_openai_provider(kind, &providers, &lookup_model) else {
+        let msg = format!(
+            "未找到可用于 {} 的已启用 OpenAI 兼容供应商。请在「账号 → API 供应商」中添加 OpenAI Chat / Responses 兼容供应商（如 OpenAI、DeepSeek、Ollama、硅基流动等）并确保已启用。",
+            kind.display_path()
+        );
         let ch_id = allowed_channel_ids
             .first()
             .copied()
             .unwrap_or(crate::channel::PROVIDER);
-        log_embedding_error(
-            &gw,
+        let meta = ProviderCallMeta {
+            kind,
             client,
-            ch_id,
-            &requested,
-            "",
-            None,
-            404,
-            "not_found",
-            msg,
+            channel_id: ch_id,
+            provider_name: None,
+            requested,
+            upstream_model: "",
             started,
-        );
-        return err_json(dialect, 404, msg);
+        };
+        log_provider_error(gw, &meta, 404, "not_found", &msg);
+        return Err(err_json(dialect, 404, &msg));
     };
-    let prov_id = prov.id.clone();
-    let prov_name = prov.name.clone();
-    let prov_base_url = prov.base_url.clone();
-    let chosen_channel_id = allowed_stored
+    let provider_id = prov.id.clone();
+    let provider_name = prov.name.clone();
+    let base_url = prov.base_url.clone();
+    let channel_id = allowed_stored
         .as_ref()
         .and_then(|channels| {
             channels
                 .iter()
-                .find(|ch| ch.members.contains_id(&prov_id))
+                .find(|ch| ch.members.contains_id(&provider_id))
                 .map(|ch| ch.id.clone())
         })
         .unwrap_or_else(|| {
@@ -3591,81 +3803,107 @@ async fn embeddings(
                 .to_string()
         });
 
-    let secret =
-        match aetherhub_store::key_providers::load_key(sub_keys_store.secrets().as_ref(), &prov_id)
-        {
-            Ok(s) => s,
-            Err(e) => {
-                let msg = format!("failed to load API key for provider '{prov_name}': {e}");
-                log_embedding_error(
-                    &gw,
-                    client,
-                    &chosen_channel_id,
-                    &requested,
-                    &upstream_model,
-                    Some(&prov_name),
-                    502,
-                    "auth",
-                    &msg,
-                    started,
-                );
-                return err_json(dialect, 502, &msg);
-            }
+    if !sub_key_allows_provider_model(
+        principal,
+        &channel_id,
+        &provider_name,
+        &upstream_model,
+        requested,
+    ) {
+        let display = if upstream_model.trim().is_empty() {
+            qualify(&channel_id, requested)
+        } else {
+            qualify(&channel_id, &upstream_model)
         };
-    if !upstream_model.is_empty() {
-        obj.insert("model".to_string(), Value::String(upstream_model.clone()));
+        let msg = format!("sub-key is not allowed to access model '{display}'");
+        let meta = ProviderCallMeta {
+            kind,
+            client,
+            channel_id: &channel_id,
+            provider_name: Some(&provider_name),
+            requested,
+            upstream_model: &upstream_model,
+            started,
+        };
+        log_provider_error(gw, &meta, 403, "auth", &msg);
+        return Err(err_json(dialect, 403, &msg));
     }
 
-    let url = embeddings_url(&prov_base_url);
-    let http_client = crate::outbound::http_client_for_account(&format!("provider:{prov_id}"));
-    let deadline = tokio::time::Instant::now() + EMBEDDINGS_TIMEOUT;
-    let mut resp = match tokio::time::timeout_at(
-        deadline,
-        http_client
-            .post(&url)
-            .bearer_auth(secret.expose().trim())
-            .json(&req_body)
-            .send(),
-    )
-    .await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            let msg = format!("embeddings upstream request failed ({prov_name}): {e}");
-            log_embedding_error(
-                &gw,
+    let api_key = match aetherhub_store::key_providers::load_key(
+        sub_keys_store.secrets().as_ref(),
+        &provider_id,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("failed to load API key for provider '{provider_name}': {e}");
+            let meta = ProviderCallMeta {
+                kind,
                 client,
-                &chosen_channel_id,
-                &requested,
-                &upstream_model,
-                Some(&prov_name),
-                502,
-                "upstream",
-                &msg,
+                channel_id: &channel_id,
+                provider_name: Some(&provider_name),
+                requested,
+                upstream_model: &upstream_model,
                 started,
-            );
-            return err_json(dialect, 502, &msg);
-        }
-        Err(_) => {
-            let msg = format!(
-                "embeddings upstream request timed out ({prov_name}) after {}s",
-                EMBEDDINGS_TIMEOUT.as_secs()
-            );
-            log_embedding_error(
-                &gw,
-                client,
-                &chosen_channel_id,
-                &requested,
-                &upstream_model,
-                Some(&prov_name),
-                502,
-                "upstream",
-                &msg,
-                started,
-            );
-            return err_json(dialect, 502, &msg);
+            };
+            log_provider_error(gw, &meta, 502, "auth", &msg);
+            return Err(err_json(dialect, 502, &msg));
         }
     };
+
+    Ok(ResolvedProviderTarget {
+        provider_id,
+        provider_name,
+        channel_id,
+        base_url,
+        upstream_model,
+        api_key,
+    })
+}
+
+fn parse_provider_usage(parsed_json: Option<&Value>, ok: bool) -> (Usage, bool, Option<String>) {
+    let Some(v) = parsed_json.filter(|_| ok) else {
+        return (Usage::default(), false, None);
+    };
+    let as_u32 = |ptr: &str| {
+        v.pointer(ptr)
+            .and_then(Value::as_u64)
+            .map(|n| n.min(u32::MAX as u64) as u32)
+    };
+    let prompt_tokens = as_u32("/usage/prompt_tokens")
+        .or_else(|| as_u32("/usage/input_tokens"))
+        .or_else(|| as_u32("/meta/tokens/input_tokens"));
+    let total_tokens = as_u32("/usage/total_tokens");
+    let explicit_out =
+        as_u32("/usage/output_tokens").or_else(|| as_u32("/meta/tokens/output_tokens"));
+    let in_tok = prompt_tokens.or(total_tokens).unwrap_or(0);
+    let out_tok =
+        explicit_out.unwrap_or_else(|| total_tokens.unwrap_or(in_tok).saturating_sub(in_tok));
+    let routed = v
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let measured = prompt_tokens.is_some() || total_tokens.is_some() || explicit_out.is_some();
+    (
+        Usage {
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            ..Default::default()
+        },
+        measured,
+        routed,
+    )
+}
+
+async fn finish_provider_response(
+    gw: &Gateway,
+    principal: &AuthPrincipal,
+    meta: &ProviderCallMeta<'_>,
+    deadline: tokio::time::Instant,
+    mut resp: reqwest::Response,
+    binary_on_ok: bool,
+) -> Response {
+    let dialect = Dialect::OpenAiChat;
     let status = resp.status().as_u16();
     let content_type = resp
         .headers()
@@ -3677,101 +3915,47 @@ async fn embeddings(
             Ok(Ok(Some(chunk))) => {
                 if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
                     let msg = format!(
-                        "embeddings upstream response exceeded {MAX_BODY_BYTES} bytes limit"
+                        "{} upstream response exceeded {MAX_BODY_BYTES} bytes limit",
+                        meta.kind.dialect()
                     );
-                    log_embedding_error(
-                        &gw,
-                        client,
-                        &chosen_channel_id,
-                        &requested,
-                        &upstream_model,
-                        Some(&prov_name),
-                        502,
-                        "upstream",
-                        &msg,
-                        started,
-                    );
+                    log_provider_error(gw, meta, 502, "upstream", &msg);
                     return err_json(dialect, 502, &msg);
                 }
                 buf.extend_from_slice(&chunk);
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                let msg = format!("failed to read embeddings upstream response: {e}");
-                log_embedding_error(
-                    &gw,
-                    client,
-                    &chosen_channel_id,
-                    &requested,
-                    &upstream_model,
-                    Some(&prov_name),
-                    502,
-                    "upstream",
-                    &msg,
-                    started,
+                let msg = format!(
+                    "failed to read {} upstream response: {e}",
+                    meta.kind.dialect()
                 );
+                log_provider_error(gw, meta, 502, "upstream", &msg);
                 return err_json(dialect, 502, &msg);
             }
             Err(_) => {
                 let msg = format!(
-                    "embeddings upstream response timed out ({prov_name}) after {}s",
-                    EMBEDDINGS_TIMEOUT.as_secs()
+                    "{} upstream response timed out ({}) after {}s",
+                    meta.kind.dialect(),
+                    meta.provider_name.unwrap_or("provider"),
+                    meta.kind.timeout().as_secs()
                 );
-                log_embedding_error(
-                    &gw,
-                    client,
-                    &chosen_channel_id,
-                    &requested,
-                    &upstream_model,
-                    Some(&prov_name),
-                    502,
-                    "upstream",
-                    &msg,
-                    started,
-                );
+                log_provider_error(gw, meta, 502, "upstream", &msg);
                 return err_json(dialect, 502, &msg);
             }
         }
     }
     let resp_bytes = Bytes::from(buf);
-
-    let elapsed = started.elapsed().as_millis() as u64;
+    let elapsed = meta.started.elapsed().as_millis() as u64;
     let ok = (200..300).contains(&status);
-    let parsed_json = serde_json::from_slice::<Value>(&resp_bytes).ok();
-    let (usage, usage_measured, routed_model) = match parsed_json.as_ref() {
-        Some(v) if ok => {
-            let prompt_tokens = v
-                .pointer("/usage/prompt_tokens")
-                .or_else(|| v.pointer("/usage/input_tokens"))
-                .or_else(|| v.pointer("/usage/total_tokens"))
-                .and_then(Value::as_u64)
-                .map(|n| n.min(u32::MAX as u64) as u32);
-            let total_tokens = v
-                .pointer("/usage/total_tokens")
-                .and_then(Value::as_u64)
-                .map(|n| n.min(u32::MAX as u64) as u32);
-            let in_tok = prompt_tokens.unwrap_or(0);
-            let out_tok = total_tokens.unwrap_or(in_tok).saturating_sub(in_tok);
-            let routed = v
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            (
-                Usage {
-                    input_tokens: in_tok,
-                    output_tokens: out_tok,
-                    ..Default::default()
-                },
-                prompt_tokens.is_some() || total_tokens.is_some(),
-                routed,
-            )
-        }
-        _ => (Usage::default(), false, None),
+    let parsed_json = if ok && binary_on_ok {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&resp_bytes).ok()
     };
+    let (usage, usage_measured, routed_model) = parse_provider_usage(parsed_json.as_ref(), ok);
     let (base_cost_micros, billed_micros) = if ok {
         let base = if usage_measured {
-            let priced_model = routed_model.as_deref().unwrap_or(upstream_model.as_str());
+            let priced_model = routed_model.as_deref().unwrap_or(meta.upstream_model);
             pricing::chat_cost_micros(
                 priced_model,
                 u64::from(usage.input_tokens),
@@ -3782,20 +3966,21 @@ async fn embeddings(
         } else {
             0
         };
-        compute_and_charge_billing(&gw, &chosen_channel_id, &principal, base)
+        compute_and_charge_billing(gw, meta.channel_id, principal, base)
     } else {
         (0, 0)
     };
+    let acct = meta.provider_name.unwrap_or("provider");
     if let Some(log) = &gw.log {
         log.push(LogEntry {
-            client: client.map(str::to_string),
-            dialect: "embeddings".to_string(),
+            client: meta.client.map(str::to_string),
+            dialect: meta.kind.dialect().to_string(),
             stream: false,
-            requested: requested.clone(),
-            target: (!upstream_model.is_empty() && upstream_model != requested)
-                .then(|| qualify(&chosen_channel_id, &upstream_model)),
-            channel: Some(chosen_channel_id.clone()),
-            account: Some(prov_name.clone()),
+            requested: meta.requested.to_string(),
+            target: (!meta.upstream_model.is_empty() && meta.upstream_model != meta.requested)
+                .then(|| qualify(meta.channel_id, meta.upstream_model)),
+            channel: Some(meta.channel_id.to_string()),
+            account: Some(acct.to_string()),
             routed: routed_model.clone(),
             ok,
             status,
@@ -3816,18 +4001,18 @@ async fn embeddings(
     }
     if let Some(ledger) = &gw.ledger {
         let sk_meta = principal.sub_key();
-        let model_for_ledger = if upstream_model.is_empty() {
-            requested.as_str()
+        let model_for_ledger = if meta.upstream_model.is_empty() {
+            meta.requested
         } else {
-            upstream_model.as_str()
+            meta.upstream_model
         };
         ledger.record_billed(
             RequestRecord {
-                channel: &chosen_channel_id,
-                account: &prov_name,
+                channel: meta.channel_id,
+                account: acct,
                 model: model_for_ledger,
                 routed: routed_model.as_deref(),
-                dialect: "embeddings",
+                dialect: meta.kind.dialect(),
                 ok,
                 status,
                 kind: (!ok).then_some("upstream"),
@@ -3839,22 +4024,555 @@ async fn embeddings(
             BillingMeta {
                 sub_key_id: sk_meta.map(|s| s.id.as_str()),
                 sub_key_label: sk_meta.map(|s| s.label.as_str()),
-                client,
+                client: meta.client,
                 base_cost_micros,
                 billed_micros,
             },
         );
     }
-
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut res = Response::builder()
         .status(code)
         .body(Body::from(resp_bytes))
         .expect("静态响应");
-    let ct = content_type.unwrap_or_else(|| HeaderValue::from_static("application/json"));
+    let default_ct = if ok && binary_on_ok {
+        "audio/mpeg"
+    } else {
+        "application/json"
+    };
+    let ct = content_type.unwrap_or_else(|| HeaderValue::from_static(default_ct));
     res.headers_mut()
         .insert(axum::http::header::CONTENT_TYPE, ct);
     res
+}
+
+async fn run_provider_json_passthrough(
+    gw: Shared,
+    scope: Scope,
+    kind: ProviderKind,
+    query: Option<&str>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let required_fields = kind.required_fields();
+    let binary_on_ok = kind.binary_on_ok();
+    let started = std::time::Instant::now();
+    let client = scope.0;
+    let dialect = Dialect::OpenAiChat;
+    let principal = match authenticate_billable(&gw, &headers, query) {
+        Ok(p) => p,
+        Err(err) => {
+            let meta = ProviderCallMeta {
+                kind,
+                client,
+                channel_id: crate::channel::PROVIDER,
+                provider_name: None,
+                requested: "",
+                upstream_model: "",
+                started,
+            };
+            let err_kind = match err.status() {
+                401 | 403 => "auth",
+                429 => "rate_limit",
+                _ => "quota",
+            };
+            log_provider_error(&gw, &meta, err.status(), err_kind, err.message());
+            return err_json(dialect, err.status(), err.message());
+        }
+    };
+    let (provider_channels, allowed_channel_ids) =
+        match allowed_provider_channel_ids(&gw, kind, client, &principal, started) {
+            Ok(v) => v,
+            Err(res) => return res,
+        };
+    let mut req_body: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("invalid JSON body: {e}");
+            let meta = ProviderCallMeta {
+                kind,
+                client,
+                channel_id: crate::channel::PROVIDER,
+                provider_name: None,
+                requested: "",
+                upstream_model: "",
+                started,
+            };
+            log_provider_error(&gw, &meta, 400, "bad_request", &msg);
+            return err_json(dialect, 400, &msg);
+        }
+    };
+    let Some(obj) = req_body.as_object_mut() else {
+        let msg = "invalid JSON body: expected object";
+        let meta = ProviderCallMeta {
+            kind,
+            client,
+            channel_id: crate::channel::PROVIDER,
+            provider_name: None,
+            requested: "",
+            upstream_model: "",
+            started,
+        };
+        log_provider_error(&gw, &meta, 400, "bad_request", msg);
+        return err_json(dialect, 400, msg);
+    };
+    let requested = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    for field in required_fields {
+        if obj.get(*field).is_none_or(Value::is_null) {
+            let msg = format!("{field} is required");
+            let meta = ProviderCallMeta {
+                kind,
+                client,
+                channel_id: crate::channel::PROVIDER,
+                provider_name: None,
+                requested: &requested,
+                upstream_model: "",
+                started,
+            };
+            log_provider_error(&gw, &meta, 400, "bad_request", &msg);
+            return err_json(dialect, 400, &msg);
+        }
+    }
+    let target = match resolve_provider_target(
+        &gw,
+        kind,
+        client,
+        &principal,
+        &provider_channels,
+        allowed_channel_ids,
+        &requested,
+        started,
+    ) {
+        Ok(t) => t,
+        Err(res) => return res,
+    };
+    if !target.upstream_model.is_empty() {
+        obj.insert(
+            "model".to_string(),
+            Value::String(target.upstream_model.clone()),
+        );
+    }
+    let url = openai_endpoint_url(&target.base_url, kind.path_suffix());
+    let http_client =
+        crate::outbound::http_client_for_account(&format!("provider:{}", target.provider_id));
+    let timeout = kind.timeout();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let meta = ProviderCallMeta {
+        kind,
+        client,
+        channel_id: &target.channel_id,
+        provider_name: Some(&target.provider_name),
+        requested: &requested,
+        upstream_model: &target.upstream_model,
+        started,
+    };
+    let resp = match tokio::time::timeout_at(
+        deadline,
+        http_client
+            .post(&url)
+            .bearer_auth(target.api_key.expose().trim())
+            .json(&req_body)
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let msg = format!(
+                "{} upstream request failed ({}): {e}",
+                kind.dialect(),
+                target.provider_name
+            );
+            log_provider_error(&gw, &meta, 502, "upstream", &msg);
+            return err_json(dialect, 502, &msg);
+        }
+        Err(_) => {
+            let msg = format!(
+                "{} upstream request timed out ({}) after {}s",
+                kind.dialect(),
+                target.provider_name,
+                timeout.as_secs()
+            );
+            log_provider_error(&gw, &meta, 502, "upstream", &msg);
+            return err_json(dialect, 502, &msg);
+        }
+    };
+    finish_provider_response(&gw, &principal, &meta, deadline, resp, binary_on_ok).await
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start >= haystack.len() || haystack.len() - start < needle.len() {
+        return None;
+    }
+    haystack[start..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|offset| start + offset)
+}
+
+fn find_next_boundary(raw: &[u8], delim: &[u8], mut from: usize) -> Option<usize> {
+    while let Some(pos) = find_bytes(raw, delim, from) {
+        let before_ok = pos == 0 || raw[pos - 1] == b'\n';
+        let after = pos + delim.len();
+        let after_ok = raw.get(after..).is_some_and(|rest| {
+            rest.starts_with(b"\r\n") || rest.starts_with(b"\n") || rest.starts_with(b"--")
+        });
+        if before_ok && after_ok {
+            return Some(pos);
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    for param in content_type.split(';').skip(1) {
+        if let Some((k, v)) = param.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("boundary") {
+                let val = v.trim();
+                let unquoted = if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+                    &val[1..val.len() - 1]
+                } else {
+                    val
+                };
+                if !unquoted.is_empty() {
+                    return Some(unquoted.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn header_matches_form_field(hdr_bytes: &[u8], field_name: &str) -> bool {
+    let hdr_text = String::from_utf8_lossy(hdr_bytes);
+    for line in hdr_text.lines() {
+        let trimmed = line.trim();
+        let Some((hdr_key, hdr_val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if !hdr_key.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        let mut name_matched = false;
+        let mut has_filename = false;
+        for param in hdr_val.split(';').skip(1) {
+            if let Some((pk, pv)) = param.split_once('=') {
+                let key = pk.trim();
+                let val = pv.trim();
+                let unquoted = if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+                    &val[1..val.len() - 1]
+                } else {
+                    val
+                };
+                if key.eq_ignore_ascii_case("name") && unquoted.eq_ignore_ascii_case(field_name) {
+                    name_matched = true;
+                } else if key.eq_ignore_ascii_case("filename")
+                    || key.eq_ignore_ascii_case("filename*")
+                {
+                    has_filename = true;
+                }
+            }
+        }
+        if name_matched && !has_filename {
+            return true;
+        }
+    }
+    false
+}
+
+/// 非破坏性扫描 `multipart/form-data` 原始字节中的文本字段值字节区间 `[start, end)`（不改写、不解码二进制文件分片）。
+fn find_multipart_text_field_span(
+    raw: &[u8],
+    content_type: &str,
+    field_name: &str,
+) -> Option<(usize, usize)> {
+    let boundary = extract_multipart_boundary(content_type)?;
+    let delim = format!("--{boundary}");
+    let delim_bytes = delim.as_bytes();
+    let mut pos = find_next_boundary(raw, delim_bytes, 0)?;
+    loop {
+        let after_delim = pos + delim_bytes.len();
+        if raw.get(after_delim..after_delim + 2) == Some(b"--") {
+            break;
+        }
+        let part_start = if raw.get(after_delim..after_delim + 2) == Some(b"\r\n") {
+            after_delim + 2
+        } else if raw.get(after_delim..after_delim + 1) == Some(b"\n") {
+            after_delim + 1
+        } else {
+            break;
+        };
+        let next_pos = find_next_boundary(raw, delim_bytes, part_start)?;
+        let part = &raw[part_start..next_pos];
+        let crlf = find_bytes(part, b"\r\n\r\n", 0).map(|i| (i, 4usize));
+        let lf = find_bytes(part, b"\n\n", 0).map(|i| (i, 2usize));
+        let sep = match (crlf, lf) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some((hdr_end, sep_len)) = sep {
+            if header_matches_form_field(&part[..hdr_end], field_name) {
+                let val_offset = hdr_end + sep_len;
+                let raw_val = &part[val_offset..];
+                let without_eol = raw_val
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| raw_val.strip_suffix(b"\n"))
+                    .unwrap_or(raw_val);
+                let text_slice = std::str::from_utf8(without_eol).ok()?;
+                let lead = text_slice.len() - text_slice.trim_start().len();
+                let trimmed = text_slice.trim();
+                if !trimmed.is_empty() {
+                    let start = part_start + val_offset + lead;
+                    let end = start + trimmed.len();
+                    return Some((start, end));
+                }
+            }
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+/// 非破坏性扫描 `multipart/form-data` 原始字节中的文本字段（不改写、不解码二进制文件分片）。
+#[cfg(test)]
+fn extract_multipart_text_field(
+    raw: &[u8],
+    content_type: &str,
+    field_name: &str,
+) -> Option<String> {
+    let (start, end) = find_multipart_text_field_span(raw, content_type, field_name)?;
+    std::str::from_utf8(&raw[start..end])
+        .ok()
+        .map(str::to_string)
+}
+
+/// 若 `model` 文本字段需要剥除网关路由前缀，则仅替换其值字节区间，保持边界与二进制分片逐字节不变。
+fn rewrite_multipart_model_body(
+    raw: Bytes,
+    span: Option<(usize, usize)>,
+    requested: &str,
+    upstream_model: &str,
+) -> Bytes {
+    let Some((start, end)) = span else {
+        return raw;
+    };
+    if upstream_model.is_empty()
+        || upstream_model == requested
+        || upstream_model.contains(['\r', '\n'])
+    {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(raw.len() - (end - start) + upstream_model.len());
+    out.extend_from_slice(&raw[..start]);
+    out.extend_from_slice(upstream_model.as_bytes());
+    out.extend_from_slice(&raw[end..]);
+    Bytes::from(out)
+}
+
+async fn embeddings(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run_provider_json_passthrough(
+        gw,
+        scope,
+        ProviderKind::Embeddings,
+        uri.query(),
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn rerank(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run_provider_json_passthrough(gw, scope, ProviderKind::Rerank, uri.query(), headers, body).await
+}
+
+async fn audio_speech(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    run_provider_json_passthrough(
+        gw,
+        scope,
+        ProviderKind::AudioTts,
+        uri.query(),
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn audio_transcriptions(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    req: Request,
+) -> Response {
+    let started = std::time::Instant::now();
+    let kind = ProviderKind::AudioStt;
+    let client = scope.0;
+    let dialect = Dialect::OpenAiChat;
+    let principal = match authenticate_billable(&gw, req.headers(), req.uri().query()) {
+        Ok(p) => p,
+        Err(err) => {
+            let meta = ProviderCallMeta {
+                kind,
+                client,
+                channel_id: crate::channel::PROVIDER,
+                provider_name: None,
+                requested: "",
+                upstream_model: "",
+                started,
+            };
+            let err_kind = match err.status() {
+                401 | 403 => "auth",
+                429 => "rate_limit",
+                _ => "quota",
+            };
+            log_provider_error(&gw, &meta, err.status(), err_kind, err.message());
+            return err_json(dialect, err.status(), err.message());
+        }
+    };
+    let (provider_channels, allowed_channel_ids) =
+        match allowed_provider_channel_ids(&gw, kind, client, &principal, started) {
+            Ok(v) => v,
+            Err(res) => return res,
+        };
+    let content_type = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_default();
+    if !content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        let msg = "audio/transcriptions requires multipart/form-data Content-Type";
+        let meta = ProviderCallMeta {
+            kind,
+            client,
+            channel_id: crate::channel::PROVIDER,
+            provider_name: None,
+            requested: "",
+            upstream_model: "",
+            started,
+        };
+        log_provider_error(&gw, &meta, 400, "bad_request", msg);
+        return err_json(dialect, 400, msg);
+    }
+    let body = match axum::body::to_bytes(req.into_body(), MAX_AUDIO_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            let too_large = e.to_string().to_ascii_lowercase().contains("length");
+            let status = if too_large { 413 } else { 400 };
+            let msg = if too_large {
+                format!(
+                    "请求体过大（上限 {} MB）",
+                    MAX_AUDIO_BODY_BYTES / 1024 / 1024
+                )
+            } else {
+                format!("读取请求体失败：{e}")
+            };
+            let meta = ProviderCallMeta {
+                kind,
+                client,
+                channel_id: crate::channel::PROVIDER,
+                provider_name: None,
+                requested: "",
+                upstream_model: "",
+                started,
+            };
+            log_provider_error(&gw, &meta, status, "bad_request", &msg);
+            return err_json(dialect, status, &msg);
+        }
+    };
+    let model_span = find_multipart_text_field_span(&body, &content_type, "model");
+    let requested = model_span
+        .and_then(|(s, e)| std::str::from_utf8(&body[s..e]).ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| "whisper-1".to_string());
+    let target = match resolve_provider_target(
+        &gw,
+        kind,
+        client,
+        &principal,
+        &provider_channels,
+        allowed_channel_ids,
+        &requested,
+        started,
+    ) {
+        Ok(t) => t,
+        Err(res) => return res,
+    };
+    let body = rewrite_multipart_model_body(body, model_span, &requested, &target.upstream_model);
+    let url = openai_endpoint_url(&target.base_url, kind.path_suffix());
+    let http_client =
+        crate::outbound::http_client_for_account(&format!("provider:{}", target.provider_id));
+    let timeout = kind.timeout();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let meta = ProviderCallMeta {
+        kind,
+        client,
+        channel_id: &target.channel_id,
+        provider_name: Some(&target.provider_name),
+        requested: &requested,
+        upstream_model: &target.upstream_model,
+        started,
+    };
+    let resp = match tokio::time::timeout_at(
+        deadline,
+        http_client
+            .post(&url)
+            .bearer_auth(target.api_key.expose().trim())
+            .header(axum::http::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let msg = format!(
+                "{} upstream request failed ({}): {e}",
+                kind.dialect(),
+                target.provider_name
+            );
+            log_provider_error(&gw, &meta, 502, "upstream", &msg);
+            return err_json(dialect, 502, &msg);
+        }
+        Err(_) => {
+            let msg = format!(
+                "{} upstream request timed out ({}) after {}s",
+                kind.dialect(),
+                target.provider_name,
+                timeout.as_secs()
+            );
+            log_provider_error(&gw, &meta, 502, "upstream", &msg);
+            return err_json(dialect, 502, &msg);
+        }
+    };
+    finish_provider_response(&gw, &principal, &meta, deadline, resp, false).await
 }
 
 // ---------- 生视频（异步任务）----------
@@ -3948,16 +4666,26 @@ async fn start_video(
             );
         }
     }
+    let resolved_base = if req.model.trim().is_empty() && resolved.base_model.is_empty() {
+        media::DEFAULT_VIDEO_MODEL.to_string()
+    } else {
+        resolved.base_model.clone()
+    };
+    let resolved_qualified = crate::channel::qualify(resolved.channel.id, &resolved_base);
     let model_label = if req.model.trim().is_empty() {
-        let base = if resolved.base_model.is_empty() {
-            media::DEFAULT_VIDEO_MODEL.to_string()
-        } else {
-            resolved.base_model.clone()
-        };
-        crate::channel::qualify(resolved.channel.id, &base)
+        resolved_qualified.clone()
     } else {
         req.model.clone()
     };
+    if let Some(sk) = principal.sub_key() {
+        if !sk.allows_model(&resolved_qualified)
+            && !(model_label.contains('/') && sk.allows_scoped_model(&model_label))
+        {
+            let msg = format!("sub-key is not allowed to access model '{model_label}'");
+            log_dialect_rejection(&gw, client, "videos", &req.model, 403, "auth", &msg);
+            return err_json(dialect, 403, &msg);
+        }
+    }
     let route = resolved.channel;
     let est_secs = req.duration.unwrap_or(5);
     let video_base = pricing::video_cost_micros(&model_label, est_secs, req.resolution.as_deref());
@@ -6894,5 +7622,429 @@ mod tests {
         assert!(sk_store.get(&ok_sub.sub_key.id).unwrap().used_micros > 0);
         let entries = log.recent(10);
         assert!(entries.iter().any(|e| e.dialect == "embeddings" && e.ok));
+    }
+
+    #[tokio::test]
+    async fn sub_key_allowed_models_enforces_403_and_filters_model_lists() {
+        use crate::sub_keys::{SubKeyInput, SubKeyStore};
+        use aetherhub_store::MemorySecrets;
+
+        let db = Arc::new(aetherhub_store::Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn aetherhub_store::SecretStore> =
+            Arc::new(MemorySecrets::durable_for_tests());
+        let log = Arc::new(RequestLog::new());
+        let sk_store = Arc::new(SubKeyStore::load(db, secrets, Some("nx-master-acl".into())));
+        let limited = sk_store
+            .create(SubKeyInput {
+                label: "Claude Only".into(),
+                allowed_models: Some(vec!["claude-sonnet-*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let gw = Arc::new(Gateway {
+            keyring: sk_store.keyring(),
+            sub_keys: Some(sk_store),
+            log: Some(log.clone()),
+            ..Gateway::single(
+                Arc::new(StaticLane::new(Credential {
+                    label: "c@x".into(),
+                    access_token: "tok_test_1".into(),
+                    identity: DeviceIdentity::derived("tok_test_1"),
+                })),
+                Arc::new(FakeUpstream::chat(vec![], Ok(completion("ok", vec![])))),
+            )
+        });
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, router(gw), std::future::pending()));
+        let base = format!("http://{addr}");
+
+        // /v1/models 与 /v1beta/models 仅返回匹配 allowed_models 的条目。
+        let models_v1: Value = http()
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(&limited.key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids: Vec<&str> = models_v1["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(!ids.is_empty());
+        assert!(ids
+            .iter()
+            .all(|id| id.to_ascii_lowercase().contains("claude-sonnet-")));
+
+        let models_gem: Value = http()
+            .get(format!("{base}/v1beta/models"))
+            .header("x-goog-api-key", &limited.key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let gem_names: Vec<&str> = models_gem["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert!(!gem_names.is_empty());
+        assert!(gem_names
+            .iter()
+            .all(|n| n.to_ascii_lowercase().contains("claude-sonnet-")));
+
+        // Chat / Messages / Responses / Gemini / Images / Videos 全部拦截非白名单模型并记录 RequestLog。
+        let chat_403 = http()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&limited.key)
+            .json(&json!({ "model": "gpt-4o", "messages": [{ "role": "user", "content": "hi" }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_403.status(), 403);
+        assert!(chat_403
+            .text()
+            .await
+            .unwrap()
+            .contains("sub-key is not allowed to access model"));
+
+        let msg_403 = http()
+            .post(format!("{base}/v1/messages"))
+            .bearer_auth(&limited.key)
+            .json(&json!({ "model": "gpt-4o", "max_tokens": 5, "messages": [{ "role": "user", "content": "hi" }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(msg_403.status(), 403);
+
+        let resp_403 = http()
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth(&limited.key)
+            .json(&json!({ "model": "gpt-4o", "input": "hi" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_403.status(), 403);
+
+        let gem_403 = http()
+            .post(format!(
+                "{base}/v1beta/models/gemini-2.5-pro:generateContent"
+            ))
+            .header("x-goog-api-key", &limited.key)
+            .json(&json!({ "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gem_403.status(), 403);
+
+        let img_403 = http()
+            .post(format!("{base}/v1/images/generations"))
+            .bearer_auth(&limited.key)
+            .json(&json!({ "model": "nano-banana-2", "prompt": "cat" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(img_403.status(), 403);
+
+        let vid_403 = http()
+            .post(format!("{base}/v1/videos/generations"))
+            .bearer_auth(&limited.key)
+            .json(&json!({ "model": "sora-2", "prompt": "waves" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(vid_403.status(), 403);
+
+        let ok_chat = http()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&limited.key)
+            .json(&json!({ "model": "claude-sonnet-5", "messages": [{ "role": "user", "content": "hi" }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_chat.status(), 200);
+
+        let entries = log.recent(20);
+        assert!(entries
+            .iter()
+            .any(|e| e.status == 403 && e.dialect == "images"));
+        assert!(entries
+            .iter()
+            .any(|e| e.status == 403 && e.dialect == "videos"));
+        assert!(entries
+            .iter()
+            .any(|e| e.status == 403 && e.dialect == "gemini"));
+    }
+
+    #[tokio::test]
+    async fn rerank_and_audio_routes_forward_bill_enforce_models_and_preserve_media() {
+        use crate::sub_keys::{SubKeyInput, SubKeyStore};
+        use aetherhub_store::key_providers::{self, ApiFormat, AuthField, KeyProviderInput};
+        use aetherhub_store::MemorySecrets;
+
+        // 单元测试 multipart 扫描（含 CRLF / LF、二进制分片与缺少 model 默认 whisper-1）。
+        let sample_mp = b"--bnd1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n\x00\xff\xfeBIN\r\n--bnd1\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-large-v3\r\n--bnd1--\r\n";
+        assert_eq!(
+            extract_multipart_text_field(
+                sample_mp,
+                "multipart/form-data; boundary=\"bnd1\"",
+                "model"
+            )
+            .as_deref(),
+            Some("whisper-large-v3")
+        );
+        let no_model_mp = b"--bnd2\r\nContent-Disposition: form-data; name=\"file\"; filename=\"model\"\r\nContent-Type: audio/wav\r\n\r\nDATA\r\n--bnd2--\r\n";
+        assert_eq!(
+            extract_multipart_text_field(
+                no_model_mp,
+                "multipart/form-data; boundary=bnd2",
+                "model"
+            ),
+            None
+        );
+        // RFC 5987 filename* 必须视为文件分片而非文本 model 字段，且重写时保留非 UTF-8 音频字节。
+        let rfc5987_mp = b"--bnd3\r\nContent-Disposition: form-data; name=\"model\"; filename*=UTF-8''a.wav\r\nContent-Type: audio/mpeg\r\n\r\n\xff\xfb\x90\x64\r\n--bnd3\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n  local-mm/whisper-1 \r\n--bnd3--\r\n";
+        let span3 = find_multipart_text_field_span(
+            rfc5987_mp,
+            "multipart/form-data; boundary=bnd3",
+            "model",
+        );
+        assert_eq!(
+            span3.and_then(|(s, e)| std::str::from_utf8(&rfc5987_mp[s..e]).ok()),
+            Some("local-mm/whisper-1")
+        );
+        let rewritten = rewrite_multipart_model_body(
+            Bytes::from_static(rfc5987_mp),
+            span3,
+            "local-mm/whisper-1",
+            "whisper-1",
+        );
+        assert!(rewritten.windows(4).any(|w| w == b"\xff\xfb\x90\x64"));
+        assert!(rewritten.windows(13).any(|w| w == b"  whisper-1 \r"));
+        assert!(!rewritten.windows(18).any(|w| w == b"local-mm/whisper-1"));
+
+        let audio_bytes: &'static [u8] = b"\x49\x44\x33\x04\x00\x00\x00\x00\x00\x00MP3TEST";
+        let mock_app = Router::new()
+            .route(
+                "/v1/rerank",
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer sk_test_1")
+                    );
+                    Json(json!({
+                        "model": body["model"],
+                        "results": [{ "index": 0, "relevance_score": 0.98 }],
+                        "usage": { "total_tokens": 500 }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/audio/transcriptions",
+                post(|headers: HeaderMap, body: Bytes| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer sk_test_1")
+                    );
+                    let ct = headers
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert!(ct.starts_with("multipart/form-data; boundary=testbnd"));
+                    assert!(body.windows(4).any(|w| w == b"\x00\xff\xfe\x01"));
+                    Json(json!({
+                        "text": "hello audio",
+                        "usage": { "input_tokens": 100, "output_tokens": 20 }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/audio/speech",
+                post(
+                    move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                        assert_eq!(
+                            headers.get("authorization").and_then(|v| v.to_str().ok()),
+                            Some("Bearer sk_test_1")
+                        );
+                        assert_eq!(body["model"], "tts-1");
+                        assert_eq!(body["input"], "say hi");
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "audio/mpeg")
+                            .body(Body::from(audio_bytes))
+                            .unwrap()
+                    },
+                ),
+            );
+        let mock_listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(serve(mock_listener, mock_app, std::future::pending()));
+
+        let db = Arc::new(aetherhub_store::Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn aetherhub_store::SecretStore> =
+            Arc::new(MemorySecrets::durable_for_tests());
+        let log = Arc::new(RequestLog::new());
+        let ledger = Arc::new(Ledger::new(db.clone()));
+        let sk_store = Arc::new(SubKeyStore::load(
+            db.clone(),
+            secrets.clone(),
+            Some("nx-master-mm".into()),
+        ));
+        key_providers::save(
+            &db,
+            secrets.as_ref(),
+            KeyProviderInput {
+                id: None,
+                name: "local-mm".into(),
+                website: None,
+                base_url: format!("http://{mock_addr}/v1"),
+                api_format: ApiFormat::OpenaiChat,
+                auth_field: AuthField::AuthToken,
+                models: vec![
+                    "bge-reranker-v2-m3".into(),
+                    "whisper-1".into(),
+                    "tts-1".into(),
+                ],
+                enabled: Some(true),
+                api_key: Some("sk_test_1".into()),
+            },
+        )
+        .unwrap();
+
+        let all_ok = sk_store
+            .create(SubKeyInput {
+                label: "MM User".into(),
+                allowed_channels: Some(vec!["provider".into()]),
+                per_request_micros: Some(1_000),
+                ..Default::default()
+            })
+            .unwrap();
+        let only_rerank = sk_store
+            .create(SubKeyInput {
+                label: "Rerank Only".into(),
+                allowed_channels: Some(vec!["provider".into()]),
+                allowed_models: Some(vec!["*rerank*".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let gw = Arc::new(Gateway {
+            keyring: sk_store.keyring(),
+            sub_keys: Some(sk_store.clone()),
+            log: Some(log.clone()),
+            ledger: Some(ledger),
+            ..Gateway::single(
+                Arc::new(StaticLane::new(Credential {
+                    label: "c@x".into(),
+                    access_token: "tok_test_1".into(),
+                    identity: DeviceIdentity::derived("tok_test_1"),
+                })),
+                Arc::new(FakeUpstream::chat(vec![], Ok(completion("ok", vec![])))),
+            )
+        });
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, router(gw), std::future::pending()));
+        let base = format!("http://{addr}");
+
+        // 1. /rerank, /v1/rerank, /openai/v1/rerank, /client/claude/v1/rerank
+        for path in [
+            "/rerank",
+            "/v1/rerank",
+            "/openai/v1/rerank",
+            "/client/claude/v1/rerank",
+        ] {
+            let res = http()
+                .post(format!("{base}{path}"))
+                .bearer_auth(&all_ok.key)
+                .json(&json!({
+                    "model": "local-mm/bge-reranker-v2-m3",
+                    "query": "rust",
+                    "documents": ["rust lang", "cooking"],
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200, "{path}");
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body["model"], "bge-reranker-v2-m3");
+            assert_eq!(body["results"][0]["index"], 0);
+        }
+
+        // 2. /v1/audio/transcriptions（保留二进制分片与原始 Content-Type）
+        let mp_body = b"--testbnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\n\x00\xff\xfe\x01\r\n--testbnd--\r\n".to_vec();
+        let stt_res = http()
+            .post(format!("{base}/v1/audio/transcriptions"))
+            .bearer_auth(&all_ok.key)
+            .header("content-type", "multipart/form-data; boundary=testbnd")
+            .body(mp_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stt_res.status(), 200);
+        let stt_json: Value = stt_res.json().await.unwrap();
+        assert_eq!(stt_json["text"], "hello audio");
+
+        // 3. /v1/audio/speech（保留 audio/mpeg 与原始二进制字节）
+        let tts_res = http()
+            .post(format!("{base}/v1/audio/speech"))
+            .bearer_auth(&all_ok.key)
+            .json(&json!({ "model": "tts-1", "input": "say hi", "voice": "alloy" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tts_res.status(), 200);
+        assert_eq!(
+            tts_res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("audio/mpeg")
+        );
+        assert_eq!(tts_res.bytes().await.unwrap().as_ref(), audio_bytes);
+
+        // 4. allowed_models 拦截非白名单 rerank / audio 调用并记录 403。
+        let denied_stt = http()
+            .post(format!("{base}/v1/audio/transcriptions"))
+            .bearer_auth(&only_rerank.key)
+            .header("content-type", "multipart/form-data; boundary=testbnd")
+            .body(b"--testbnd\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--testbnd--\r\n".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_stt.status(), 403);
+
+        let denied_tts = http()
+            .post(format!("{base}/v1/audio/speech"))
+            .bearer_auth(&only_rerank.key)
+            .json(&json!({ "model": "tts-1", "input": "hi" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_tts.status(), 403);
+
+        // 计费：4 次 rerank + 1 次 STT + 1 次 TTS = 6 * 1000 micros = 6000 micros。
+        let view = sk_store.get(&all_ok.sub_key.id).unwrap();
+        assert_eq!(view.used_micros, 6_000);
+        assert_eq!(view.daily_used_micros, 6_000);
+
+        let entries = log.recent(20);
+        assert!(entries.iter().any(|e| e.dialect == "rerank" && e.ok));
+        assert!(entries.iter().any(|e| e.dialect == "audio_stt" && e.ok));
+        assert!(entries.iter().any(|e| e.dialect == "audio_tts" && e.ok));
+        assert!(entries
+            .iter()
+            .any(|e| e.dialect == "audio_stt" && e.status == 403));
+        assert!(entries
+            .iter()
+            .any(|e| e.dialect == "audio_tts" && e.status == 403));
     }
 }

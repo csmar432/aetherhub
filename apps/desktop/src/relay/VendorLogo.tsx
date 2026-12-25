@@ -40,6 +40,24 @@ const PATHS: Record<string, string> = {
   // 心流 iFlow：双层流体波纹
   iflow:
     "M3 7.8C6 5 9 5 12 7.8s6 2.8 9 0v3.2c-3 2.8-6 2.8-9 0s-6-2.8-9 0V7.8Zm0 6c3-2.8 6-2.8 9 0s6 2.8 9 0V17c-3 2.8-6 2.8-9 0s-6-2.8-9 0v-3.2Z",
+  // 百炼 Coding Plan：几何六边星芒编码标
+  "bailian-coding":
+    "M12 2.2 20.5 7v10L12 21.8 3.5 17V7L12 2.2Zm-2.4 6.5L6.2 12l3.4 3.3 1.4-1.4L9 12l2-1.9-1.4-1.4Zm4.8 0-1.4 1.4L15 12l-2 1.9 1.4 1.4 3.4-3.3-3.4-3.3Z",
+  // OpenCode Zen：禅意圆环 + 斜向核心
+  "opencode-zen":
+    "M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9Zm0 3.2A5.8 5.8 0 1 1 6.2 12 5.8 5.8 0 0 1 12 6.2Zm-2.4 9 6-6-1.2-1.2-6 6Z",
+  // Together AI：三圆聚合环
+  together:
+    "M8.5 4.2a4.3 4.3 0 1 0 0 8.6 4.3 4.3 0 0 0 0-8.6Zm7 0a4.3 4.3 0 1 0 0 8.6 4.3 4.3 0 0 0 0-8.6ZM12 11.4a4.3 4.3 0 1 0 0 8.6 4.3 4.3 0 0 0 0-8.6Z",
+  // Fireworks AI：放射火花标
+  fireworks:
+    "M12 2l1.8 6.4L19.5 4.5l-3.9 5.7L22 12l-6.4 1.8 3.9 5.7-5.7-3.9L12 22l-1.8-6.4-5.7 3.9 3.9-5.7L2 12l6.4-1.8-3.9-5.7 5.7 3.9L12 2Z",
+  // Perplexity Sonar：几何棱镜星标
+  perplexity:
+    "M12 2v20M5 7.5 19 16.5M19 7.5 5 16.5M6.5 4.5v15h11v-15h-11Z",
+  // 腾讯混元：双弧旋涡标
+  hunyuan:
+    "M12 2.8a9.2 9.2 0 1 0 9.2 9.2A9.2 9.2 0 0 0 12 2.8Zm0 3.1a6.1 6.1 0 0 1 5.9 4.5 3.6 3.6 0 0 0-5.1 1.2c-1 1.6-.9 3.6.3 5A6.1 6.1 0 0 1 12 5.9Zm0 12.2a6.1 6.1 0 0 1-5.9-4.5 3.6 3.6 0 0 0 5.1-1.2c1-1.6.9-3.6-.3-5A6.1 6.1 0 0 1 12 18.1Z",
   // Cerebras：晶圆 C 环 + 算力横条
   cerebras:
     "M12 3.5a8.5 8.5 0 1 0 6.5 14l-2.6-2.2a5.1 5.1 0 1 1 0-6.6l2.6-2.2A8.5 8.5 0 0 0 12 3.5Zm1.5 6.8h7v3.4h-7v-3.4Z",
@@ -58,6 +76,7 @@ const PATHS: Record<string, string> = {
 };
 
 const MESH = new Set<string>(["mesh", "aetherhub-mesh"]);
+const STROKED = new Set<string>(["perplexity"]);
 
 const BRAND: Record<string, string> = {
   anthropic: "#D97757",
@@ -69,6 +88,12 @@ const BRAND: Record<string, string> = {
   qoder: "#E11D48",
   "qwen-code": "#615CED",
   iflow: "#06B6D4",
+  "bailian-coding": "#FF6A00",
+  "opencode-zen": "#14B8A6",
+  together: "#0F6FFF",
+  fireworks: "#F97316",
+  perplexity: "#20B2AA",
+  hunyuan: "#0052D9",
   cerebras: "#F15A29",
   mistral: "#FA520F",
   infini: "#8B5CF6",
@@ -82,8 +107,21 @@ const BRAND: Record<string, string> = {
 export function VendorLogo({ vendor, size = 14, mono, className }: { vendor: ModelVendor; size?: number; mono?: boolean; className?: string }) {
   if (MESH.has(vendor)) return <Icon name="mesh" size={size} className={className} style={{ flex: "none" }} />;
   const brand = mono ? undefined : BRAND[vendor];
+  const stroked = STROKED.has(vendor);
   return (
-    <svg viewBox="0 0 24 24" width={size} height={size} className={className} fill="currentColor" aria-hidden style={{ flex: "none", fill: brand }}>
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      className={className}
+      fill={stroked ? "none" : "currentColor"}
+      stroke={stroked ? "currentColor" : undefined}
+      strokeWidth={stroked ? 1.75 : undefined}
+      strokeLinecap={stroked ? "round" : undefined}
+      strokeLinejoin={stroked ? "round" : undefined}
+      aria-hidden
+      style={{ flex: "none", ...(stroked ? { fill: "none", stroke: brand } : { fill: brand }) }}
+    >
       <path d={PATHS[vendor] ?? NEUTRAL} />
     </svg>
   );

@@ -1,24 +1,27 @@
 //! `aetherhub-connect` —— 一键接入：把客户端（Claude Code / Codex / OpenCode / Grok CLI / Pi /
-//! DeepSeek Harness / Gemini CLI / Qwen Code）的配置文件直接改到中转 API 上。
+//! DeepSeek Harness / Gemini CLI / Qwen Code / Factory Droid / Aider / Goose）的配置文件直接改到中转 API 上。
 //!
 //! 接入页原来只给「复制」：用户抄一段 JSON / TOML 回自己的配置文件里。桌面应用明明就在这台
 //! 机器上、拿得到那些文件，让人手抄是把最容易错的一步留给了人。这个 crate 替他改：
 //!
 //! - **只动我们那几个键**，其余一字不改（`claude.rs` / `codex.rs`；YAML 见 `yamlx.rs`）；文件
 //!   本来就坏的（不是合法 JSON / TOML / YAML）**拒绝改**，让人自己看；
-//! - **动之前先备份**到 `~/.roviix/backups/clients/<tool>/`，并记一份清单；
+//! - **动之前先备份**到 `~/.aetherhub/backups/clients/<tool>/`，并记一份清单；
 //! - **可撤销**：按清单把备份拷回去；文件是我们建的就删掉；清单丢了就退回「只删我们的键」。
 //!   客户端自己的凭证库（`strip_only`，里面有别家的钥匙）例外：撤销时只删我们那一把。
 //!
 //! 它只认三个字串 —— 地址、钥匙、模型 —— 从哪个号源来、钥匙怎么取，是 Tauri 层的事；
 //! 这里不依赖 gateway / shop。写进去的键与前端 `relay/snippets.ts` 里「复制」给出的一致。
 
+mod aider;
 mod claude;
 mod codex;
+mod droid;
 mod dsh;
 pub mod env;
 mod fsx;
 mod gemini;
+mod goose;
 mod grok;
 mod opencode;
 mod pi;
@@ -60,6 +63,12 @@ pub enum Tool {
     Gemini,
     /// `~/.qwen/settings.json` + `~/.qwen/.env`（绝不碰 `oauth_creds.json`）
     QwenCode,
+    /// `~/.factory/settings.json`
+    Droid,
+    /// `~/.aider.conf.yml`
+    Aider,
+    /// `~/.config/goose/config.yaml` + `~/.config/goose/.env`（Windows 经 `Layout::discover`）
+    Goose,
 }
 
 impl Tool {
@@ -73,6 +82,9 @@ impl Tool {
             Tool::Dsh => "dsh",
             Tool::Gemini => "gemini",
             Tool::QwenCode => "qwencode",
+            Tool::Droid => "droid",
+            Tool::Aider => "aider",
+            Tool::Goose => "goose",
         }
     }
 
@@ -86,6 +98,9 @@ impl Tool {
             Tool::Dsh => "DeepSeek Harness",
             Tool::Gemini => "Gemini CLI",
             Tool::QwenCode => "Qwen Code",
+            Tool::Droid => "Factory Droid",
+            Tool::Aider => "Aider",
+            Tool::Goose => "Goose",
         }
     }
 
@@ -100,6 +115,9 @@ impl Tool {
             "dsh" => Some(Tool::Dsh),
             "gemini" => Some(Tool::Gemini),
             "qwencode" => Some(Tool::QwenCode),
+            "droid" => Some(Tool::Droid),
+            "aider" => Some(Tool::Aider),
+            "goose" => Some(Tool::Goose),
             _ => None,
         }
     }
@@ -187,11 +205,33 @@ impl Target {
     }
 }
 
-/// 文件都在哪。`home` 是用户目录；`backups` 是 `~/.roviix/backups/clients`。
+/// 文件都在哪。`home` 是用户目录；`backups` 是 `~/.aetherhub/backups/clients`。
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub home: PathBuf,
     pub backups: PathBuf,
+    goose_dir: Option<PathBuf>,
+}
+
+fn discover_goose_dir(home: &Path) -> Option<PathBuf> {
+    let win_fallback = home
+        .join("AppData")
+        .join("Roaming")
+        .join("Block")
+        .join("goose")
+        .join("config");
+    if cfg!(windows) {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(appdata)
+                    .join("Block")
+                    .join("goose")
+                    .join("config"),
+            );
+        }
+        return Some(win_fallback);
+    }
+    win_fallback.is_dir().then_some(win_fallback)
 }
 
 impl Layout {
@@ -199,6 +239,19 @@ impl Layout {
         Self {
             home: home.into(),
             backups: backups.into(),
+            goose_dir: None,
+        }
+    }
+
+    /// 按平台与本地目录探测客户端配置路径（例如 Windows 上 Block Goose 的 `%APPDATA%\Block\goose\config`）。
+    pub fn discover(home: impl Into<PathBuf>, backups: impl Into<PathBuf>) -> Self {
+        let home = home.into();
+        let backups = backups.into();
+        let goose_dir = discover_goose_dir(&home);
+        Self {
+            home,
+            backups,
+            goose_dir,
         }
     }
 
@@ -230,6 +283,15 @@ impl Layout {
             Tool::QwenCode => {
                 let dir = self.home.join(".qwen");
                 vec![dir.join("settings.json"), dir.join(".env")]
+            }
+            Tool::Droid => vec![self.home.join(".factory").join("settings.json")],
+            Tool::Aider => vec![self.home.join(".aider.conf.yml")],
+            Tool::Goose => {
+                let dir = self
+                    .goose_dir
+                    .clone()
+                    .unwrap_or_else(|| self.home.join(".config").join("goose"));
+                vec![dir.join("config.yaml"), dir.join(".env")]
             }
         }
     }
@@ -340,6 +402,9 @@ pub fn inspect(layout: &Layout, tool: Tool) -> Result<Inspection> {
         Tool::Dsh => dsh::inspect(text.as_deref(), second().as_deref()),
         Tool::Gemini => gemini::inspect(text.as_deref(), second().as_deref()),
         Tool::QwenCode => qwencode::inspect(text.as_deref(), second().as_deref()),
+        Tool::Droid => droid::inspect(text.as_deref()),
+        Tool::Aider => aider::inspect(text.as_deref()),
+        Tool::Goose => goose::inspect(text.as_deref(), second().as_deref()),
     };
     let manifest = read_manifest(layout, tool);
     Ok(Inspection {
@@ -379,6 +444,10 @@ pub fn apply(layout: &Layout, tool: Tool, target: &Target) -> Result<Applied> {
             (Tool::Gemini, _) => gemini::merge_settings(existing.as_deref(), target)?,
             (Tool::QwenCode, Some(".env")) => qwencode::merge_env(existing.as_deref(), target)?,
             (Tool::QwenCode, _) => qwencode::merge_settings(existing.as_deref(), target)?,
+            (Tool::Droid, _) => droid::merge(existing.as_deref(), target)?,
+            (Tool::Aider, _) => aider::merge(existing.as_deref(), target)?,
+            (Tool::Goose, Some(".env")) => goose::merge_env(existing.as_deref(), target)?,
+            (Tool::Goose, _) => goose::merge_config(existing.as_deref(), target)?,
         };
         planned.push((path, existing, merged));
     }
@@ -490,6 +559,10 @@ fn strip_file(tool: Tool, path: &Path, out: &mut Reverted) -> Result<()> {
         (Tool::Gemini, _) => gemini::strip_settings(&existing)?,
         (Tool::QwenCode, Some(".env")) => qwencode::strip_env(&existing)?,
         (Tool::QwenCode, _) => qwencode::strip_settings(&existing)?,
+        (Tool::Droid, _) => droid::strip_settings(&existing)?,
+        (Tool::Aider, _) => aider::strip(&existing)?,
+        (Tool::Goose, Some(".env")) => goose::strip_env(&existing)?,
+        (Tool::Goose, _) => goose::strip_config(&existing)?,
     };
     match stripped {
         Some(text) if text == existing => {}
@@ -723,5 +796,74 @@ mod tests {
         let rev_q = revert(&l, Tool::QwenCode).unwrap();
         assert_eq!(rev_q.removed.len(), 2);
         assert_eq!(std::fs::read_to_string(&oauth_path).unwrap(), oauth_raw);
+    }
+
+    #[test]
+    fn droid_aider_and_goose_connect_lifecycle() {
+        assert_eq!(Tool::parse("droid"), Some(Tool::Droid));
+        assert_eq!(Tool::parse("aider"), Some(Tool::Aider));
+        assert_eq!(Tool::parse("goose"), Some(Tool::Goose));
+        assert_eq!(Tool::Droid.id(), "droid");
+        assert_eq!(Tool::Droid.label(), "Factory Droid");
+        assert_eq!(Tool::Aider.id(), "aider");
+        assert_eq!(Tool::Aider.label(), "Aider");
+        assert_eq!(Tool::Goose.id(), "goose");
+        assert_eq!(Tool::Goose.label(), "Goose");
+
+        let (_d, l) = layout();
+
+        let droid_target = Target::simple(
+            "http://127.0.0.1:8787/client/droid/v1",
+            "tok_test_1",
+            "claude-sonnet-5",
+        );
+        assert_eq!(
+            apply(&l, Tool::Droid, &droid_target).unwrap().files.len(),
+            1
+        );
+        let insp_d = inspect(&l, Tool::Droid).unwrap();
+        assert_eq!(
+            insp_d.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/droid")
+        );
+        assert_eq!(insp_d.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(insp_d.api_key.as_deref(), Some("tok_test_1"));
+        assert_eq!(revert(&l, Tool::Droid).unwrap().removed.len(), 1);
+
+        let aider_target = Target::simple(
+            "http://127.0.0.1:8787/client/aider",
+            "sk-sp-test1",
+            "openai/gpt-4.1",
+        );
+        assert_eq!(
+            apply(&l, Tool::Aider, &aider_target).unwrap().files.len(),
+            1
+        );
+        let insp_a = inspect(&l, Tool::Aider).unwrap();
+        assert_eq!(
+            insp_a.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/aider/v1")
+        );
+        assert_eq!(insp_a.model.as_deref(), Some("gpt-4.1"));
+        assert_eq!(insp_a.api_key.as_deref(), Some("sk-sp-test1"));
+        assert_eq!(revert(&l, Tool::Aider).unwrap().removed.len(), 1);
+
+        let goose_target = Target::simple(
+            "http://127.0.0.1:8787/client/goose/v1",
+            "oc_test_1",
+            "claude-sonnet-5",
+        );
+        assert_eq!(
+            apply(&l, Tool::Goose, &goose_target).unwrap().files.len(),
+            2
+        );
+        let insp_g = inspect(&l, Tool::Goose).unwrap();
+        assert_eq!(
+            insp_g.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/goose")
+        );
+        assert_eq!(insp_g.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(insp_g.api_key.as_deref(), Some("oc_test_1"));
+        assert_eq!(revert(&l, Tool::Goose).unwrap().removed.len(), 2);
     }
 }

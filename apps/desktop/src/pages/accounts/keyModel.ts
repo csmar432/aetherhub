@@ -42,6 +42,10 @@ export function formatLabel(format: ApiFormat): string {
       return "Qwen Code";
     case "iflow":
       return "iFlow";
+    case "bailian_coding":
+      return "百炼 Coding Plan";
+    case "opencode_zen":
+      return "OpenCode Zen";
     case "copilot":
       return "Copilot";
   }
@@ -64,6 +68,8 @@ export const FORMAT_ORDER: ApiFormat[] = [
   "doubao",
   "qwen_code",
   "iflow",
+  "bailian_coding",
+  "opencode_zen",
   "copilot",
 ];
 
@@ -102,6 +108,10 @@ export function formatPath(format: ApiFormat): string {
       return "/v1/chat/completions";
     case "iflow":
       return "/v1/chat/completions";
+    case "bailian_coding":
+      return "/v1/chat/completions";
+    case "opencode_zen":
+      return "/zen/v1/chat/completions";
   }
 }
 
@@ -130,6 +140,10 @@ export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
       return "OAuth Bearer (PKCE)";
     case "iflow":
       return "Bearer / BXAuth → API Key";
+    case "bailian_coding":
+      return "Bearer (sk-sp-* + Coding UA)";
+    case "opencode_zen":
+      return "Bearer (oc_sk_* / public)";
     case "copilot":
       return "GitHub OAuth → Copilot Token";
     case "workbuddy":
@@ -141,7 +155,7 @@ export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
   }
 }
 
-/** 将协议格式映射到供应商页签下的品牌直达分类（12 大内置号池各自独立，其余归入 API 预设）。 */
+/** 将协议格式映射到供应商页签下的品牌直达分类（14 大内置号池各自独立，其余归入 API 预设）。 */
 export function builtinPoolCategoryOf(format: ApiFormat): ProviderCategory {
   return builtinPoolByFormat(format)?.id ?? "presets";
 }
@@ -230,6 +244,10 @@ export function baseUrlHint(format: ApiFormat): string {
       return "通义 Qwen Code 端点（默认 https://portal.qwen.ai/v1）；凭证填 OAuth access_token / refresh_token 或 ~/.qwen/oauth_creds.json。";
     case "iflow":
       return "心流 iFlow 端点（默认 https://apis.iflow.cn/v1）；凭证填 sk-... API Key、BXAuth Cookie 或 ~/.iflow/settings.json。";
+    case "bailian_coding":
+      return "百炼 Coding Plan 端点（国内版 https://coding.dashscope.aliyuncs.com/v1，国际版 https://coding-intl.dashscope.aliyuncs.com/v1）；凭证填 sk-sp-* API Key（自动附加 Coding UA）。";
+    case "opencode_zen":
+      return 'OpenCode Zen 端点（默认 https://opencode.ai/zen/v1）；凭证填 oc_sk_* API Key、auth.json 或 "public"（免注册免费公共池）。';
     case "copilot":
       return "GitHub Copilot 端点（默认 https://api.individual.githubcopilot.com）；凭证填 ghu_/gho_ GitHub OAuth Token，网关会自动换取短期会话票。";
     case "openai_chat":

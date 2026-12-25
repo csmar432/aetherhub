@@ -1,5 +1,5 @@
 /**
- * 通道选择：网关的几条（Cursor / ChatGPT / Grok Build / Kiro / ZCode / Qoder / Claude / 供应商），一排卡里挑一张。
+ * 通道选择：网关的几条（Cursor / ChatGPT / Kiro / ZCode / Qoder / Claude / 供应商），一排卡里挑一张。
  *
  * 上一版只有一张「本地网关」卡，把四队号压成了一张，选完还得靠模型名前缀猜请求会走哪条。
  * 现在每条通道各一张卡：用户指定的默认通道接裸名，其余要写 `{通道}/模型`。
@@ -92,6 +92,16 @@ const BUILTIN_LOGOS: Record<string, { path: string; fill: string }> = {
     path: "M3 7.8C6 5 9 5 12 7.8s6 2.8 9 0v3.2c-3 2.8-6 2.8-9 0s-6-2.8-9 0V7.8Zm0 6c3-2.8 6-2.8 9 0s6 2.8 9 0V17c-3 2.8-6 2.8-9 0s-6-2.8-9 0v-3.2Z",
     fill: "#06B6D4",
   },
+  // 百炼 Coding Plan：几何六边星芒编码标
+  "bailian-coding": {
+    path: "M12 2.2 20.5 7v10L12 21.8 3.5 17V7L12 2.2Zm-2.4 6.5L6.2 12l3.4 3.3 1.4-1.4L9 12l2-1.9-1.4-1.4Zm4.8 0-1.4 1.4L15 12l-2 1.9 1.4 1.4 3.4-3.3-3.4-3.3Z",
+    fill: "#FF6A00",
+  },
+  // OpenCode Zen：禅意圆环 + 斜向核心
+  "opencode-zen": {
+    path: "M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9Zm0 3.2A5.8 5.8 0 1 1 6.2 12 5.8 5.8 0 0 1 12 6.2Zm-2.4 9 6-6-1.2-1.2-6 6Z",
+    fill: "#14B8A6",
+  },
 };
 
 /**
@@ -129,6 +139,12 @@ export function ChannelLogo({ id, size = 13 }: { id: string; size?: number }) {
     antigravity: "google",
     "qwen-code": "qwen-code",
     iflow: "iflow",
+    "bailian-coding": "bailian-coding",
+    "opencode-zen": "opencode-zen",
+    together: "together",
+    fireworks: "fireworks",
+    perplexity: "perplexity",
+    hunyuan: "hunyuan",
   };
   const v = vendor[id];
   if (v) return <VendorLogo vendor={v} size={size} />;

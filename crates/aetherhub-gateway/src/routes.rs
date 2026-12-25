@@ -24,7 +24,8 @@ use std::collections::BTreeMap;
 
 /// 会写配置的几个客户端。地址里的名字就是这几个。
 pub const CLIENTS: &[&str] = &[
-    "claude", "codex", "opencode", "grok", "cursor", "pi", "dsh", "gemini", "qwencode",
+    "claude", "codex", "opencode", "grok", "cursor", "pi", "dsh", "gemini", "qwencode", "droid",
+    "aider", "goose",
 ];
 
 /// 地址里认不认这个客户端名（大小写不敏感）。
@@ -345,6 +346,9 @@ mod tests {
         assert_eq!(parse_client("cursor"), Some("cursor"));
         assert_eq!(parse_client("Gemini"), Some("gemini"));
         assert_eq!(parse_client("QwenCode"), Some("qwencode"));
+        assert_eq!(parse_client("Droid"), Some("droid"));
+        assert_eq!(parse_client("aider"), Some("aider"));
+        assert_eq!(parse_client("Goose"), Some("goose"));
         assert_eq!(parse_client("unknown_client"), None);
     }
 

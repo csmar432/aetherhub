@@ -354,7 +354,7 @@ export const accounts = {
   probeHealth: (id: string) => call<AccountHealthProbe>("accounts_probe_health", { id }),
 };
 
-// ── 本地备份（~/.roviix/backups）────────────────────────────────────────────
+// ── 本地备份（~/.aetherhub/backups）─────────────────────────────────────────
 
 export const backup = {
   list: () => call<LocalBackup[]>("backup_list"),
@@ -366,8 +366,18 @@ export const backup = {
    */
   restore: (fileName: string) => call<RestoreOutcome>("backup_restore", { fileName }),
   remove: (fileName: string) => call<void>("backup_remove", { fileName }),
-  /** 在 Finder / 资源管理器里显示一个文件；不传就打开备份目录。只认 `~/.roviix` 下的路径。 */
+  /** 在 Finder / 资源管理器里显示一个文件；不传就打开备份目录。只认 `~/.aetherhub` 下的路径。 */
   reveal: (path?: string) => call<void>("backup_reveal", { path }),
+  /** 弹出系统保存对话框选择加密保险箱（`.aetherhub-vault`）导出路径。 */
+  pickVaultSave: () => call<string | null>("backup_pick_vault_save"),
+  /** 弹出系统打开对话框选择加密保险箱（`.aetherhub-vault`）文件。 */
+  pickVaultOpen: () => call<string | null>("backup_pick_vault_open"),
+  /** 导出 AES-256-GCM 加密保险箱；`destPath` 为空时直接写入备份目录。 */
+  exportVault: (password: string, destPath?: string | null) =>
+    call<LocalBackup>("backup_export_vault", { password, destPath: destPath ?? null }),
+  /** 从加密保险箱文件或备份目录文件名还原整库（还原前自动留存 `pre-restore` 安全备份）。 */
+  importVault: (sourcePath: string, password: string) =>
+    call<RestoreOutcome>("backup_import_vault", { sourcePath, password }),
 };
 
 // ── CRSR 补丁（原生 Agent 面板走 crsr_）─────────────────────────────────────
@@ -450,6 +460,8 @@ export const gateway = {
   modelRoutingMatrix: () => call<ModelRoutingRow[]>("gateway_model_routing_matrix"),
   /** 主动从上游刷新所有活跃号池与供应商的最新模型目录。 */
   refreshAllCatalogs: () => call<CatalogRefreshOutcome>("gateway_refresh_all_catalogs"),
+  /** 一键启用 OpenCode Zen 公共免费池（无需个人 API Key）。 */
+  opencodeZenEnableFree: () => call<KeyProvider>("provider_opencode_zen_enable_free"),
   /** 批量导入 WorkBuddy 号池。 */
   batchImportWorkbuddyPool: (lines: string, baseUrl?: string, models?: string[]) =>
     call<PoolBatchImportResult>("pool_workbuddy_batch_import", {
@@ -1060,7 +1072,18 @@ export const qoder = {
 // ── 一键接入 ─────────────────────────────────────────────────────────────────
 
 /** 有能直接写的配置文件的客户端。 */
-export type ConnectTool = "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "gemini" | "qwencode";
+export type ConnectTool =
+  | "claude"
+  | "codex"
+  | "opencode"
+  | "grok"
+  | "pi"
+  | "dsh"
+  | "gemini"
+  | "qwencode"
+  | "droid"
+  | "aider"
+  | "goose";
 
 export const connect = {
   /** 这个工具的配置现在指向哪。不改任何东西。 */

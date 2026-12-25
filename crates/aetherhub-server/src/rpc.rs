@@ -28,7 +28,7 @@ use aetherhub_zcode::ZcodeProvider;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -518,6 +518,64 @@ fn local_endpoint_for(state: &ServerState, identity: &AuthIdentity) -> Result<En
     })
 }
 
+const VAULT_PREFIX: &str = "aetherhub-";
+const VAULT_SUFFIX: &str = ".aetherhub-vault";
+
+fn is_listed_vault_name(file_name: &str) -> bool {
+    file_name
+        .strip_prefix(VAULT_PREFIX)
+        .and_then(|s| s.strip_suffix(VAULT_SUFFIX))
+        .is_some_and(|stamp| !stamp.is_empty() && stamp.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+fn resolve_server_vault_file(
+    backups_dir: &Path,
+    raw: &str,
+    require_listed_name: bool,
+) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid("加密迁移包路径不能为空。"));
+    }
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err(AppError::invalid("加密迁移包路径不能是目录。"));
+    }
+    let candidate = Path::new(trimmed);
+    let file_name = if candidate.is_absolute() {
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir) || c.as_os_str() == "..")
+            || candidate.parent() != Some(backups_dir)
+        {
+            return Err(AppError::invalid(
+                "服务端 Web 模式仅允许访问备份目录内的加密迁移包。",
+            ));
+        }
+        candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| AppError::invalid("非法的加密迁移包文件名。"))?
+    } else {
+        let mut comps = candidate.components();
+        let single = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
+        if !single || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+            return Err(AppError::invalid("非法的加密迁移包文件名。"));
+        }
+        trimmed
+    };
+    if file_name.len() <= VAULT_SUFFIX.len() || !file_name.ends_with(VAULT_SUFFIX) {
+        return Err(AppError::invalid(
+            "加密迁移包文件名必须以 .aetherhub-vault 结尾。",
+        ));
+    }
+    if require_listed_name && !is_listed_vault_name(file_name) {
+        return Err(AppError::invalid(
+            "服务端导出文件名须为 aetherhub-<字母或数字>.aetherhub-vault，或留空自动命名。",
+        ));
+    }
+    Ok(file_name.to_string())
+}
+
 fn app_status_json(state: &ServerState) -> Result<Value> {
     let paths = &state.cursor.paths;
     Ok(json!({
@@ -602,6 +660,66 @@ pub async fn dispatch_with_identity(
                 "备份文件位于服务器目录：{}",
                 state.backups.dir().display()
             ))),
+        "backup_export_vault" => {
+            let password: String = arg(&args, "password")?;
+            let dest_path: Option<String> = opt_arg(&args, "destPath")?;
+            let dest = dest_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    let name = resolve_server_vault_file(state.backups.dir(), raw, true)?;
+                    let joined = state.backups.dir().join(name);
+                    let abs = if joined.is_absolute() {
+                        joined
+                    } else {
+                        std::env::current_dir()
+                            .map(|cwd| cwd.join(&joined))
+                            .unwrap_or(joined)
+                    };
+                    Ok::<PathBuf, AppError>(abs)
+                })
+                .transpose()?;
+            let backups = state.backups.clone();
+            let db = state.db.clone();
+            let made = tokio::task::spawn_blocking(move || {
+                backups.export_encrypted_vault(&db, &password, dest.as_deref())
+            })
+            .await
+            .map_err(|err| AppError::internal(format!("加密导出任务异常终止：{err}")))??;
+            activity::info(
+                &state.db,
+                "app",
+                None,
+                format!("已导出加密迁移包到 {}", made.path),
+            );
+            ok(made)
+        }
+        "backup_import_vault" => {
+            let source_path: String = arg(&args, "sourcePath")?;
+            let password: String = arg(&args, "password")?;
+            let file_name = resolve_server_vault_file(state.backups.dir(), &source_path, false)?;
+            let backups = state.backups.clone();
+            let db = state.db.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                backups.import_encrypted_vault(&db, Path::new(&file_name), &password)
+            })
+            .await
+            .map_err(|err| AppError::internal(format!("加密导入任务异常终止：{err}")))??;
+            activity::warn(
+                &state.db,
+                "app",
+                None,
+                format!(
+                    "已从加密迁移包 {} 还原（还原前状态另存为 {}）",
+                    outcome.restored, outcome.safety.file_name
+                ),
+            );
+            ok(outcome)
+        }
+        "backup_pick_vault_file" | "backup_pick_vault_save" | "backup_pick_vault_open" => {
+            Ok(Value::Null)
+        }
 
         // ── 统一网关与通道路由 ──────────────────────────────────────────────
         "gateway_status" => ok(state.gateway.status()?),
@@ -3193,6 +3311,25 @@ pub async fn dispatch_with_identity(
             let query: PingQuery = arg(&args, "query")?;
             ok(providers::ping_provider(&state, query).await?)
         }
+        "provider_opencode_zen_enable_free" => {
+            let saved = aetherhub_gateway::provider::opencode_zen::enable_public_free_pool(
+                &state.db,
+                state.secrets.as_ref(),
+            )?;
+            state
+                .gateway
+                .platform_forget(aetherhub_gateway::channel::PROVIDER, &saved.name);
+            state
+                .gateway
+                .platform_forget(aetherhub_gateway::channel::OPENCODE_ZEN, &saved.name);
+            activity::info(
+                &state.db,
+                "provider",
+                Some(saved.name.as_str()),
+                "已一键启用 OpenCode Zen 免费公共池",
+            );
+            ok(saved)
+        }
 
         // ── 本机客户端一键接入 ──────────────────────────────────────────────
         "connect_inspect" => {
@@ -3511,5 +3648,55 @@ pub async fn dispatch_with_identity(
             ErrorCode::UnsupportedPlatform,
             format!("无头服务端不支持桌面专属命令 `{other}`。"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_server_vault_file_enforces_listed_export_names_and_no_traversal() {
+        let dir = PathBuf::from("/srv/aetherhub/backups");
+        let valid_listed = "aetherhub-20261225T120000Z.aetherhub-vault";
+        assert_eq!(
+            resolve_server_vault_file(&dir, valid_listed, true).unwrap(),
+            valid_listed
+        );
+        let full_listed = format!("/srv/aetherhub/backups/{valid_listed}");
+        assert_eq!(
+            resolve_server_vault_file(&dir, &full_listed, true).unwrap(),
+            valid_listed
+        );
+        // 导出拒绝不会被 Backups::list() 列出的自定义文件名。
+        assert_eq!(
+            resolve_server_vault_file(&dir, "custom.aetherhub-vault", true)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        // 导入仍允许备份目录内手工放入的 *.aetherhub-vault。
+        assert_eq!(
+            resolve_server_vault_file(&dir, "custom.aetherhub-vault", false).unwrap(),
+            "custom.aetherhub-vault"
+        );
+        for bad in [
+            "",
+            ".aetherhub-vault",
+            "../aetherhub-1.aetherhub-vault",
+            "sub/aetherhub-1.aetherhub-vault",
+            "/srv/aetherhub/backups/../aetherhub-1.aetherhub-vault",
+            "/tmp/aetherhub-1.aetherhub-vault",
+            "aetherhub-1.aetherhub-vault/",
+            "plain.db",
+        ] {
+            assert_eq!(
+                resolve_server_vault_file(&dir, bad, false)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidInput,
+                "should reject {bad:?}"
+            );
+        }
     }
 }

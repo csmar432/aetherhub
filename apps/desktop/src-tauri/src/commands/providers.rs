@@ -187,6 +187,26 @@ pub fn provider_client_surfaces(state: State<'_, AppState>) -> Result<HashMap<St
     Ok(out)
 }
 
+/// 一键启用 OpenCode Zen 免费公共池（无需个人 API Key），并清理旧车道缓存以便即刻生效。
+#[tauri::command(async)]
+pub fn provider_opencode_zen_enable_free(state: State<'_, AppState>) -> Result<KeyProvider> {
+    let saved = aetherhub_gateway::provider::opencode_zen::enable_public_free_pool(
+        &state.db,
+        state.secrets.as_ref(),
+    )?;
+    state.gateway.platform_forget(PROVIDER, &saved.name);
+    state
+        .gateway
+        .platform_forget(aetherhub_gateway::channel::OPENCODE_ZEN, &saved.name);
+    activity::info(
+        &state.db,
+        "provider",
+        Some(saved.name.as_str()),
+        "已一键启用 OpenCode Zen 免费公共池",
+    );
+    Ok(saved)
+}
+
 // ---------- 内置号池原生登录公共响应结构 ----------
 
 #[derive(Debug, Clone, Serialize)]

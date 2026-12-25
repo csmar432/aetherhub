@@ -11,7 +11,8 @@
 
 use crate::outbound;
 use crate::provider::{
-    codearts, doubao, iflow, kimicode, loomy, quwork, qwen_code, raccoon, trae, workbuddy,
+    bailian_coding, codearts, doubao, iflow, kimicode, loomy, opencode_zen, quwork, qwen_code,
+    raccoon, trae, workbuddy,
 };
 use crate::service::GatewayService;
 use aetherhub_core::{now_iso, Result};
@@ -378,6 +379,22 @@ const IFLOW_ACTIONS: &[DailyActionSpec] = &[DailyActionSpec {
     default_enabled: true,
 }];
 
+const BAILIAN_CODING_ACTIONS: &[DailyActionSpec] = &[DailyActionSpec {
+    id: "credits_sync",
+    kind: DailyTaskKind::QuotaSync,
+    label: "百炼 Coding 额度同步",
+    hint: "只读探测阿里云百炼 Coding Plan API Key 可用性与模型目录状态",
+    default_enabled: true,
+}];
+
+const OPENCODE_ZEN_ACTIONS: &[DailyActionSpec] = &[DailyActionSpec {
+    id: "credits_sync",
+    kind: DailyTaskKind::QuotaSync,
+    label: "OpenCode Zen 额度同步",
+    hint: "只读探测 OpenCode Zen 端点可用性与模型目录摘要",
+    default_enabled: true,
+}];
+
 const SUBSCRIPTION_QUOTA_ACTIONS: &[DailyActionSpec] = &[DailyActionSpec {
     id: "quota_sync",
     kind: DailyTaskKind::QuotaSync,
@@ -399,6 +416,8 @@ pub fn daily_actions_for_platform(platform: &str) -> &'static [DailyActionSpec] 
         "kimicode" => KIMICODE_ACTIONS,
         "qwen-code" => QWEN_CODE_ACTIONS,
         "iflow" => IFLOW_ACTIONS,
+        "bailian-coding" => BAILIAN_CODING_ACTIONS,
+        "opencode-zen" => OPENCODE_ZEN_ACTIONS,
         "qoder" => QODER_ACTIONS,
         "zcode" => ZCODE_ACTIONS,
         "cursor" | "chatgpt" | "antigravity" | "claude" | "kiro" => SUBSCRIPTION_QUOTA_ACTIONS,
@@ -838,7 +857,7 @@ pub async fn sweep_channel_daily_tasks(
 
     match ctx.platform {
         "workbuddy" | "loomy" | "raccoon" | "quwork" | "trae" | "doubao" | "codearts"
-        | "kimicode" | "qwen-code" | "iflow" => {
+        | "kimicode" | "qwen-code" | "iflow" | "bailian-coding" | "opencode-zen" => {
             let accounts: Vec<&KeyProvider> = all_providers
                 .iter()
                 .filter(|p| p.api_format.builtin_pool_id() == Some(ctx.platform))
@@ -1689,6 +1708,12 @@ async fn execute_pool_daily_action(
             execute_qwen_code_action(db, secrets, provider, &raw_key, action_id).await
         }
         ("iflow", _) => execute_iflow_action(db, secrets, provider, &raw_key, action_id).await,
+        ("bailian-coding", _) => {
+            execute_bailian_coding_action(db, secrets, provider, &raw_key, action_id).await
+        }
+        ("opencode-zen", _) => {
+            execute_opencode_zen_action(db, secrets, provider, &raw_key, action_id).await
+        }
         _ => ActionExecutionOutcome::skipped("未注册的每日任务动作"),
     }
 }
@@ -1774,6 +1799,62 @@ async fn execute_iflow_action(
             }
         }
         _ => ActionExecutionOutcome::skipped("未知 iFlow 每日动作"),
+    }
+}
+
+async fn execute_bailian_coding_action(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    provider: &KeyProvider,
+    raw_key: &str,
+    action_id: &str,
+) -> ActionExecutionOutcome {
+    match action_id {
+        "credits_sync" | "quota_sync" => {
+            match bailian_coding::fetch_usage_summary(db, secrets, provider, raw_key).await {
+                Ok(summary) => ActionExecutionOutcome::done(
+                    format!("百炼 Coding Plan 额度已同步（{summary}）"),
+                    None,
+                    Some(summary),
+                ),
+                Err(err) => {
+                    if err.code == aetherhub_core::ErrorCode::Unauthorized {
+                        ActionExecutionOutcome::auth_expired(err.message)
+                    } else {
+                        ActionExecutionOutcome::error(err.message)
+                    }
+                }
+            }
+        }
+        _ => ActionExecutionOutcome::skipped("未知百炼 Coding Plan 每日动作"),
+    }
+}
+
+async fn execute_opencode_zen_action(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    provider: &KeyProvider,
+    raw_key: &str,
+    action_id: &str,
+) -> ActionExecutionOutcome {
+    match action_id {
+        "credits_sync" | "quota_sync" => {
+            match opencode_zen::fetch_usage_summary(db, secrets, provider, raw_key).await {
+                Ok(summary) => ActionExecutionOutcome::done(
+                    format!("OpenCode Zen 额度已同步（{summary}）"),
+                    None,
+                    Some(summary),
+                ),
+                Err(err) => {
+                    if err.code == aetherhub_core::ErrorCode::Unauthorized {
+                        ActionExecutionOutcome::auth_expired(err.message)
+                    } else {
+                        ActionExecutionOutcome::error(err.message)
+                    }
+                }
+            }
+        }
+        _ => ActionExecutionOutcome::skipped("未知 OpenCode Zen 每日动作"),
     }
 }
 
@@ -6024,7 +6105,7 @@ mod tests {
             daily_actions_for_platform("kimicode")[0].kind,
             DailyTaskKind::QuotaSync
         );
-        for pool in ["qwen-code", "iflow"] {
+        for pool in ["qwen-code", "iflow", "bailian-coding", "opencode-zen"] {
             assert_eq!(daily_actions_for_platform(pool).len(), 1);
             assert_eq!(daily_actions_for_platform(pool)[0].id, "credits_sync");
             assert_eq!(

@@ -260,6 +260,35 @@ const BUILTIN_POOL_DEFAULTS: Record<
     keyPlaceholder: "sk-... API Key、BXAuth=... Cookie 或 ~/.iflow/settings.json（支持多行粘贴）…",
     hint: "支持心流 iFlow 隔离窗口 BXAuth 自动捕获与 ~/.iflow 一键同步，凭证兼容 API Key、BXAuth Cookie 与 Netscape/JSON。",
   },
+  "bailian-coding": {
+    baseUrl: "https://coding.dashscope.aliyuncs.com/v1",
+    models: [
+      "qwen3-coder-plus",
+      "qwen3.8-coder-plus",
+      "qwen3.8-max",
+      "qwen3.8-flash",
+      "glm-5.3",
+      "deepseek-v3.2",
+      "deepseek-r1",
+      "kimi-k2.5",
+    ],
+    keyPlaceholder: "sk-sp-... API Key 或凭证 JSON（支持国内版 / 国际版端点）…",
+    hint: "支持阿里云百炼 Coding Plan 国内版（coding.dashscope.aliyuncs.com）与国际版（coding-intl.dashscope.aliyuncs.com），凭证填 sk-sp-* Key 并自动附加 Coding UA。",
+  },
+  "opencode-zen": {
+    baseUrl: "https://opencode.ai/zen/v1",
+    models: [
+      "deepseek-v4-flash-free",
+      "minimax-m2.5-free",
+      "glm-5.3-flash-free",
+      "qwen3.8-coder-free",
+      "claude-sonnet-4-6",
+      "gpt-5.4",
+      "gemini-2.5-pro",
+    ],
+    keyPlaceholder: "oc_sk_... API Key、auth.json 或 public（免费公共池）…",
+    hint: '支持 OpenCode Zen 免费公共池（凭证填 "public" 免注册直用）以及 oc_sk_* Key / 本机 OpenCode auth.json。',
+  },
 };
 
 const MULTILINE_CREDENTIAL_POOLS = new Set<BuiltinPoolCategory>([
@@ -275,6 +304,8 @@ const MULTILINE_CREDENTIAL_POOLS = new Set<BuiltinPoolCategory>([
   "doubao",
   "qwen-code",
   "iflow",
+  "bailian-coding",
+  "opencode-zen",
 ]);
 
 function fromProvider(p: KeyProvider | null, defaultCategory?: ProviderCategory): Draft {
@@ -325,6 +356,8 @@ const FORMAT_NAME: Record<ApiFormat, string> = {
   doubao: "豆包桌面端原生",
   qwen_code: "通义 Qwen Code (OAuth)",
   iflow: "心流 iFlow (CLI / BXAuth)",
+  bailian_coding: "百炼 Coding Plan (sk-sp-*)",
+  opencode_zen: "OpenCode Zen (Free / oc_sk_*)",
 };
 
 const FORMAT_OPTIONS = FORMAT_ORDER.map((f) => ({
@@ -373,6 +406,7 @@ export function KeyProviderModal({
   const formatCat = builtinPoolCategoryOf(draft.format);
   const activeBuiltinCat: BuiltinPoolCategory | null =
     builtinCat ?? (formatCat !== "presets" ? (formatCat as BuiltinPoolCategory) : null);
+  const activeMeta = activeBuiltinCat ? channelMeta(activeBuiltinCat) : undefined;
   const useMultilineCred = Boolean(activeBuiltinCat && MULTILINE_CREDENTIAL_POOLS.has(activeBuiltinCat));
 
   function patch(partial: Partial<Draft>) {
@@ -459,7 +493,7 @@ export function KeyProviderModal({
           })
           .catch(() => {});
       }
-      onSaved(saved, editing || builtinCat ? null : pick);
+      onSaved(saved, editing || activeBuiltinCat ? null : pick);
     } catch (err) {
       toast.error(editing ? "没能保存" : "没能添加", { detail: err });
       setSaving(false);
@@ -529,6 +563,24 @@ export function KeyProviderModal({
             </Field>
           </div>
           <Field label="请求地址" id="prov-url">
+            {activeMeta?.regionOptions?.length ? (
+              <div className="connect-chans-bar" role="group" aria-label="站点区域" style={{ marginBottom: 6 }}>
+                {activeMeta.regionOptions.map((r) => {
+                  const active = draft.baseUrl.trim().replace(/\/+$/, "") === r.baseUrl.replace(/\/+$/, "");
+                  return (
+                    <button
+                      key={r.value}
+                      type="button"
+                      className={`chan-chip${active ? " is-active" : ""}`}
+                      aria-pressed={active}
+                      onClick={() => patch({ baseUrl: r.baseUrl })}
+                    >
+                      {r.label}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
             <input id="prov-url" className="input mono" value={draft.baseUrl} onChange={(e) => patch({ baseUrl: e.target.value })} placeholder={draft.format === "anthropic" ? "https://api.example.com/anthropic" : "https://api.example.com/v1"} spellCheck={false} />
             <p className="subtitle" style={{ margin: 0, maxWidth: "none" }}>
               {(activeBuiltinCat && BUILTIN_POOL_DEFAULTS[activeBuiltinCat].hint) || baseUrlHint(draft.format)}
@@ -693,7 +745,7 @@ export function KeyProviderModal({
           <RiskPreselectRow value={risk} onChange={setRisk} disabled={saving} compact />
         )}
 
-        {editing || builtinCat ? null : (
+        {editing || activeBuiltinCat ? null : (
           <ChannelPickRow
             status={status}
             platform="provider"

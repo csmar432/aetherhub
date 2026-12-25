@@ -14,13 +14,13 @@
 ![Platform](https://img.shields.io/badge/Platform-macOS%20universal%20%7C%20Windows%20x64%20%7C%20Linux%20(aetherhubd)-lightgrey?style=flat-square)
 [![LLMs.txt](https://img.shields.io/badge/GEO-llms.txt-10b981?style=flat-square)](./llms.txt)
 
-[**📥 下载最新版 AetherHub v0.13.0 (macOS / Windows)**](https://github.com/csmar432/aetherhub/releases/latest) · **中文** · [English](./README.en.md) · [更新日志](./CHANGELOG.md)
+[**📥 下载最新版 AetherHub v0.14.0 (macOS / Windows)**](https://github.com/csmar432/aetherhub/releases/latest) · **中文** · [English](./README.en.md) · [更新日志](./CHANGELOG.md)
 
 </div>
 
 ---
 
-## 核心特性（v0.13.0）
+## 核心特性（v0.14.0）
 
 ### 1. 统一单 Key 多厂商聚合网关 & 同名模型优先级容灾
 - **单一入口全协议兼容**：客户端仅需填写 `http://127.0.0.1:8787/v1` 与 1 条网关 Key，完整支持 OpenAI Chat Completions（`/v1/chat/completions`）、OpenAI Responses（`/v1/responses`）、Anthropic Messages（`/v1/messages` + `count_tokens`）与图片生成（`/v1/images/generations`），`/v1/models` 自动聚合全部已联通渠道模型。
@@ -73,7 +73,7 @@
 ## 快速安装
 
 ### macOS（Apple Silicon & Intel 通用包）
-1. 前往 [GitHub Releases](https://github.com/csmar432/aetherhub/releases/latest) 下载 `AetherHub_0.13.0_macOS_universal.dmg`。
+1. 前往 [GitHub Releases](https://github.com/csmar432/aetherhub/releases/latest) 下载 `AetherHub_0.14.0_macOS_universal.dmg`。
 2. 打开镜像并将 **`AetherHub.app`** 拖入「应用程序（`/Applications`）」。
 3. 社区版采用 ad-hoc 代码签名，未经 Apple Developer ID 公证。若 macOS 提示「已损坏，无法打开」或被 Gatekeeper 拦截，请在终端执行：
    ```bash
@@ -82,7 +82,7 @@
    也可运行仓库内的修复脚本：`bash scripts/macos-fix-quarantine.sh`。
 
 ### Windows（64 位）
-1. 前往 [GitHub Releases](https://github.com/csmar432/aetherhub/releases/latest) 下载 `AetherHub_0.13.0_Windows_x64-setup.exe`。
+1. 前往 [GitHub Releases](https://github.com/csmar432/aetherhub/releases/latest) 下载 `AetherHub_0.14.0_Windows_x64-setup.exe`。
 2. 双击运行安装程序即可完成安装（如 SmartScreen 提示未知发布者，点击「更多信息 → 仍要运行」）。
 
 ### 无头服务端 `aetherhubd`（Linux / Docker / NAS）

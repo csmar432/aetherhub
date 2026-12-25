@@ -8,6 +8,29 @@
 
 ## [未发布]
 
+## [0.14.0] — 2026-12-25
+
+### 新增渠道、多模态协议与商业级治理（36 路对抗式拓展与完备化）
+
+- **新增两大内置编程协议号池（内置号池扩充至 14 条，全栈共 22 条通道体系）+ 4 大 API 预设**：
+  - **阿里云百炼 Coding Plan 号池（`bailian-coding/`）**：原生识别 `sk-sp-...` 编程套餐专用 Key 与 `coding.dashscope.aliyuncs.com` / `coding-intl.dashscope.aliyuncs.com` 国内/国际双区端点，自动注入编程工具 `User-Agent` 门禁头，支持本机 `~/.claude/settings.json` 与 `~/.qwen/` 无损收割（自动排除本机回环防自采）及 `{"env":{...}}` 配置包直导。
+  - **OpenCode Zen 号池（`opencode-zen/`）**：支持 `~/.local/share/opencode/auth.json` 本机收割雷达一键同步、**「启用 Zen 免费公共池」**（`public` 零门槛解锁免费编程模型）、`oc_sk_...` 多号接力与隔离无痕 WebView 登录。
+  - **新增 4 大 API 批量速导预设**：新增 **Together AI**、**Fireworks AI**、**Perplexity Sonar**（实时联网搜索增强模型 `sonar-pro` / `sonar-reasoning-pro`）与 **腾讯混元**。
+- **新增多模态语音与 RAG 重排网关协议**：
+  - 原生挂载 `POST /v1/rerank`（及 `/rerank`、`/client/{client}/v1/rerank`）重排透传；
+  - 原生挂载 `POST /v1/audio/transcriptions`（二进制安全 Multipart 语音转写 STT 透传，支持非 UTF-8 原始音频流自动提取与改写目标 `model`）与 `POST /v1/audio/speech`（流式二进制语音合成 TTS 透传），全链路纳入 Sub-Key 配额/ACL 与请求日志审计。
+- **新增三大主流本地 AI 编程 Agent 一键备份接入（一键接入客户端扩充至 12 款）**：
+  - 新增 **Factory Droid CLI**（`~/.factory/settings.json` `customModels` 无损合并）、**Aider CLI**（`~/.aider.conf.yml` YAML 无损合并）与 **Block Goose CLI**（`~/.config/goose/config.yaml` + `.env` 跨平台无损合并），并在「其他客户端」新增 **Continue IDE**（`~/.continue/config.yaml`）一键配置片段。
+- **分发子密钥（Sub-Keys）商业级细粒度管控**：
+  - 新增 **允许模型白名单（`allowed_models`）**：支持精确匹配与 `*` 通配符（如 `*-free`、`deepseek-*`、`qwen3-*`），覆盖全部对话、多模态、向量、重排、Cursor Agent/Mock RPC 并在 `/v1/models`、`/v1beta/models` 与 Cursor 模型目录自动过滤；
+  - 新增 **每日自动重置预算（`daily_quota_micros`）**：按 UTC 自然日零点自动清零当日消耗额度，支持 SQLite v28 无损迁移与实时进度展示。
+- **跨设备加密迁移保险箱（`.aetherhub-vault`）**：
+  - 「设置 → 高级 → 本地备份」新增 **加密导出 / 解密还原保险箱**，基于 `ring` PBKDF2-HMAC-SHA256（210,000 次迭代）+ AES-256-GCM（`AEHV1` AAD 头部认证 + `Zeroizing` 内存擦除 + `PRAGMA integrity_check` 还原前校验 + `pre-restore` 安全回退快照），可安全通过聊天软件或云盘跨 Mac / Windows / Linux 迁移全量号池与配置。
+
+### 对抗式红队修复与三端 CI 加固
+
+- 修复 `aetherhub-zcode` 单测在 Windows Winsock 下未读完请求头即关闭连接触发 `TCP RST` 的跨平台竞态，清理残余旧版 `Grok Build` 提示文案，并新增第五波全栈本地 Mock 仿真测试（`sim_wave5_bailian_coding_opencode_zen_subkey_model_acl_daily_quota_rerank_and_audio`）。
+
 ## [0.13.0] — 2026-12-25
 
 ### 新增渠道与核心功能（47 路对抗式拓展与完备化）

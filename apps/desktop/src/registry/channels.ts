@@ -1,7 +1,7 @@
 /**
  * 渠道元数据唯一真相源（Single Source of Truth）。
  *
- * 统一承载 7 个主力订阅平台 + 12 个内置协议号池 + 1 个通用 API 渠道的标识、品牌分组、
+ * 统一承载 7 个主力订阅平台 + 14 个内置协议号池 + 1 个通用 API 渠道的标识、品牌分组、
  * 能力矩阵、路由映射与 API 预设，消除跨页面手写映射表造成的漂移。
  */
 import type { ApiFormat, AuthField } from "../ipc/types";
@@ -171,7 +171,7 @@ export const CHANNELS: readonly ChannelMeta[] = [
     },
   },
 
-  // ── 12 个内置协议号池 ──────────────────────────────────────────────────
+  // ── 14 个内置协议号池 ──────────────────────────────────────────────────
   {
     id: "amazon-quick",
     group: "pools",
@@ -347,6 +347,36 @@ export const CHANNELS: readonly ChannelMeta[] = [
       keepaliveStrategy: "session_heartbeat",
     },
   },
+  {
+    id: "bailian-coding",
+    group: "pools",
+    label: "百炼 Coding Plan",
+    logoId: "bailian-coding",
+    keywords: "alibaba dashscope sk-sp 阿里云百炼 编程套餐",
+    apiFormat: "bailian_coding",
+    capabilities: {
+      localHarvest: true,
+      qrLogin: false,
+      keepaliveStrategy: "health_probe",
+    },
+    regionOptions: [
+      { value: "cn", label: "国内版 (coding.dashscope.aliyuncs.com)", baseUrl: "https://coding.dashscope.aliyuncs.com/v1" },
+      { value: "intl", label: "国际版 (coding-intl.dashscope.aliyuncs.com)", baseUrl: "https://coding-intl.dashscope.aliyuncs.com/v1" },
+    ],
+  },
+  {
+    id: "opencode-zen",
+    group: "pools",
+    label: "OpenCode Zen",
+    logoId: "opencode-zen",
+    keywords: "opencode zen free oc_sk",
+    apiFormat: "opencode_zen",
+    capabilities: {
+      localHarvest: true,
+      qrLogin: false,
+      keepaliveStrategy: "health_probe",
+    },
+  },
 
   // ── 通用 API 渠道 ──────────────────────────────────────────────────────
   {
@@ -354,7 +384,7 @@ export const CHANNELS: readonly ChannelMeta[] = [
     group: "api",
     label: "API 渠道",
     logoId: "provider",
-    keywords: "21 预设 deepseek openrouter gemini ollama",
+    keywords: "25 预设 deepseek openrouter gemini ollama",
     capabilities: {
       localHarvest: false,
       qrLogin: false,
@@ -479,7 +509,7 @@ export function routeForChannel(platformOrId: string, secondaryId?: string): Rou
 }
 
 /**
- * 通用 API 渠道预设（仅包含第三方 API 供应商，不含已有独立品牌页签的 12 大内置号池）。
+ * 通用 API 渠道预设（仅包含第三方 API 供应商，不含已有独立品牌页签的 14 大内置号池）。
  *
  * 所有带 `batch` 的预设 `id` 与 Rust `batch_import_preset_provider` 的 `preset_id` 严格一致
  *（如 `bailian`、`moonshot`）。
@@ -635,7 +665,7 @@ export const API_PRESETS: readonly ApiPreset[] = [
   },
   {
     id: "moonshot",
-    label: "Kimi / Moonshot",
+    label: "Kimi (Moonshot)",
     website: "https://platform.moonshot.cn",
     baseUrl: "https://api.moonshot.cn/anthropic",
     format: "anthropic",
@@ -715,6 +745,54 @@ export const API_PRESETS: readonly ApiPreset[] = [
     batch: {
       hint: "step-3 / step-2-16k / 多模态推理",
       placeholder: "...",
+    },
+  },
+  {
+    id: "together",
+    label: "Together AI",
+    website: "https://api.together.ai",
+    baseUrl: "https://api.together.xyz/v1",
+    format: "openai_chat",
+    auth: "auth_token",
+    batch: {
+      hint: "DeepSeek-R1 / Qwen3 / Llama-4 开源旗舰集群",
+      placeholder: "tgp_v1_...",
+    },
+  },
+  {
+    id: "fireworks",
+    label: "Fireworks AI",
+    website: "https://fireworks.ai",
+    baseUrl: "https://api.fireworks.ai/inference/v1",
+    format: "openai_chat",
+    auth: "auth_token",
+    batch: {
+      hint: "低延迟高吞吐开源推理 · DeepSeek / Qwen / Llama",
+      placeholder: "fw_...",
+    },
+  },
+  {
+    id: "perplexity",
+    label: "Perplexity Sonar",
+    website: "https://docs.perplexity.ai",
+    baseUrl: "https://api.perplexity.ai",
+    format: "openai_chat",
+    auth: "auth_token",
+    batch: {
+      hint: "sonar-pro / sonar-reasoning-pro（实时联网搜索增强）",
+      placeholder: "pplx-...",
+    },
+  },
+  {
+    id: "hunyuan",
+    label: "腾讯混元",
+    website: "https://cloud.tencent.com/product/hunyuan",
+    baseUrl: "https://api.hunyuan.cloud.tencent.com/v1",
+    format: "openai_chat",
+    auth: "auth_token",
+    batch: {
+      hint: "hunyuan-turbos-latest / hunyuan-t1-latest",
+      placeholder: "sk-...",
     },
   },
   {
