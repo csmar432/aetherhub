@@ -1,6 +1,6 @@
 name: pages
 
-# 构建并发布静态双语官网与 GEO 索引文件（https://roviix.github.io/nexus/）：
+# 构建并发布静态双语官网与 GEO 索引文件（https://csmar432.github.io/aetherhub/）：
 # 包含中英文落地页、Schema.org JSON-LD、sitemap.xml、robots.txt 以及 llms.txt / llms-full.txt。
 on:
   push:
@@ -51,6 +51,8 @@ jobs:
           } > _site/llms-full.txt
 
       - uses: actions/configure-pages@v5
+        with:
+          enablement: true
 
       - uses: actions/upload-pages-artifact@v3
         with:

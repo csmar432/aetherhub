@@ -7,7 +7,7 @@ body:
       value: |
         新功能、行为改动、协议适配请**先开这个 issue 讨论**，谈拢了再动手写代码——
         免得你花时间实现的方案因为边界问题被退回（见
-        [CONTRIBUTING](https://github.com/roviix/nexus/blob/main/CONTRIBUTING.md)）。
+        [CONTRIBUTING](https://github.com/csmar432/aetherhub/blob/main/CONTRIBUTING.md)）。
 
   - type: textarea
     id: problem

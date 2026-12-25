@@ -11,7 +11,6 @@ aetherhub-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
-tracing.workspace = true
 # 改用户自己的 config.toml 要**保留他原有的格式与注释**，只动我们那几个键。
 # toml_edit 是为此存在的；普通的 toml 序列化会把整份文件重排一遍。
 toml_edit = "0.25"

@@ -163,16 +163,18 @@ fn grok_bot_image_running_win() -> bool {
             .args(["/FI", &format!("IMAGENAME eq {image}"), "/FO", "CSV", "/NH"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
-        if let Ok(o) = out {
-            if o.status.success() {
-                let text = String::from_utf8_lossy(&o.stdout);
-                if text
-                    .to_ascii_lowercase()
-                    .contains(&format!("\"{}\"", image.to_ascii_lowercase()))
-                {
-                    return true;
-                }
-            }
+        let Ok(o) = out else {
+            continue;
+        };
+        if !o.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&o.stdout);
+        if text
+            .to_ascii_lowercase()
+            .contains(&format!("\"{}\"", image.to_ascii_lowercase()))
+        {
+            return true;
         }
     }
     false

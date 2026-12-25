@@ -214,7 +214,7 @@ fn detect_codex_app_support(home: &Path) -> Option<PathBuf> {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"));
         let dir = base.join("Codex");
-        return dir.is_dir().then_some(dir);
+        dir.is_dir().then_some(dir)
     }
 }
 
@@ -515,10 +515,10 @@ async fn quit_codex_desktop_graceful() -> Result<()> {
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        return Err(
+        Err(
             AppError::invalid("Codex / ChatGPT 桌面端未能优雅退出，已中止冷切。")
                 .with_hint("请先手动关闭 Codex / ChatGPT 窗口后再重试。"),
-        );
+        )
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -573,14 +573,13 @@ fn launch_codex_desktop() -> bool {
             local.join("Programs").join("Codex").join("Codex.exe"),
             local.join("Programs").join("ChatGPT").join("ChatGPT.exe"),
         ] {
-            if cand.is_file() {
-                if std::process::Command::new(&cand)
+            if cand.is_file()
+                && std::process::Command::new(&cand)
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn()
                     .is_ok()
-                {
-                    return true;
-                }
+            {
+                return true;
             }
         }
         false

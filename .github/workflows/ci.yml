@@ -19,6 +19,7 @@ jobs:
   check:
     name: 检查（clippy / test / tsc）
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -73,6 +74,7 @@ jobs:
   check-windows:
     name: 检查（Windows）
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -104,29 +106,28 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
-  # 供应链：新依赖引入已知漏洞时要在 PR 上就看见。
+  # 供应链：使用预编译 cargo-audit（秒级安装，不消耗 2m30s 源码编译）。
+  # 传递依赖里的已知上游通告以告警呈现，不阻断日常 CI。
   audit:
     name: 依赖审计
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     continue-on-error: true
-    # audit-check 把结果写成一条 check run。仓库的默认 token 是只读的，少了这一行
-    # 它在 push 上报 `Resource not accessible by integration`，整份审计结果连带丢掉 ——
-    # 红的不是依赖有问题，而是它没处写。（dependabot 开的 PR 上 token 一律只读，
-    # 提权对它无效，所以这个 job 仍是 continue-on-error。）
     permissions:
       contents: read
-      checks: write
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: taiki-e/install-action@cargo-audit
+      - name: 运行 cargo audit
+        run: cargo audit --file ./Cargo.lock
 
-  # 未签名的安装包：验证两个平台都能打出来。签名与公证要证书，在 release.yml 里。
+  # 未签名的双平台打包演练：仅在手动触发或 PR 打上 `build-bundle` 标签时运行，
+  # 避免每次 push main 消耗大量 macOS/Windows runner 额度；正式发版由 release.yml 触发。
   bundle:
     name: 打包 ${{ matrix.label }}
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'build-bundle')
     needs: [check]
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
