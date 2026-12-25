@@ -548,12 +548,19 @@ function ClientTab({
 
 /* ── 一个客户端的路由与接入 ───────────────────────────────────────────────── */
 
+function isPhantomMeshModel(m: LocalModel, channels: LocalChannel[]): boolean {
+  const hasMeshPeer = channels.some((c) => c.kind === "mesh");
+  return !hasMeshPeer && (m.vendor === "aetherhub-mesh" || m.id.toLowerCase() === "auto/smart");
+}
+
 function channelModels(local: LocalModel[] | null, channels: LocalChannel[], id: LocalChannelId): string[] {
   const ch = channelById(channels, id);
   if (ch && ch.vendor === "aetherhub-mesh") {
     return modelsOf(ch);
   }
-  return (local ?? []).filter((m) => (m.modality ?? "chat") === "chat" && channelOfModel(channels, m.id) === id).map((m) => m.id);
+  return (local ?? [])
+    .filter((m) => (m.modality ?? "chat") === "chat" && !isPhantomMeshModel(m, channels) && channelOfModel(channels, m.id) === id)
+    .map((m) => m.id);
 }
 
 /** 能接对话的通道里先给哪条：默认通道、有号的、有模型的。没有一条能用时为 `null`。 */
@@ -651,12 +658,24 @@ function ClientPanel({
   const [test, setTest] = useState<ConnectTest | null>(null);
   const [testing, setTesting] = useState(false);
 
-  // 目录晚到（第一次渲染时还没拉回来）：主模型还空着就补一个默认的。
+  const hydratedFromCatalog = useRef(Boolean(local?.length));
+
+  // 目录晚到（第一次渲染时还没拉回来）：未保存过路由且主模型还空着，按新目录重选一次默认通道、模型与分档。
   useEffect(() => {
-    if (draft.model) return;
+    if (!local?.length || draft.model) return;
+    if (!saved?.model && !hydratedFromCatalog.current) {
+      hydratedFromCatalog.current = true;
+      const next = initialRoute(client, saved, preset, gateway, local, channels);
+      setChannel(next.channel);
+      setDraft(next.route);
+      if (client === "claude") {
+        setTiersOpen(Boolean(next.route.opus || next.route.haiku || next.route.fable || next.route.context1m));
+      }
+      return;
+    }
     const ids = channelModels(local, channels, channel);
     if (ids.length) setDraft((d) => ({ ...d, model: pickDefault(client, ids, channels) }));
-  }, [local, channels, channel, client, draft.model]);
+  }, [local, channels, channel, client, draft.model, saved, preset, gateway]);
 
   const health = healthOf(state);
   const live = health === "live";
@@ -693,7 +712,7 @@ function ClientPanel({
   const allOptions: PickerOption[] = useMemo(
     () =>
       (local ?? [])
-        .filter((m) => (m.modality ?? "chat") === "chat")
+        .filter((m) => (m.modality ?? "chat") === "chat" && !isPhantomMeshModel(m, channels))
         .map((m) => {
           const ch = channelById(channels, channelOfModel(channels, m.id));
           const blocked = ch ? Boolean(routeBlockReason(ch)) : false;
@@ -1730,7 +1749,11 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
   const [lang, setLang] = useState<Lang>("curl");
   const { k, copied, copyWith } = useCopyWithKey();
   const ep = gatewayEndpoint(gateway);
-  const ch = channel ?? defaultChannelId(gateway, channels);
+  const usableFallback = useMemo(
+    () => (gateway ? fallbackChannel(gateway, local, channels)?.id : channels.find((c) => !routeBlockReason(c))?.id) ?? null,
+    [gateway, local, channels],
+  );
+  const ch = channel ?? usableFallback ?? defaultChannelId(gateway, channels);
   const ids = useMemo(() => channelModels(local, channels, ch), [local, channels, ch]);
   const defaultLocal = channels.find((c) => c.isDefault);
 
@@ -1768,7 +1791,7 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
                   <span className="croute-v-title">通道</span>
                 </div>
                 <div className="croute-v-control">
-                  <ChannelSelect channel={ch} onChange={(id) => setChannel(isChannelId(id, channels) ? id : null)} gateway={gateway} local={local} peers={peers} />
+                  <ChannelSelect channel={ch} onChange={(id) => setChannel(isChannelId(id, channels) ? id : null)} gateway={gateway} local={local} peers={peers} filterUnavailable />
                 </div>
               </div>
               <div className="croute-v-item">
@@ -1970,8 +1993,7 @@ function MobileQrModal({
         await gatewayApi.stop();
       }
       const next = await gatewayApi.start();
-      setGatewayRunning(Boolean(next.running));
-      gatewayChanged();
+      gatewayChanged(next);
       await onChanged();
       toast.ok("已开启局域网访问 (0.0.0.0)，手机在同一 Wi-Fi 下即可直连");
     } catch (err) {
@@ -2013,11 +2035,17 @@ function MobileQrModal({
           <button
             type="button"
             className="ti-key"
-            onClick={() => {
-              void navigator.clipboard.writeText(targetUrl);
-              mark("qr");
-              toast.ok("接入地址已复制");
-            }}
+            onClick={() =>
+              void (async () => {
+                try {
+                  await navigator.clipboard.writeText(targetUrl);
+                  mark("qr");
+                  toast.ok("接入地址已复制");
+                } catch (err) {
+                  toast.error("复制接入地址失败", { detail: err });
+                }
+              })()
+            }
           >
             <Icon name={copied === "qr" ? "check" : "copy"} size={13} />
             <span>{copied === "qr" ? "已复制" : "复制地址"}</span>

@@ -4577,10 +4577,12 @@ kbd {
   place-items: center;
   width: 18px;
   height: 18px;
+  padding: 0;
   border: 1.5px solid var(--line-strong);
   border-radius: 6px;
   background: var(--color-canvas);
   color: var(--accent-ink);
+  cursor: pointer;
   transition:
     background 0.12s ease,
     border-color 0.12s ease;

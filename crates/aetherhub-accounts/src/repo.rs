@@ -463,6 +463,18 @@ impl Accounts {
         Ok(())
     }
 
+    /// OAuth 重新授权成功后复位账号状态：解除 `dead`/`needs_login` 并清空旧错误。
+    pub fn mark_active_clear_error(&self, id: &AccountId) -> Result<()> {
+        let now = now_iso();
+        self.db.with(|c| {
+            c.execute(
+                "UPDATE accounts SET status = 'active', last_error = NULL, updated_at = ?2 WHERE id = ?1",
+                rusqlite::params![id.as_str(), now],
+            )
+        })?;
+        Ok(())
+    }
+
     /// 记住 auto 模式下真正命中的那条渠道，下次直奔它。
     pub fn record_code_hit(&self, id: &AccountId, channel: &str) -> Result<()> {
         let now = now_iso();

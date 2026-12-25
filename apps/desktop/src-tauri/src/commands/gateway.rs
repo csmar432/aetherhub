@@ -201,29 +201,32 @@ pub fn gateway_set_route(
 /// 把号放进网关的接力队。名单外的号网关一概不碰——这是用户显式点出来的动作，一次可以点几个。
 #[tauri::command(async)]
 pub fn gateway_enroll(state: State<'_, AppState>, labels: Vec<String>) -> Result<GatewayStatus> {
+    let status = state.gateway.enroll(&labels)?;
     for l in &labels {
         activity::info(&state.db, "gateway", Some(l.as_str()), "加入网关号池");
     }
-    state.gateway.enroll(&labels)
+    Ok(status)
 }
 
 /// 把号移出接力队。它若正是当前号，接力立刻转到下一个。
 #[tauri::command(async)]
 pub fn gateway_unenroll(state: State<'_, AppState>, label: String) -> Result<GatewayStatus> {
+    let status = state.gateway.unenroll(&label)?;
     activity::info(&state.db, "gateway", Some(label.as_str()), "移出网关号池");
-    state.gateway.unenroll(&label)
+    Ok(status)
 }
 
 /// 指定当前用哪个号。
 #[tauri::command(async)]
 pub fn gateway_set_current(state: State<'_, AppState>, label: String) -> Result<GatewayStatus> {
+    let status = state.gateway.set_current(&label)?;
     activity::info(
         &state.db,
         "gateway",
         Some(label.as_str()),
         "手动指定网关当前号",
     );
-    state.gateway.set_current(&label)
+    Ok(status)
 }
 
 /// 清掉耗尽 / 冷却记录（额度刚重置、或者想让它重试）。
@@ -239,13 +242,14 @@ pub fn gateway_channel_set_current(
     channel: String,
     label: String,
 ) -> Result<GatewayStatus> {
+    let status = state.gateway.channel_set_current(&channel, &label)?;
     activity::info(
         &state.db,
         &channel,
         Some(label.as_str()),
         "手动指定通道当前号",
     );
-    state.gateway.channel_set_current(&channel, &label)
+    Ok(status)
 }
 
 /// 用户建的一条通道：清掉耗尽 / 冷却记录。
@@ -345,13 +349,14 @@ pub fn gateway_platform_set_current(
     platform: String,
     label: String,
 ) -> Result<GatewayStatus> {
+    let status = state.gateway.platform_set_current(&platform, &label)?;
     activity::info(
         &state.db,
         &platform,
         Some(label.as_str()),
         "手动指定通道当前号",
     );
-    state.gateway.platform_set_current(&platform, &label)
+    Ok(status)
 }
 
 /// 账号页「重置接力状态」：这个平台的每条通道都清掉耗尽 / 冷却。
@@ -383,15 +388,17 @@ pub fn gateway_clear_requests(state: State<'_, AppState>) {
 /// 秘密的唯一 IPC 出口。它是本机回环口令，不是上游凭证，但同样只在用户显式点「显示」时给。
 #[tauri::command(async)]
 pub fn gateway_reveal_key(state: State<'_, AppState>) -> Result<String> {
+    let key = state.gateway.api_key()?;
     activity::info(&state.db, "gateway", None, "查看网关口令");
-    state.gateway.api_key()
+    Ok(key)
 }
 
 /// 换一把口令。已经配了旧口令的客户端会立刻 401。
 #[tauri::command(async)]
 pub fn gateway_rotate_key(state: State<'_, AppState>) -> Result<String> {
+    let key = state.gateway.rotate_api_key()?;
     activity::info(&state.db, "gateway", None, "更换网关口令");
-    state.gateway.rotate_api_key()
+    Ok(key)
 }
 
 // ── 分发子密钥（Sub-Keys）与三段式 Nexus Cursor JWT ──────────────────────────
@@ -441,7 +448,14 @@ pub fn gateway_sub_key_delete(state: State<'_, AppState>, id: String) -> Result<
 
 #[tauri::command(async)]
 pub fn gateway_sub_key_reveal(state: State<'_, AppState>, id: String) -> Result<String> {
-    state.gateway.sub_key_reveal(&id)
+    let key = state.gateway.sub_key_reveal(&id)?;
+    activity::warn(
+        &state.db,
+        "gateway",
+        None,
+        format!("已查看分发子密钥明文（{id}）"),
+    );
+    Ok(key)
 }
 
 #[tauri::command(async)]

@@ -135,12 +135,13 @@ pub fn merge_cookie_header(existing: &str, set_cookies: &[String]) -> Option<Str
         if name.is_empty() {
             continue;
         }
-        if let Some(&idx) = index_by_name.get(name) {
+        let lower_name = name.to_ascii_lowercase();
+        if let Some(&idx) = index_by_name.get(&lower_name) {
             pairs[idx].1 = val.to_string();
         } else {
             let idx = pairs.len();
             pairs.push((name.to_string(), val.to_string()));
-            index_by_name.insert(name.to_string(), idx);
+            index_by_name.insert(lower_name, idx);
         }
     }
 
@@ -166,7 +167,8 @@ pub fn merge_cookie_header(existing: &str, set_cookies: &[String]) -> Option<Str
             continue;
         }
 
-        if let Some(&idx) = index_by_name.get(name) {
+        let lower_name = name.to_ascii_lowercase();
+        if let Some(&idx) = index_by_name.get(&lower_name) {
             if pairs[idx].1 != val {
                 pairs[idx].1 = val.to_string();
                 changed = true;
@@ -174,7 +176,7 @@ pub fn merge_cookie_header(existing: &str, set_cookies: &[String]) -> Option<Str
         } else {
             let idx = pairs.len();
             pairs.push((name.to_string(), val.to_string()));
-            index_by_name.insert(name.to_string(), idx);
+            index_by_name.insert(lower_name, idx);
             changed = true;
         }
     }
@@ -3997,5 +3999,22 @@ mod tests {
         assert_eq!(ca_val["refresh_token"].as_str(), Some("ca_rt_1"));
         assert_eq!(ca_val["code_verifier"].as_str(), Some("ca_cv_1"));
         assert!(ca_val["dpop_private_key_jwk"].is_object());
+    }
+
+    #[test]
+    fn merge_cookie_header_matches_cookie_names_case_insensitively() {
+        let merged = merge_cookie_header(
+            "SessionId=old1; sid_tt=keep",
+            &[
+                "sessionid=new2; Path=/; HttpOnly".to_string(),
+                "SID_TT=keep; Path=/".to_string(),
+            ],
+        )
+        .expect("value changed should return Some");
+        assert_eq!(merged, "SessionId=new2; sid_tt=keep");
+        assert_eq!(
+            merge_cookie_header(&merged, &["SESSIONID=new2; Path=/".to_string()]),
+            None
+        );
     }
 }

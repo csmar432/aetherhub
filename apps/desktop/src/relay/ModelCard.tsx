@@ -11,7 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Modality } from "../ipc/models";
 import { formatPrice, resolveModelPrice } from "../gateway/pricing";
 import { ShellIcon } from "../shell/ShellIcon";
-import type { ModelCardGroup } from "../ui/models";
+import { vendorLabel, type ModelCardGroup } from "../ui/models";
 import { Icon } from "../ui/primitives";
 import { toast } from "../ui/toast";
 import { VendorLogo } from "./VendorLogo";
@@ -28,8 +28,17 @@ export function ModelCard({
   onTry: (id: string) => void;
 }) {
   const [copied, setCopied] = useState("");
+  const defaultPrimary =
+    g.variants.find((v) => v.variant === "standard")?.id ??
+    g.variants.find((v) => v.variant === "medium")?.id ??
+    g.variants[0]?.id ??
+    g.title;
+  const [selectedId, setSelectedId] = useState(defaultPrimary);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
+  useEffect(() => {
+    setSelectedId(defaultPrimary);
+  }, [defaultPrimary]);
 
   async function copy(id: string) {
     try {
@@ -45,14 +54,22 @@ export function ModelCard({
   }
 
   const chat = g.modality === "chat";
-  const primary = g.variants[0]?.id ?? g.title;
+  const primary = g.variants.some((v) => v.id === selectedId) ? selectedId : defaultPrimary;
   const price = resolveModelPrice(primary, g.modality);
   const estimated = Boolean(price.estimated);
 
   // 「通道/模型」拆成两行：模型名是主角，通道前缀退到下面一行。
   // Mesh 设备的前缀是小写过的设备名，下面那行改写它本来的名字。
   const slash = g.title.indexOf("/");
-  const source = g.vendor === "aetherhub-mesh" && g.vendorLabel ? g.vendorLabel : slash > 0 ? g.title.slice(0, slash) : g.vendorLabel;
+  const rawSource = slash > 0 ? g.title.slice(0, slash) : "";
+  const source =
+    g.vendor === "aetherhub-mesh" && g.vendorLabel
+      ? g.vendorLabel
+      : rawSource
+        ? rawSource.toLowerCase() === "grokbot"
+          ? vendorLabel("grokbot")
+          : rawSource
+        : g.vendorLabel;
   const name = slash > 0 ? g.title.slice(slash + 1) : g.title;
   const primaryCopied = copied === primary;
   const unitTitle = g.modality === "image" ? "美元 / 张" : g.modality === "video" ? "美元 / 秒" : "美元 / 百万 Tokens";
@@ -113,17 +130,22 @@ export function ModelCard({
 
       <footer className="mdl-card-foot">
         {chat && g.variants.length > 1 ? (
-          <div className="mdl-variants" role="group" aria-label="档位">
-            {g.variants.slice(0, 3).map((v) => {
+          <div className="mdl-variants" role="group" aria-label="思考档位">
+            {g.variants.map((v) => {
               const on = copied === v.id;
+              const active = primary === v.id;
               return (
                 <button
                   key={v.id}
                   type="button"
-                  className={`mdl-variant${on ? " is-copied" : ""}`}
-                  onClick={() => void copy(v.id)}
-                  title={`复制 ${v.id}`}
-                  aria-label={`复制 ${v.id}`}
+                  className={`mdl-variant${active ? " is-active" : ""}${on ? " is-copied" : ""}`}
+                  onClick={() => {
+                    setSelectedId(v.id);
+                    void copy(v.id);
+                  }}
+                  title={`切换并复制 ${v.id}`}
+                  aria-label={`切换并复制 ${v.id}`}
+                  aria-pressed={active}
                 >
                   <span className="mono truncate">{v.variant}</span>
                   <Icon name={on ? "check" : "copy"} size={11} className="mdl-variant-ic" />

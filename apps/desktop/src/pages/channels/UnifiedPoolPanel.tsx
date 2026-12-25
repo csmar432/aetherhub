@@ -122,6 +122,8 @@ export function UnifiedPoolPanel({
     return { totalAccounts, enrolledAccounts, readyPools, nonEmptyPools };
   }, [pools]);
 
+  const rawPoolMap = useMemo(() => new Map(pools.map((p) => [p.platform, p])), [pools]);
+
   const query = search.trim().toLowerCase();
   const visiblePools = useMemo(() => {
     return pools
@@ -216,7 +218,8 @@ export function UnifiedPoolPanel({
           {visiblePools.map((pool) => {
             const isCursor = pool.platform === "cursor";
             const isFormatPool = FORMAT_POOL_IDS.has(pool.platform);
-            const usableIds = pool.accounts
+            const fullPool = rawPoolMap.get(pool.platform) ?? pool;
+            const usableIds = fullPool.accounts
               .filter((a) => (isFormatPool ? a.usable : a.enabled && a.usable))
               .map((a) => a.id);
             const batchBusy = busyKey === `batch:${pool.platform}`;
@@ -243,7 +246,13 @@ export function UnifiedPoolPanel({
                       <span className="upool-card-sub">
                         <i className={`chn-dot ${pool.ready ? "is-ok" : pool.enrolledCount > 0 ? "is-warn" : ""}`} aria-hidden />
                         已参战 {pool.enrolledCount} / {pool.totalCount}
-                        {pool.ready ? " · 已就绪" : pool.totalCount > 0 ? " · 未勾选参战" : " · 暂无账号"}
+                        {pool.ready
+                          ? " · 已就绪"
+                          : pool.enrolledCount > 0
+                            ? " · 无可用号"
+                            : pool.totalCount > 0
+                              ? " · 未勾选参战"
+                              : " · 暂无账号"}
                       </span>
                     </div>
                   </div>

@@ -658,7 +658,12 @@ function UsedIn({
       await grokbotApi.switchClient(account.id);
       toast.ok(`Grok Bot 客户端已改登 ${shownEmail(account.email, masked)}`);
       const next = await grokbotApi.status().catch(() => null);
-      if (next) setGbStatus(next);
+      if (next) {
+        setGbStatus({ ...next, activeEmail: next.activeEmail ?? account.email });
+      } else {
+        setGbStatus((prev) => (prev ? { ...prev, activeEmail: account.email } : prev));
+      }
+      await onChanged();
     } catch (err) {
       toast.error("登录 Grok Bot 客户端失败", { detail: err });
     } finally {
@@ -802,6 +807,7 @@ export function NoteLine({ note, onSave }: { note: string; onSave: (note: string
         onKeyDown={(e) => {
           // 抽屉也在听 Esc；这里先拦住，免得放弃编辑的同时把抽屉也关了。
           if (e.key === "Escape") {
+            e.preventDefault();
             e.stopPropagation();
             setEditing(false);
           }
@@ -1270,6 +1276,7 @@ function OnDemandEditor({ account, onReload }: { account: Account; onReload: () 
   }
 
   const parsed = parseLimitCents(limitText);
+  const limitInvalid = on && parsed === "invalid";
   const currentLimit = enabled ? storedLimit : null;
   const dirty = on !== enabled || (on && parsed !== "invalid" && parsed !== currentLimit);
 
@@ -1318,24 +1325,24 @@ function OnDemandEditor({ account, onReload }: { account: Account; onReload: () 
           placeholder="不封顶"
           disabled={!can || busy || !on}
           value={limitText}
-          aria-invalid={parsed === "invalid" || undefined}
+          aria-invalid={limitInvalid || undefined}
           aria-label="按需每月上限，单位美元；留空表示不封顶"
           onChange={(e) => setLimitText(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && dirty && parsed !== "invalid") void save(on, parsed);
+            if (e.key === "Enter" && dirty && !limitInvalid) void save(on, parsed === "invalid" ? null : parsed);
           }}
         />
         <span className="cdr-od-unit">美元</span>
         <button
           type="button"
           className="btn btn-sm cdr-od-save"
-          disabled={!can || busy || !dirty || parsed === "invalid"}
+          disabled={!can || busy || !dirty || limitInvalid}
           onClick={() => void save(on, parsed === "invalid" ? null : parsed)}
         >
           {busy ? <Spinner /> : "保存"}
         </button>
       </div>
-      {parsed === "invalid" ? <p className="cdr-field-err">上限要填一个金额；留空表示不封顶。</p> : null}
+      {limitInvalid ? <p className="cdr-field-err">上限要填一个金额；留空表示不封顶。</p> : null}
       {!can ? <p className="cgp-none">要一把有效的会话才能改按需设置。</p> : null}
     </DrawerSection>
   );
@@ -1394,6 +1401,7 @@ function SecretEditor({
           onKeyDown={(e) => {
             // 抽屉也在听 Esc，先拦住，免得放弃编辑的同时把抽屉关了。
             if (e.key === "Escape") {
+              e.preventDefault();
               e.stopPropagation();
               onCancel();
             }

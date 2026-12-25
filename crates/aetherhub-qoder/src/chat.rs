@@ -357,6 +357,19 @@ pub fn parse_data(data: &str) -> Vec<StreamPiece> {
 
 fn pieces_of(inner: &Value) -> Vec<StreamPiece> {
     let mut out = Vec::new();
+    if let Some(err) = inner.get("error").filter(|v| !v.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| value_text(err));
+        if !msg.is_empty() {
+            out.push(StreamPiece::Failed(msg));
+            return out;
+        }
+    }
     if let Some(usage) = inner.get("usage") {
         out.push(StreamPiece::Usage(usage_of(usage)));
     }
@@ -380,8 +393,17 @@ fn pieces_of(inner: &Value) -> Vec<StreamPiece> {
             }
         }
         if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-            for call in calls {
-                let index = call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            for (pos, call) in calls.iter().enumerate() {
+                let index = call
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(pos);
+                let arguments = match call.pointer("/function/arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Null) | None => String::new(),
+                    Some(other) => other.to_string(),
+                };
                 out.push(StreamPiece::Tool {
                     index,
                     id: call.get("id").and_then(|v| v.as_str()).map(str::to_string),
@@ -389,11 +411,7 @@ fn pieces_of(inner: &Value) -> Vec<StreamPiece> {
                         .pointer("/function/name")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
-                    arguments: call
-                        .pointer("/function/arguments")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
+                    arguments,
                 });
             }
         }

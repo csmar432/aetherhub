@@ -223,7 +223,7 @@ function Shell() {
 
       {/* 首次启动把会弹系统窗的权限一次问完（仅桌面端） */}
       {!isServer ? <PreflightModal /> : null}
-      {!isServer ? <UpdateNotice /> : null}
+      {!isServer ? <UpdateNotice currentVersion={status?.version} /> : null}
       {/* 所有「确认？」都从这里弹 */}
       <ConfirmHost />
       {/* 所有「做完了 / 没做成」的一句话反馈 */}

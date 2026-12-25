@@ -245,6 +245,34 @@ try {
   assert.equal(noUpdaterConfig.bundle.createUpdaterArtifacts, false);
   assert.equal(noUpdaterConfig.plugins, undefined);
 
+  // 未配置公钥但显式指定 TAURI_UPDATER_ENDPOINT 时：仍应输出 endpoints 供 fork/自建源覆盖。
+  const customEndpointPath = path.join(temporaryRoot, "tauri.custom-endpoint.conf.json");
+  const customEndpointRun = spawnSync(
+    process.execPath,
+    [path.join(scriptDirectory, "write-release-config.mjs"), customEndpointPath],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        TAURI_UPDATER_PUBLIC_KEY: "",
+        TAURI_UPDATER_ENDPOINT: "https://example.com/aetherhub/latest.json",
+        APPLE_CERTIFICATE: "",
+      },
+    },
+  );
+  assert.equal(
+    customEndpointRun.status,
+    0,
+    customEndpointRun.stderr || customEndpointRun.stdout,
+  );
+  const customEndpointConfig = JSON.parse(await fs.readFile(customEndpointPath, "utf8"));
+  assert.equal(customEndpointConfig.bundle.createUpdaterArtifacts, false);
+  assert.deepEqual(customEndpointConfig.plugins, {
+    updater: {
+      endpoints: ["https://example.com/aetherhub/latest.json"],
+    },
+  });
+
   console.log("release packaging regression passed");
 } finally {
   await fs.rm(temporaryRoot, { recursive: true, force: true });

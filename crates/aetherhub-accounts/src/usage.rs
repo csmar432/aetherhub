@@ -1490,24 +1490,24 @@ fn parse_bot(usage: Option<&Value>, access: Option<&Value>) -> Option<BotQuota> 
 }
 
 pub(crate) fn http_client() -> reqwest::Client {
-    http_client_with_proxy(None)
+    http_client_with_proxy(None).expect("构造默认 HTTP 客户端失败")
 }
 
-pub(crate) fn http_client_with_proxy(proxy_url: Option<&str>) -> reqwest::Client {
+pub(crate) fn http_client_with_proxy(proxy_url: Option<&str>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().timeout(TIMEOUT).user_agent(UA);
     if let Some(url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        match reqwest::Proxy::all(url) {
-            Ok(proxy) => {
-                let proxy =
-                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
-                builder = builder.no_proxy().proxy(proxy);
-            }
-            Err(err) => {
-                tracing::warn!(%err, proxy = %url, "Cursor 账号出站代理地址无效，忽略");
-            }
-        }
+        let proxy = reqwest::Proxy::all(url)
+            .map_err(|err| {
+                AppError::invalid(format!(
+                    "Cursor 账号出站代理地址无效（Fail-Closed 阻断）：{err}"
+                ))
+            })?
+            .no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+        builder = builder.no_proxy().proxy(proxy);
     }
-    builder.build().expect("构造 HTTP 客户端失败")
+    builder
+        .build()
+        .map_err(|err| AppError::internal(format!("构造 HTTP 客户端失败：{err}")))
 }
 
 #[cfg(test)]

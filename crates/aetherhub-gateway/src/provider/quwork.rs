@@ -74,6 +74,16 @@ impl QuworkCredentials {
                 if let Some(parsed) = Self::from_json_value(&v) {
                     return parsed;
                 }
+                if v.is_object() {
+                    return Self {
+                        llm_key: String::new(),
+                        access_token: None,
+                        refresh_token: None,
+                        expires_at: None,
+                        user_id: None,
+                        display_name: None,
+                    };
+                }
             }
         }
         if let Some(yaml_key) = parse_yaml_llm_api_key(trimmed) {
@@ -686,10 +696,49 @@ pub fn import_local_quwork(db: &Db, secrets: &dyn SecretStore) -> Result<KeyProv
         .or(identity.as_deref())
         .and_then(super::common::short_identity_suffix);
 
+    let effective_base_name = if identity.is_some() {
+        LOCAL_PROVIDER_NAME.to_string()
+    } else {
+        let all = key_providers::list(db).unwrap_or_default();
+        let existing_same_key = all.iter().find(|p| {
+            if p.api_format != ApiFormat::Quwork {
+                return false;
+            }
+            secrets
+                .get(&aetherhub_store::keys::key_provider_secret(&p.id))
+                .ok()
+                .flatten()
+                .is_some_and(|s| {
+                    extract_account_identity(s.expose()).is_none()
+                        && QuworkCredentials::parse(s.expose()).llm_key == sess.creds.llm_key
+                })
+        });
+        if let Some(found) = existing_same_key {
+            found.name.clone()
+        } else {
+            let default_owned_by_identified = all.iter().any(|p| {
+                p.api_format == ApiFormat::Quwork
+                    && p.name.eq_ignore_ascii_case(LOCAL_PROVIDER_NAME)
+                    && secrets
+                        .get(&aetherhub_store::keys::key_provider_secret(&p.id))
+                        .ok()
+                        .flatten()
+                        .and_then(|s| extract_account_identity(s.expose()))
+                        .is_some()
+            });
+            if default_owned_by_identified {
+                let all_names: Vec<String> = all.iter().map(|p| p.name.clone()).collect();
+                super::common::next_unused_name(&all_names, LOCAL_PROVIDER_NAME)
+            } else {
+                LOCAL_PROVIDER_NAME.to_string()
+            }
+        }
+    };
+
     super::common::upsert_local_pool_provider_with_identity(
         db,
         secrets,
-        LOCAL_PROVIDER_NAME,
+        &effective_base_name,
         suffix.as_deref(),
         WEBSITE,
         DEFAULT_BASE_URL,
@@ -1229,5 +1278,13 @@ mod tests {
             "HTTP 200 JSON business error must not return HeartbeatOk, got {r2:?}"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn quwork_tokenless_json_yields_empty_llm_key() {
+        let empty = QuworkCredentials::parse(r#"{"user":{"id":"u1"}}"#);
+        assert!(empty.llm_key.is_empty());
+        let blank = QuworkCredentials::parse("{}");
+        assert!(blank.llm_key.is_empty());
     }
 }

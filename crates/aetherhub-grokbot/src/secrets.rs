@@ -34,7 +34,7 @@ impl std::fmt::Debug for GrokBotSecrets {
         f.debug_struct("GrokBotSecrets")
             .field(
                 "machine_id",
-                &format!("{}…", &self.machine_id[..self.machine_id.len().min(8)]),
+                &format!("{}…", self.machine_id.chars().take(8).collect::<String>()),
             )
             .field("account", &self.account)
             .finish_non_exhaustive()
@@ -193,12 +193,7 @@ pub fn write_active_login(
             .map_err(|_| AppError::internal("sand-secrets.json 不是 JSON。"))?
     } else {
         // 全新安装的 Windows/macOS Grok Bot 若尚未生成 sand-secrets.json，自动初始化设备号
-        let mut map = serde_json::Map::new();
-        map.insert(
-            MACHINE_FIELD.into(),
-            serde_json::Value::String(uuid::Uuid::new_v4().to_string()),
-        );
-        map
+        serde_json::Map::new()
     };
     let machine_missing = root
         .get(MACHINE_FIELD)
@@ -206,9 +201,11 @@ pub fn write_active_login(
         .map(|s| s.trim().is_empty())
         .unwrap_or(true);
     if machine_missing {
+        let encrypted_machine_id =
+            keychain::encrypt_with_key(&uuid::Uuid::new_v4().to_string(), key)?;
         root.insert(
             MACHINE_FIELD.into(),
-            serde_json::Value::String(uuid::Uuid::new_v4().to_string()),
+            serde_json::Value::String(encrypted_machine_id),
         );
     }
 
@@ -397,5 +394,28 @@ mod tests {
                 .unwrap(),
             JWT
         );
+    }
+
+    #[test]
+    fn write_active_login_encrypts_generated_machine_id_on_fresh_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sand-secrets.json");
+        let key = keychain::SafeStorageKey::MacOsAes128Cbc(keychain::derive_key("fresh-key"));
+        write_active_login(
+            &path,
+            &key,
+            &ClientLogin {
+                access_token: JWT.into(),
+                refresh_token: JWT.into(),
+                email: "fresh@b.c".into(),
+            },
+        )
+        .unwrap();
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let enc_mid = root["cursor-machine-id"].as_str().unwrap();
+        let dec_mid = keychain::decrypt_with_key(enc_mid, &key).unwrap();
+        assert!(uuid::Uuid::parse_str(&dec_mid).is_ok());
+        assert_ne!(enc_mid, dec_mid);
     }
 }

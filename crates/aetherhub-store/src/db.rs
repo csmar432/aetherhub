@@ -622,8 +622,10 @@ impl Db {
         let conn = Connection::open(path).sql()?;
         // 必须赶在建 WAL 之前：SQLite 按主库文件的权限去创建 `-wal` / `-shm`，
         // 而刚写下的凭证正躺在 WAL 里。老库每次打开也会被重新收紧。
-        restrict(path, 0o600);
-        Self::prepare(conn, Some(path.to_path_buf()))
+        restrict_sqlite_files(path);
+        let db = Self::prepare(conn, Some(path.to_path_buf()))?;
+        restrict_sqlite_files(path);
+        Ok(db)
     }
 
     /// 内存库。测试用。
@@ -721,6 +723,7 @@ impl Db {
             // 也拿得到一份事务一致的镜像，正是备份要的语义。
             Some(path) => {
                 let c = Connection::open(path).sql()?;
+                c.busy_timeout(BUSY_TIMEOUT).sql()?;
                 c.execute("VACUUM INTO ?1", [target_str]).sql()?;
             }
             // 内存库没有第二条路：另开一条连接开出来的是另一个空库。测试才会走到这儿。
@@ -740,9 +743,16 @@ impl Db {
     /// 迁到当前版本，再从它灌 —— 用户的备份文件本身一个字节都不动。来自**更新**版本的
     /// 快照迁不下来，会在这一步被拒绝，而不是灌进半套认不出来的 schema。
     pub fn restore_from(&self, snapshot: &Path) -> Result<()> {
-        let staging = snapshot.with_extension("db.restoring");
+        let staging = snapshot.with_file_name(format!(
+            ".{}.{}.restoring",
+            snapshot
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("snapshot"),
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::copy(snapshot, &staging)?;
-        restrict(&staging, 0o600);
+        restrict_sqlite_files(&staging);
         let outcome = self.restore_from_staging(&staging);
         // 临时文件里有凭证，无论成败都清掉（连同 SQLite 可能留下的 -wal / -shm）。
         for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -756,6 +766,7 @@ impl Db {
     fn restore_from_staging(&self, staging: &Path) -> Result<()> {
         {
             let mut c = Connection::open(staging).sql()?;
+            c.busy_timeout(BUSY_TIMEOUT).sql()?;
             // 先认一下：一份从没经过我们迁移的文件（空库、别的软件的库）user_version 是 0。
             // 不认的话，迁移会在它上面白手起家建出一套空表，然后把用户的数据「还原」成空。
             let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).sql()?;
@@ -803,8 +814,11 @@ fn copy_tables_from_src(conn: &mut Connection) -> Result<()> {
     };
 
     let tx = conn.transaction().sql()?;
-    // 表之间有外键（游乐场三层级联）。灌的顺序不按依赖排，把检查推迟到提交那一刻。
+    // 表之间有外键（游乐场三层级联）。必须两阶段执行：
+    // Pass 1 先清空全部目标表，避免在已灌入子表后再 DELETE 父表触发 ON DELETE CASCADE 误清数据；
+    // Pass 2 再从 src 灌入全部表，外键一致性由 defer_foreign_keys 推迟到 commit 统一校验。
     tx.pragma_update(None, "defer_foreign_keys", true).sql()?;
+    let mut plan: Vec<(&str, String)> = Vec::new();
     for table in tables
         .iter()
         .filter(|t| !MACHINE_BOUND_TABLES.contains(&t.as_str()))
@@ -821,8 +835,13 @@ fn copy_tables_from_src(conn: &mut Connection) -> Result<()> {
             .map(|c| format!("\"{c}\""))
             .collect::<Vec<_>>()
             .join(", ");
+        plan.push((table.as_str(), list));
+    }
+    for (table, _) in &plan {
         tx.execute(&format!("DELETE FROM main.\"{table}\""), [])
             .sql()?;
+    }
+    for (table, list) in &plan {
         tx.execute(
             &format!("INSERT INTO main.\"{table}\" ({list}) SELECT {list} FROM src.\"{table}\""),
             [],
@@ -830,6 +849,17 @@ fn copy_tables_from_src(conn: &mut Connection) -> Result<()> {
         .sql()?;
     }
     tx.commit().sql()
+}
+
+fn restrict_sqlite_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(suffix);
+        let candidate = PathBuf::from(os);
+        if candidate.exists() {
+            restrict(&candidate, 0o600);
+        }
+    }
 }
 
 fn utf8_path(path: &Path) -> Result<&str> {

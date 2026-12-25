@@ -33,7 +33,7 @@ impl SignatureLedger {
         self.remember_with_family(session, turn, signature, None);
     }
 
-    fn remember_with_family(
+    pub fn remember_with_family(
         &self,
         session: &str,
         turn: usize,
@@ -109,7 +109,12 @@ impl SignatureLedger {
         let claude = is_claude_model(model);
         let mut turn = 0usize;
         for message in contents.iter_mut() {
-            if message.role.as_deref() != Some("model") {
+            if message.role.as_deref() != Some("model")
+                || message
+                    .parts
+                    .iter()
+                    .any(|part| part.function_response.is_some())
+            {
                 continue;
             }
             if let Some(existing) = current_signature(message) {
@@ -156,7 +161,12 @@ pub fn signature_for_client(model: &str, signature: &str) -> String {
 /// 每一轮模型回复只留一处签名，并且落在上游会检查的那个 part 上。
 pub fn seal_model_turns(model: &str, contents: &mut [ContentMessage]) {
     for message in contents {
-        if message.role.as_deref() == Some("model") {
+        if message.role.as_deref() == Some("model")
+            && !message
+                .parts
+                .iter()
+                .any(|part| part.function_response.is_some())
+        {
             seal_model_turn(model, &mut message.parts);
         }
     }

@@ -1420,6 +1420,7 @@ function CursorAccounts({ onGo }: { onGo: (r: Route) => void }) {
               total={lookup.length}
               found={lookupResult.found.length}
               shown={shown.length}
+              refreshable={shown.filter((a) => canQueryUsage(a)).length}
               archived={lookupResult.archived.length}
               missing={lookupResult.missing}
               missingOpen={missingOpen}
@@ -1443,6 +1444,7 @@ function CursorAccounts({ onGo }: { onGo: (r: Route) => void }) {
             <SelectBar
               count={selected.size}
               total={shown.length}
+              refreshable={shown.filter((a) => selected.has(a.id) && canQueryUsage(a)).length}
               archived={archived}
               busy={archiving}
               previewOnly={previewOnly}
@@ -1553,9 +1555,16 @@ function CursorAccounts({ onGo }: { onGo: (r: Route) => void }) {
                 }
                 actions={
                   selecting ? (
-                    <span className={`acct-pick${picked ? " is-on" : ""}`} aria-hidden>
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={picked}
+                      aria-label={picked ? `取消选择 ${shownEmail(a.email, masked)}` : `选择 ${shownEmail(a.email, masked)}`}
+                      className={`acct-pick${picked ? " is-on" : ""}`}
+                      onClick={() => toggleSelect(a.id)}
+                    >
                       {picked ? <Icon name="check" size={11} /> : null}
-                    </span>
+                    </button>
                   ) : canQueryUsage(a) ? (
                     // 一屏几十张卡就是几十枚这个键。做成实键，卡的右下角全是小方块；
                     // 它平时只是一个灰图标，停上去才显出边框。
@@ -1752,6 +1761,7 @@ function LookupBar({
   total,
   found,
   shown,
+  refreshable,
   archived,
   missing,
   missingOpen,
@@ -1767,6 +1777,7 @@ function LookupBar({
   found: number;
   /** 找到之后又被筛子筛剩的数：和 found 不一样时提醒一句。 */
   shown: number;
+  refreshable: number;
   archived: number;
   missing: string[];
   missingOpen: boolean;
@@ -1819,7 +1830,7 @@ function LookupBar({
           </button>
         ) : null}
         {shown > 0 ? (
-          <button type="button" className="ti-key is-sm" disabled={busy} onClick={onRefresh}>
+          <button type="button" className="ti-key is-sm" disabled={busy || refreshable === 0} onClick={onRefresh}>
             <Icon name="refresh" size={13} className={busy ? "is-spinning" : undefined} />
             刷新用量
           </button>
@@ -1864,6 +1875,7 @@ function LookupBar({
 function SelectBar({
   count,
   total,
+  refreshable,
   archived,
   busy,
   previewOnly,
@@ -1878,6 +1890,7 @@ function SelectBar({
 }: {
   count: number;
   total: number;
+  refreshable: number;
   archived: boolean;
   busy: boolean;
   previewOnly: boolean;
@@ -1890,13 +1903,14 @@ function SelectBar({
   onProvision: () => void;
   onExit: () => void;
 }) {
+  const allSelected = total > 0 && count === total;
   return (
     <div className="selbar" role="toolbar" aria-label="批量操作">
       <span className="selbar-n">
         已选 <b className="num">{count}</b> / {total}
       </span>
-      <button type="button" className="ti-key is-sm is-quiet" onClick={count === total ? onNone : onAll}>
-        {count === total ? "清空" : "全选"}
+      <button type="button" className="ti-key is-sm is-quiet" disabled={total === 0} onClick={allSelected ? onNone : onAll}>
+        {allSelected ? "清空" : "全选"}
       </button>
       {/* 挑一批出来截图时，把没选中的收起来。只改显示，选中集和上面那个 x / y 都不动。 */}
       <button
@@ -1938,7 +1952,7 @@ function SelectBar({
         配置…
       </button>
 
-      <button type="button" className="ti-key is-sm" disabled={count === 0 || busy} onClick={onRefresh}>
+      <button type="button" className="ti-key is-sm" disabled={count === 0 || refreshable === 0 || busy} onClick={onRefresh}>
         <Icon name="refresh" size={13} />
         刷新用量
       </button>

@@ -656,6 +656,7 @@ impl Inflate {
             }
             Self::Brotli(dec) => {
                 dec.write_all(data).map_err(|err| err.to_string())?;
+                dec.flush().map_err(|err| err.to_string())?;
                 out.extend(dec.get_mut().drain(..));
             }
             Self::Zstd(dec) => {

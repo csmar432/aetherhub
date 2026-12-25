@@ -104,27 +104,6 @@ impl fmt::Debug for RaccoonCredentials {
     }
 }
 
-#[derive(Deserialize)]
-struct RawRaccoonJson {
-    #[serde(alias = "accessToken", alias = "token")]
-    access_token: Option<String>,
-    #[serde(alias = "refreshToken")]
-    refresh_token: Option<String>,
-    #[serde(alias = "expiresAt")]
-    expires_at: Option<Value>,
-    #[serde(alias = "officeIdentity", alias = "org_code", alias = "orgCode")]
-    office_identity: Option<String>,
-    #[serde(
-        alias = "deviceId",
-        alias = "client_device_id",
-        alias = "trusted_device_id"
-    )]
-    device_id: Option<String>,
-    #[serde(alias = "userId", alias = "uid")]
-    user_id: Option<Value>,
-    data: Option<Box<RawRaccoonJson>>,
-}
-
 fn value_as_non_empty_id(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => {
@@ -134,6 +113,36 @@ fn value_as_non_empty_id(v: &Value) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+fn value_str_any(obj: &Value, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn value_id_any(obj: &Value, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(val) = obj.get(k).and_then(value_as_non_empty_id) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn value_ts_any(obj: &Value, keys: &[&str]) -> Option<i64> {
+    for &k in keys {
+        if let Some(ts) = obj.get(k).and_then(parse_timestamp_ms) {
+            return Some(ts);
+        }
+    }
+    None
 }
 
 fn normalize_office_identity(raw: Option<&str>) -> Option<String> {
@@ -149,55 +158,71 @@ impl RaccoonCredentials {
     pub fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
         if trimmed.starts_with('{') {
-            if let Ok(parsed) = serde_json::from_str::<RawRaccoonJson>(trimmed) {
-                let inner = parsed.data.as_deref();
-                let access = parsed
-                    .access_token
-                    .or_else(|| inner.and_then(|d| d.access_token.clone()))
-                    .map(|s| strip_bearer(&s))
-                    .unwrap_or_default();
-                let refresh = parsed
-                    .refresh_token
-                    .or_else(|| inner.and_then(|d| d.refresh_token.clone()))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let expires_at = parsed
-                    .expires_at
-                    .as_ref()
-                    .and_then(parse_timestamp_ms)
-                    .or_else(|| {
-                        inner
-                            .and_then(|d| d.expires_at.as_ref())
-                            .and_then(parse_timestamp_ms)
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if v.is_object() {
+                    let inner = v.get("data").filter(|d| d.is_object());
+                    let access = value_str_any(&v, &["access_token", "accessToken", "token"])
+                        .or_else(|| {
+                            inner.and_then(|d| {
+                                value_str_any(d, &["access_token", "accessToken", "token"])
+                            })
+                        })
+                        .map(|s| strip_bearer(&s))
+                        .unwrap_or_default();
+                    let refresh =
+                        value_str_any(&v, &["refresh_token", "refreshToken"]).or_else(|| {
+                            inner.and_then(|d| value_str_any(d, &["refresh_token", "refreshToken"]))
+                        });
+                    let expires_at = value_ts_any(&v, &["expires_at", "expiresAt"]).or_else(|| {
+                        inner.and_then(|d| value_ts_any(d, &["expires_at", "expiresAt"]))
                     });
-                let office_identity = normalize_office_identity(
-                    parsed
-                        .office_identity
-                        .as_deref()
-                        .or_else(|| inner.and_then(|d| d.office_identity.as_deref())),
-                );
-                let device_id = parsed
-                    .device_id
-                    .or_else(|| inner.and_then(|d| d.device_id.clone()))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let user_id = parsed
-                    .user_id
-                    .as_ref()
-                    .and_then(value_as_non_empty_id)
+                    let office_raw = value_str_any(
+                        &v,
+                        &["office_identity", "officeIdentity", "org_code", "orgCode"],
+                    )
                     .or_else(|| {
-                        inner
-                            .and_then(|d| d.user_id.as_ref())
-                            .and_then(value_as_non_empty_id)
+                        inner.and_then(|d| {
+                            value_str_any(
+                                d,
+                                &["office_identity", "officeIdentity", "org_code", "orgCode"],
+                            )
+                        })
                     });
-                return Self {
-                    access_token: access,
-                    refresh_token: refresh,
-                    expires_at,
-                    office_identity,
-                    device_id,
-                    user_id,
-                };
+                    let office_identity = normalize_office_identity(office_raw.as_deref());
+                    let device_id = value_id_any(
+                        &v,
+                        &[
+                            "device_id",
+                            "deviceId",
+                            "client_device_id",
+                            "trusted_device_id",
+                        ],
+                    )
+                    .or_else(|| {
+                        inner.and_then(|d| {
+                            value_id_any(
+                                d,
+                                &[
+                                    "device_id",
+                                    "deviceId",
+                                    "client_device_id",
+                                    "trusted_device_id",
+                                ],
+                            )
+                        })
+                    });
+                    let user_id = value_id_any(&v, &["user_id", "userId", "uid"]).or_else(|| {
+                        inner.and_then(|d| value_id_any(d, &["user_id", "userId", "uid"]))
+                    });
+                    return Self {
+                        access_token: access,
+                        refresh_token: refresh,
+                        expires_at,
+                        office_identity,
+                        device_id,
+                        user_id,
+                    };
+                }
             }
         }
         Self {
@@ -372,7 +397,8 @@ pub async fn resolve_credentials(
     Ok(creds)
 }
 
-/// 强制驱逐缓存并在单飞锁下执行一次商汤小浣熊刷新，返回最新完整凭证（供 `wire.rs` 与模型探测收到 401 后自愈重试）。
+/// 在单飞锁下执行一次商汤小浣熊强制刷新（若锁内发现缓存或 SQLite 已有轮换后的新令牌则直接复用，
+/// 不再锁前驱逐缓存避免击穿单飞保护），返回最新完整凭证。
 pub async fn resolve_credentials_forced(
     http: &reqwest::Client,
     provider_key: &str,
@@ -380,7 +406,6 @@ pub async fn resolve_credentials_forced(
     provider_id: Option<&str>,
     secrets: Option<&dyn SecretStore>,
 ) -> std::result::Result<RaccoonCredentials, UpstreamError> {
-    invalidate_cached_token(provider_key);
     let (creds, _) = resolve_credentials_inner(
         http,
         provider_key,
@@ -476,7 +501,9 @@ fn parse_refresh_response_credentials(
         .or_else(|| data.get("officeIdentity"))
         .or_else(|| data.get("org_code"))
         .or_else(|| data.get("orgCode"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let new_office_identity = match raw_refresh_org {
         Some(org) => normalize_office_identity(Some(org)),
         None => normalize_office_identity(preserved_office_identity.as_deref()),
@@ -568,11 +595,13 @@ async fn resolve_credentials_inner(
         let map = token_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&cache_key) {
             if entry.matches_hash(&source_hash) {
-                if !force_refresh
+                let cache_fresh = !entry.creds.access_token.is_empty()
                     && !entry
                         .creds
-                        .needs_refresh_at_with_margin(now_after_lock, margin_secs)
-                {
+                        .needs_refresh_at_with_margin(now_after_lock, margin_secs);
+                let cache_replaces_failed =
+                    force_refresh && cache_fresh && entry.creds.access_token != parsed.access_token;
+                if (!force_refresh && cache_fresh) || cache_replaces_failed {
                     return Ok((entry.creds.clone(), false));
                 }
                 entry.creds.refresh_token.clone()
@@ -607,10 +636,11 @@ async fn resolve_credentials_inner(
             if latest.user_id.is_some() {
                 preserved_user_id = latest.user_id.clone();
             }
-            if !force_refresh
-                && !latest.access_token.is_empty()
-                && !latest.needs_refresh_at_with_margin(now_after_lock, margin_secs)
-            {
+            let latest_fresh = !latest.access_token.is_empty()
+                && !latest.needs_refresh_at_with_margin(now_after_lock, margin_secs);
+            let latest_replaces_failed =
+                force_refresh && latest_fresh && latest.access_token != parsed.access_token;
+            if (!force_refresh && latest_fresh) || latest_replaces_failed {
                 let mut map = token_cache().lock().unwrap_or_else(|e| e.into_inner());
                 map.insert(
                     cache_key.clone(),
@@ -636,6 +666,17 @@ async fn resolve_credentials_inner(
         .or_else(|| parsed.refresh_token.clone());
 
     let Some(rt) = current_rt.filter(|s| !s.trim().is_empty()) else {
+        if force_refresh {
+            if let Some(creds) = latest_creds.filter(|c| c.access_token != parsed.access_token) {
+                return Ok((creds, false));
+            }
+            invalidate_cached_token(&cache_key);
+            return Err(UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                format!("商汤小浣熊「{provider_key}」缺少 refresh_token，无法刷新失效令牌"),
+            ));
+        }
         if let Some(creds) = latest_creds {
             return Ok((creds, false));
         }
@@ -669,15 +710,20 @@ async fn resolve_credentials_inner(
     let body_text = resp.text().await.unwrap_or_default();
 
     if let Some(err) = classify_raccoon_error(provider_key, status, &body_text) {
+        if err.kind == UpstreamKind::Auth {
+            invalidate_cached_token(&cache_key);
+        }
         return Err(err);
     }
     if !(200..300).contains(&status) {
+        let kind = if matches!(status, 401 | 403) {
+            invalidate_cached_token(&cache_key);
+            UpstreamKind::Auth
+        } else {
+            UpstreamKind::Upstream
+        };
         return Err(UpstreamError::new(
-            if status == 401 {
-                UpstreamKind::Auth
-            } else {
-                UpstreamKind::Upstream
-            },
+            kind,
             status,
             format!("商汤小浣熊「{provider_key}」刷新令牌失败（HTTP {status}）"),
         ));
@@ -1204,9 +1250,15 @@ fn error_envelope_mentions_auth_verify_error(body: &str) -> bool {
 }
 
 fn mentions_raccoon_quota(text: &str) -> bool {
-    text.contains("积分不足")
-        || text.contains("余额不足")
-        || text.to_ascii_lowercase().contains("insufficient")
+    if text.contains("积分不足") || text.contains("余额不足") {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("insufficient")
+        && (lower.contains("quota")
+            || lower.contains("balance")
+            || lower.contains("credit")
+            || lower.contains("point"))
 }
 
 fn error_envelope_mentions_quota(body: &str) -> bool {
@@ -1289,19 +1341,6 @@ pub fn classify_raccoon_error(name: &str, status: u16, body: &str) -> Option<Ups
         ));
     }
 
-    if status == 402
-        || biz_code == Some(402)
-        || (allow_raw_scan && contains_numeric_code(body, "402"))
-        || error_envelope_mentions_quota(body)
-        || (allow_raw_scan && mentions_raccoon_quota(body))
-    {
-        return Some(UpstreamError::new(
-            UpstreamKind::Quota,
-            402,
-            format!("商汤小浣熊账号「{name}」积分或额度不足（HTTP 402），请领取积分或切换账号"),
-        ));
-    }
-
     if status == 401
         || biz_code == Some(200003)
         || (allow_raw_scan && contains_numeric_code(body, "200003"))
@@ -1312,6 +1351,19 @@ pub fn classify_raccoon_error(name: &str, status: u16, body: &str) -> Option<Ups
             UpstreamKind::Auth,
             401,
             format!("商汤小浣熊账号「{name}」认证失效（HTTP {status} / authorization_verify_error），请重新登录或同步凭证"),
+        ));
+    }
+
+    if status == 402
+        || biz_code == Some(402)
+        || (allow_raw_scan && contains_numeric_code(body, "402"))
+        || error_envelope_mentions_quota(body)
+        || (allow_raw_scan && mentions_raccoon_quota(body))
+    {
+        return Some(UpstreamError::new(
+            UpstreamKind::Quota,
+            402,
+            format!("商汤小浣熊账号「{name}」积分或额度不足（HTTP 402），请领取积分或切换账号"),
         ));
     }
 
@@ -1645,17 +1697,20 @@ pub async fn complete_loopback_oauth(
 ) -> Result<RaccoonCredentials> {
     let params = parse_query_params(callback_url);
     let expected = expected_state.trim();
-    if !expected.is_empty() {
-        let got_state = params
-            .get("state")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| AppError::unauthorized("商汤小浣熊授权回调缺少 state 参数，已拦截"))?;
-        if got_state != expected {
-            return Err(AppError::unauthorized(
-                "商汤小浣熊 OAuth 回调 state 不匹配，请重新发起登录",
-            ));
-        }
+    if expected.is_empty() {
+        return Err(AppError::unauthorized(
+            "商汤小浣熊 OAuth 缺少预期 state 参数，已拦截",
+        ));
+    }
+    let got_state = params
+        .get("state")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::unauthorized("商汤小浣熊授权回调缺少 state 参数，已拦截"))?;
+    if got_state != expected {
+        return Err(AppError::unauthorized(
+            "商汤小浣熊 OAuth 回调 state 不匹配，请重新发起登录",
+        ));
     }
     let code = params
         .get("authorization_code")
@@ -2803,5 +2858,49 @@ mod tests {
         assert!(!can_resync_local_raccoon(&local_prov, &other, &local));
         let no_sub = RaccoonCredentials::parse("opaque_token_without_jwt");
         assert!(can_resync_local_raccoon(&local_prov, &no_sub, &local));
+    }
+
+    #[tokio::test]
+    async fn raccoon_value_parse_empty_org_auth_precedence_and_empty_state_guard() {
+        // 1. 无 token 的合法 JSON（含非字符串字段）返回空 access_token，绝不把 JSON 原文当 Bearer
+        let empty = RaccoonCredentials::parse(r#"{"device_id":12345,"data":"ignored"}"#);
+        assert!(empty.access_token.is_empty());
+        assert_eq!(empty.device_id.as_deref(), Some("12345"));
+
+        // 2. 刷新响应返回空串 office_identity:"" 必须保留原企业身份
+        let resp_empty_org = json!({
+            "code": 0,
+            "data": { "access_token": "tok_new", "office_identity": "" }
+        });
+        let parsed = parse_refresh_response_credentials(
+            &resp_empty_org,
+            "rt_1".into(),
+            Some("org_keep".into()),
+            None,
+            None,
+            "raccoon:test",
+        )
+        .unwrap();
+        assert_eq!(parsed.office_identity.as_deref(), Some("org_keep"));
+
+        // 3. HTTP 401 含 insufficient_scope 必须判为 Auth 而非 Quota
+        let auth_err = classify_raccoon_error(
+            "raccoon-1",
+            401,
+            r#"{"error":"insufficient_scope","message":"insufficient permissions"}"#,
+        )
+        .unwrap();
+        assert_eq!(auth_err.kind, UpstreamKind::Auth);
+
+        // 4. expected_state 为空时必须拒绝 OAuth 回调
+        let err = complete_loopback_oauth(
+            "http://127.0.0.1:45678/auth/callback?authorization_code=abc&state=s1",
+            "",
+            None,
+            Some("http://127.0.0.1:1"),
+        )
+        .await
+        .expect_err("empty expected_state must be rejected");
+        assert!(err.to_string().contains("state"));
     }
 }

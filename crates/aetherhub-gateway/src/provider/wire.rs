@@ -363,8 +363,9 @@ async fn passthrough(
     let mut dec = SseDecoder::default();
     let mut resp = resp;
     let mut forwarded = false;
-    // 转发开始之后供应商才报的错已经原封写给客户端了，收尾只把它标成错误。
-    let mut failed_midway = false;
+    // 转发开始之后供应商才报的错：原帧可能已发给客户端，但收尾仍必须返回 Err(UpstreamError)，
+    // 让上层正确结算冷却/扣分并拒绝将失败流误记为成功或绑定会话粘性。
+    let mut failed_midway: Option<(UpstreamKind, u16, String)> = None;
     // 读到的开头几百字节：一个事件都没有时拿它说清楚对方回了什么。
     let mut head = Vec::new();
     loop {
@@ -404,7 +405,7 @@ async fn passthrough(
                 if !forwarded {
                     return Err(UpstreamError::new(kind, status, message));
                 }
-                failed_midway = true;
+                failed_midway.get_or_insert((kind, status, message));
             }
             forwarded = true;
             on_delta(Delta::Raw {
@@ -425,11 +426,10 @@ async fn passthrough(
         }
         return Err(not_a_reply(target, &head));
     }
-    let mut done = finish_with_tools(acc, target, &tools);
-    if failed_midway {
-        done.finish_reason = FinishReason::Error;
+    if let Some((kind, status, message)) = failed_midway {
+        return Err(UpstreamError::new(kind, status, message));
     }
-    Ok(done)
+    Ok(finish_with_tools(acc, target, &tools))
 }
 
 /// 2xx 的正文里认不出一个事件、也不是 JSON：按 502 交给上层，它会换一家重来。
@@ -643,10 +643,7 @@ async fn translate(
         return Err(not_a_reply(target, &head));
     }
     if let Some((kind, status, message)) = acc.error.take() {
-        if !acc.emitted() {
-            return Err(UpstreamError::new(kind, status, message));
-        }
-        acc.finish = FinishReason::Error;
+        return Err(UpstreamError::new(kind, status, message));
     }
     Ok(finish_with_tools(acc, target, &tools))
 }
@@ -973,16 +970,18 @@ async fn send_shared(
     let http = client_for(target);
     let mut retried_auth = false;
     let mut retried_codearts_benefit = false;
+    let mut last_sent_key: Option<String> = None;
     loop {
         let mut req = match target.format {
             ApiFormat::Workbuddy => {
                 let effective_key = if let (Some(pid), Some(sec)) =
                     (target.provider_id.as_deref(), target.secrets.as_deref())
                 {
+                    let seed_key = last_sent_key.as_deref().unwrap_or(&target.api_key);
                     if retried_auth {
                         match super::workbuddy::force_refresh_after_401(
                             pid,
-                            &target.api_key,
+                            seed_key,
                             &target.base_url,
                             sec,
                         )
@@ -990,21 +989,23 @@ async fn send_shared(
                         {
                             Ok(fresh) => fresh,
                             Err(err) => {
-                                tracing::warn!(
-                                    provider = %target.name,
-                                    %err,
-                                    "WorkBuddy 401 单次强刷失败，继续使用当前凭证"
-                                );
-                                target.api_key.clone()
+                                return Err(UpstreamError::new(
+                                    UpstreamKind::Auth,
+                                    401,
+                                    format!(
+                                        "WorkBuddy 账号「{}」401 后单次强刷失败：{err}",
+                                        target.name
+                                    ),
+                                ));
                             }
                         }
-                    } else if super::workbuddy::is_token_expired(&target.api_key, 120)
-                        && super::workbuddy::WorkBuddyCredentials::parse(&target.api_key)
+                    } else if super::workbuddy::is_token_expired(seed_key, 120)
+                        && super::workbuddy::WorkBuddyCredentials::parse(seed_key)
                             .has_refresh_token()
                     {
                         match super::workbuddy::refresh_if_due(
                             pid,
-                            &target.api_key,
+                            seed_key,
                             &target.base_url,
                             sec,
                             120,
@@ -1012,22 +1013,23 @@ async fn send_shared(
                         .await
                         {
                             Ok(Some(fresh)) => fresh,
-                            Ok(None) => target.api_key.clone(),
+                            Ok(None) => seed_key.to_string(),
                             Err(err) => {
                                 tracing::warn!(
                                     provider = %target.name,
                                     %err,
                                     "WorkBuddy 临期刷新失败，继续使用当前凭证"
                                 );
-                                target.api_key.clone()
+                                seed_key.to_string()
                             }
                         }
                     } else {
-                        target.api_key.clone()
+                        seed_key.to_string()
                     }
                 } else {
                     target.api_key.clone()
                 };
+                last_sent_key = Some(effective_key.clone());
                 let mut r = http.post(url).json(body);
                 let wb_headers = super::workbuddy::build_headers_for_scope_with_conv(
                     &target.base_url,
@@ -1048,12 +1050,13 @@ async fn send_shared(
                 r
             }
             ApiFormat::Codearts => {
+                let seed_key = last_sent_key.as_deref().unwrap_or(&target.api_key);
                 let effective_key = if let (Some(pid), Some(sec)) =
                     (target.provider_id.as_deref(), target.secrets.as_deref())
                 {
                     match super::codearts::refresh_if_due(
                         pid,
-                        &target.api_key,
+                        seed_key,
                         &target.base_url,
                         sec,
                         300,
@@ -1062,20 +1065,43 @@ async fn send_shared(
                     .await
                     {
                         Ok(Some(fresh)) => fresh,
-                        Ok(None) => target.api_key.clone(),
+                        Ok(None) => {
+                            if retried_auth {
+                                return Err(UpstreamError::new(
+                                    UpstreamKind::Auth,
+                                    401,
+                                    format!(
+                                        "CodeArts 账号「{}」鉴权失败后无法刷新凭证",
+                                        target.name
+                                    ),
+                                ));
+                            }
+                            seed_key.to_string()
+                        }
                         Err(err) => {
+                            if retried_auth {
+                                return Err(UpstreamError::new(
+                                    UpstreamKind::Auth,
+                                    401,
+                                    format!(
+                                        "CodeArts 账号「{}」鉴权失败后强刷凭证失败：{err}",
+                                        target.name
+                                    ),
+                                ));
+                            }
                             tracing::warn!(
                                 provider = %target.name,
                                 forced = retried_auth,
                                 %err,
                                 "CodeArts 凭证刷新失败，继续使用当前凭证"
                             );
-                            target.api_key.clone()
+                            seed_key.to_string()
                         }
                     }
                 } else {
-                    target.api_key.clone()
+                    seed_key.to_string()
                 };
+                last_sent_key = Some(effective_key.clone());
                 let bytes = serde_json::to_vec(body).map_err(|e| {
                     UpstreamError::new(UpstreamKind::Upstream, 502, format!("请求体编码失败：{e}"))
                 })?;
@@ -1182,11 +1208,12 @@ async fn send_shared(
             }
             ApiFormat::Raccoon => {
                 let cache_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
+                let seed_key = last_sent_key.as_deref().unwrap_or(&target.api_key);
                 let creds = if retried_auth {
                     super::raccoon::resolve_credentials_forced(
                         &http,
                         cache_key,
-                        &target.api_key,
+                        seed_key,
                         target.provider_id.as_deref(),
                         target.secrets.as_deref(),
                     )
@@ -1195,12 +1222,13 @@ async fn send_shared(
                     super::raccoon::resolve_credentials(
                         &http,
                         cache_key,
-                        &target.api_key,
+                        seed_key,
                         target.provider_id.as_deref(),
                         target.secrets.as_deref(),
                     )
                     .await?
                 };
+                last_sent_key = Some(creds.to_stored_json());
                 let mut r = http.post(url).json(body);
                 for (k, v) in super::raccoon::build_headers(&creds) {
                     r = r.header(k, v);
@@ -1210,13 +1238,15 @@ async fn send_shared(
             ApiFormat::Kimicode => {
                 let cache_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
                 let (access, device_id) = if retried_auth {
-                    super::kimicode::resolve_access_token_forced(
+                    let failed_access = last_sent_key.as_deref().unwrap_or("");
+                    super::kimicode::resolve_access_token_after_401(
                         &http,
                         &target.base_url,
                         cache_key,
                         &target.api_key,
                         target.provider_id.as_deref(),
                         target.secrets.as_deref(),
+                        failed_access,
                     )
                     .await?
                 } else {
@@ -1230,6 +1260,7 @@ async fn send_shared(
                     )
                     .await?
                 };
+                last_sent_key = Some(access.clone());
                 let mut r = http.post(url).json(body);
                 for (k, v) in headers {
                     if !k.eq_ignore_ascii_case("authorization")
@@ -1344,12 +1375,10 @@ async fn send_shared(
                 .is_none_or(|e| e.kind == UpstreamKind::Auth);
             if is_auth {
                 retried_auth = true;
-                let cache_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
-                super::raccoon::invalidate_cached_token(cache_key);
                 tracing::info!(
                     provider = %target.name,
                     status,
-                    "商汤小浣熊返回 HTTP 403 鉴权错误，已驱逐缓存并触发 1 次强刷自愈重试"
+                    "商汤小浣熊返回 HTTP 403 鉴权错误，触发 1 次单飞强刷自愈重试"
                 );
                 continue;
             }
@@ -1362,30 +1391,50 @@ async fn send_shared(
         if !retried_auth && status == 401 {
             let can_retry_auth = match target.format {
                 ApiFormat::Workbuddy => {
-                    target.provider_id.is_some()
-                        && target.secrets.is_some()
-                        && super::workbuddy::WorkBuddyCredentials::parse(&target.api_key)
-                            .has_refresh_token()
+                    if let (Some(pid), Some(sec)) =
+                        (target.provider_id.as_deref(), target.secrets.as_deref())
+                    {
+                        let latest_raw = key_providers::load_key(sec, pid)
+                            .ok()
+                            .map(|s| s.expose().to_string());
+                        let check_raw = latest_raw
+                            .as_deref()
+                            .or(last_sent_key.as_deref())
+                            .unwrap_or(&target.api_key);
+                        super::workbuddy::WorkBuddyCredentials::parse(check_raw).has_refresh_token()
+                            || latest_raw.as_deref().is_some_and(|lr| {
+                                let latest_at =
+                                    super::workbuddy::WorkBuddyCredentials::parse(lr).access_token;
+                                let sent_at = super::workbuddy::WorkBuddyCredentials::parse(
+                                    last_sent_key.as_deref().unwrap_or(&target.api_key),
+                                )
+                                .access_token;
+                                !latest_at.trim().is_empty() && latest_at != sent_at
+                            })
+                    } else {
+                        false
+                    }
                 }
                 ApiFormat::Raccoon => can_retry_raccoon,
-                ApiFormat::Kimicode => super::kimicode::KimiCodeCredentials::parse(&target.api_key)
-                    .refresh_token
-                    .is_some(),
+                ApiFormat::Kimicode => {
+                    super::kimicode::KimiCodeCredentials::parse(&target.api_key)
+                        .refresh_token
+                        .is_some()
+                        || (target
+                            .provider_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                            && target.secrets.is_some())
+                }
                 _ => false,
             };
             if can_retry_auth {
                 retried_auth = true;
-                let cache_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
-                match target.format {
-                    ApiFormat::Raccoon => super::raccoon::invalidate_cached_token(cache_key),
-                    ApiFormat::Kimicode => super::kimicode::invalidate_cached_token(cache_key),
-                    _ => {}
-                }
                 tracing::info!(
                     provider = %target.name,
                     format = ?target.format,
                     status,
-                    "上游返回鉴权错误状态码，已驱逐缓存并触发 1 次强刷自愈重试"
+                    "上游返回鉴权错误状态码，触发 1 次单飞强刷自愈重试"
                 );
                 continue;
             }
@@ -1505,11 +1554,9 @@ async fn send_shared(
                     }
                     if is_auth_err {
                         retried_auth = true;
-                        let cache_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
-                        super::raccoon::invalidate_cached_token(cache_key);
                         tracing::info!(
                             provider = %target.name,
-                            "商汤小浣熊返回 HTTP 200 鉴权业务码（200003 等），已驱逐缓存并触发 1 次强刷自愈重试"
+                            "商汤小浣熊返回 HTTP 200 鉴权业务码（200003 等），触发 1 次单飞强刷自愈重试"
                         );
                         continue;
                     }
@@ -1962,13 +2009,12 @@ fn encode_doubao(target: &Target, request: &ChatRequest) -> Value {
         &turns,
         super::doubao::DEFAULT_DOUBAO_MAX_PROMPT_BYTES,
     );
-    let scope = doubao_conv_scope(target);
-    let model_key = super::doubao::resolve_model_key(&target.upstream_model);
-    let cached_conv = super::doubao::cached_conversation_id(scope, &model_key);
+    // 每轮请求已通过 format_prompt_for_doubao 携带完整上下文，显式传 None 开启无状态独立会话，
+    // 防止不同客户端/会话复用同一账号的共享 conversation_id 导致跨会话上下文串扰。
     super::doubao::encode_chat_body_with_options(
         &target.upstream_model,
         &prompt,
-        cached_conv.as_deref(),
+        None,
         request.requested_reasoning_effort(),
         request.is_thinking_disabled(),
     )
@@ -4140,5 +4186,30 @@ mod tests {
             err_acc.doubao_error.as_ref().and_then(|(c, _)| *c),
             Some(710020202)
         );
+    }
+
+    #[test]
+    fn encode_doubao_keeps_conversation_id_stateless_even_when_cached() {
+        let scope = "doubao:test_stateless_conv";
+        let model_key = super::super::doubao::resolve_model_key("doubao-seed-2.0-pro");
+        super::super::doubao::record_conversation_id(scope, &model_key, "conv_stale_shared_1");
+        let mut db_t = target(ApiFormat::Doubao, "https://www.doubao.com");
+        db_t.scope_key = Some(scope.into());
+        db_t.upstream_model = "doubao-seed-2.0-pro".into();
+        let req = ChatRequest {
+            model: "doubao-seed-2.0-pro".into(),
+            messages: vec![Message::text(Role::User, "hello")],
+            ..ChatRequest::default()
+        };
+        let body = encode_doubao(&db_t, &req);
+        let conv = body
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            conv != "conv_stale_shared_1",
+            "encode_doubao must not reuse shared cached conversation_id: {body}"
+        );
+        super::super::doubao::clear_conversation_id(scope, &model_key);
     }
 }

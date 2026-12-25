@@ -589,12 +589,7 @@ async fn resolve_access_token_inner(
                 && !latest.needs_refresh_at_with_margin(now_after_lock, margin_secs);
             let latest_replaces_failed = force_refresh
                 && latest_not_expired
-                && match failed_access_token {
-                    Some(failed) => latest.access_token.as_str() != failed,
-                    None => {
-                        latest_hash != source_hash && latest.access_token != parsed.access_token
-                    }
-                };
+                && failed_access_token.is_some_and(|failed| latest.access_token.as_str() != failed);
             if (!force_refresh && latest_not_expired) || latest_replaces_failed {
                 let mut map = token_cache().lock().unwrap_or_else(|e| e.into_inner());
                 map.insert(
@@ -637,7 +632,7 @@ async fn resolve_access_token_inner(
         if force_refresh {
             if let Some(acc) = latest_access.filter(|a| {
                 !sqlite_same_as_failed
-                    && failed_access_token.is_none_or(|failed| a.as_str() != failed)
+                    && failed_access_token.is_some_and(|failed| a.as_str() != failed)
                     && a != &parsed.access_token
             }) {
                 return Ok((acc, device_id, false));
@@ -662,13 +657,21 @@ async fn resolve_access_token_inner(
         ));
     };
 
-    let effective_base = if !base_url.trim().is_empty() {
-        base_url
-    } else {
-        effective_parsed_base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_BASE_URL)
-    };
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    let effective_base =
+        if !trimmed_base.is_empty() && !trimmed_base.eq_ignore_ascii_case(DEFAULT_BASE_URL) {
+            trimmed_base
+        } else {
+            effective_parsed_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if trimmed_base.is_empty() {
+                    DEFAULT_BASE_URL
+                } else {
+                    trimmed_base
+                })
+        };
     let oauth_host = oauth_host_for_base_url(effective_base);
     let token_url = format!("{oauth_host}/api/oauth/token");
 
@@ -698,6 +701,9 @@ async fn resolve_access_token_inner(
     let body_text = resp.text().await.unwrap_or_default();
 
     if let Some(err) = classify_kimicode_error(provider_key, status, &body_text) {
+        if err.kind == UpstreamKind::Auth {
+            invalidate_cached_token(&account_key);
+        }
         return Err(err);
     }
     if !(200..300).contains(&status) {
@@ -1937,7 +1943,23 @@ fn save_device_oauth_provider(
     let (matched_provider, name) = match account_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => {
             if let Some(same) = key_providers::find_by_name(db, custom).map_err(|e| e.message)? {
-                if same.api_format == ApiFormat::Kimicode {
+                let same_conflicts = if same.api_format != ApiFormat::Kimicode {
+                    true
+                } else {
+                    let stored_id = secrets
+                        .get(&aetherhub_store::keys::key_provider_secret(&same.id))
+                        .ok()
+                        .flatten()
+                        .and_then(|s| extract_account_identity(s.expose()));
+                    match (incoming_id.as_deref(), stored_id.as_deref()) {
+                        (Some(inc), Some(stored)) => {
+                            !stored.trim().eq_ignore_ascii_case(inc.trim())
+                        }
+                        (None, Some(_)) => true,
+                        _ => false,
+                    }
+                };
+                if !same_conflicts {
                     (Some(same), custom.to_string())
                 } else {
                     let all_names: Vec<String> = existing.iter().map(|p| p.name.clone()).collect();
@@ -2231,13 +2253,25 @@ fn normalize_domain_or_base_url(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return trimmed.to_string();
+    let has_scheme = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    let candidate = if has_scheme {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    if let Ok(url) = reqwest::Url::parse(&candidate) {
+        if let Some(host) = url.host_str() {
+            let host_lower = host.to_ascii_lowercase();
+            if host_lower == "kimi.ai" || host_lower.ends_with(".kimi.ai") {
+                return INTL_BASE_URL.to_string();
+            }
+            if host_lower == "kimi.com" || host_lower.ends_with(".kimi.com") {
+                return DEFAULT_BASE_URL.to_string();
+            }
+        }
     }
-    if trimmed.to_ascii_lowercase().contains("kimi.ai") {
-        INTL_BASE_URL.to_string()
-    } else if trimmed.to_ascii_lowercase().contains("kimi.com") {
-        DEFAULT_BASE_URL.to_string()
+    if has_scheme {
+        trimmed.to_string()
     } else {
         format!("https://{trimmed}")
     }
@@ -3040,5 +3074,56 @@ mod tests {
         .expect_err("bare token forced refresh without RT must return 401");
         assert_eq!(err_bare.kind, UpstreamKind::Auth);
         assert_eq!(err_bare.status, 401);
+    }
+
+    #[tokio::test]
+    async fn kimicode_normalizes_domains_and_blocks_cross_identity_name_overwrite() {
+        assert_eq!(
+            normalize_domain_or_base_url("https://kimi.ai"),
+            INTL_BASE_URL
+        );
+        assert_eq!(
+            normalize_domain_or_base_url("https://www.kimi.com/"),
+            DEFAULT_BASE_URL
+        );
+        assert_eq!(
+            normalize_domain_or_base_url("https://kimi.ai.evil.example/v1"),
+            "https://kimi.ai.evil.example/v1"
+        );
+
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db.clone());
+        let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
+        let jwt_a = format!(
+            "{hdr}.{}.sig",
+            URL_SAFE_NO_PAD.encode(r#"{"sub":"acct_a","exp":4102444800}"#)
+        );
+        let jwt_b = format!(
+            "{hdr}.{}.sig",
+            URL_SAFE_NO_PAD.encode(r#"{"sub":"acct_b","exp":4102444800}"#)
+        );
+        let a = save_device_oauth_provider(
+            &db,
+            &secrets,
+            &KimiCodeCredentials::parse(&jwt_a),
+            DEFAULT_BASE_URL,
+            "https://www.kimi.com/code",
+            Some("TeamKimi"),
+        )
+        .unwrap();
+        let b = save_device_oauth_provider(
+            &db,
+            &secrets,
+            &KimiCodeCredentials::parse(&jwt_b),
+            DEFAULT_BASE_URL,
+            "https://www.kimi.com/code",
+            Some("TeamKimi"),
+        )
+        .unwrap();
+        assert_ne!(
+            a.id, b.id,
+            "different identity must not overwrite existing provider"
+        );
+        assert_eq!(b.name, "TeamKimi-2");
     }
 }

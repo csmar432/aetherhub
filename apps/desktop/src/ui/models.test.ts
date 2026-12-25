@@ -8,6 +8,8 @@ import {
   modalityRail,
   sourceModels,
   sourceRail,
+  VENDOR_ORDER,
+  vendorLabel,
   vendorRail,
   type SourceInput,
 } from "./models";
@@ -161,5 +163,31 @@ describe("formatModelName and ordering", () => {
       "kiro-claude-sonnet-4.5",
       "kiro-claude-haiku-4.5",
     ]);
+  });
+
+  it("folds thinking & reasoning effort tiers (low/medium/high/xhigh/thinking) into one card while preserving product names", () => {
+    const list: LocalModel[] = [
+      local({ id: "antigravity/claude-opus-5-5-high", vendor: "antigravity" }),
+      local({ id: "antigravity/claude-opus-5-5-low", vendor: "antigravity" }),
+      local({ id: "antigravity/claude-opus-5-5-medium", vendor: "antigravity" }),
+      local({ id: "antigravity/claude-opus-5-5-thinking", vendor: "antigravity" }),
+      local({ id: "antigravity/gemini-4-neon-xhigh", vendor: "antigravity" }),
+      local({ id: "antigravity/gemini-4-neon-low", vendor: "antigravity" }),
+      local({ id: "doubao/qwen4-max", vendor: "doubao" }),
+    ];
+    const groups = groupLocal(list);
+    expect(groups).toHaveLength(3);
+    const opus = groups.find((g) => g.series === "antigravity/claude-opus-5-5")!;
+    expect(opus.title).toBe("antigravity/claude-opus-5-5");
+    expect(opus.variants.map((v) => v.variant)).toEqual(["low", "medium", "high", "thinking"]);
+    const neon = groups.find((g) => g.series === "antigravity/gemini-4-neon")!;
+    expect(neon.variants.map((v) => v.variant)).toEqual(["low", "xhigh"]);
+    const qwen = groups.find((g) => g.title === "doubao/qwen4-max")!;
+    expect(qwen.variants).toHaveLength(1);
+  });
+
+  it("includes grokbot in vendor order and maps its display label", () => {
+    expect(VENDOR_ORDER).toContain("grokbot");
+    expect(vendorLabel("grokbot")).toBe("Cursor (Grok Bot)");
   });
 });

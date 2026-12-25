@@ -8,6 +8,28 @@
 
 ## [未发布]
 
+## [0.12.2] — 2026-12-25
+
+### 新增与体验升级
+
+- **旧版本升级提醒全链路增强**：
+  - 启动检测 + 每 6 小时后台巡检，在顶部清晰展示 `v当前版本 → v最新版本` 与真实 Release 更新说明；
+  - 后端 `app_check_latest_release` 按「网关代理 → 系统实时代理（macOS/Windows/环境变量）→ 直连」顺序探测 `release.json` / GitHub Releases API / `HEAD /releases/latest`，国内网络环境亦可稳定提示升级；
+  - 「设置 → 关于」手动检查更新在无签名 `latest.json` 时平滑回退到 GitHub Release，社区版/旧版不再误报更新器错误。
+- **恢复并强化 Grok Bot 客户端登录注入**：
+  - Cursor 顶栏新增独立「**Grok Bot 切号**」子页签，账号抽屉同步提供「**Grok Bot 客户端 → 登录这个号**」一键注入，支持客户端装态探测、识别当前登录号、反向导入及安全重启。
+- **模型广场重构（只留可联通来源 + 思考档位折叠 + Cursor 模型识别）**：
+  - 隐藏不可用/未就绪通道，只保留真正可联通的模型来源；
+  - 统一将同一主模型的 `-low` / `-medium` / `-high` / `-xhigh` / `-thinking` / `-tiered` 等推理思考档位折叠至同一张卡片，可点选档位复制与直接「试一下」，且不误拆 `qwen4-max` 等独立型号；
+  - 补齐 `Cursor (Grok Bot)` 通道快照输出，Cursor 账号池模型在模型广场正常识别与展示。
+
+### 32 路对抗式全栈安全与稳定性加固
+
+- **订阅与协议底层**：修复 Grok Bot `cursor-machine-id` 加密落盘、Codex WebSocket >16KiB 压缩截断、Antigravity/Kiro UTF-8 字节切片 panic、Antigravity 冷却时长解析、Kiro 无前缀 token 归位、ChatGPT/Claude/Qoder/ZCode 跨平台边界与代理隔离。
+- **10 大内置号池与网关路由**：消除豆包跨会话串聊、Kimi Code 401 并发旧票重放、Raccoon 刷新锁序竞争、CatPaw Cookie 大小写重复与 HTML/错误页污写、SSE 流中错误误判成功、WorkBuddy/CodeArts 跨平台 `#[cfg]` 告警与 `outbound.rs` 账号代理串漏。
+- **导入守卫、保活、存储与服务端**：消除跨平台同名导入误覆写（冲突自动去重命名）、损坏 JSON 拆行误导入、每日签到 WAF/HTML 假成功与账本并发丢写、WebView 关闭竞态与 Windows 临时目录清理、SQLite 表迁移外键顺序，以及 `aetherhub-server` Sub-Key 游乐场配额/ACL 与 Mesh 权限校验。
+- **CI / 发版与品牌一致**：修复跨平台 `clippy -D warnings` 与 manifest 告警、平滑升级 11 项安全传递依赖、优化 `ci.yml` / `release.yml` / `pages.yml`，全站 `site/` 与设置文案清零旧品牌残留。
+
 ## [0.12.1] — 2026-12-25
 
 ### 修复与安全加固（8 大内置号池全栈深度扫描）

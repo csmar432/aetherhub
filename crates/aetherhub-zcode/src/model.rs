@@ -4,7 +4,7 @@ use aetherhub_core::ZcodeAccountId;
 use serde::{Deserialize, Serialize};
 
 /// 服务商。同一套协议，两个域名、两套 biz API。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ZcodeProvider {
     Zai,
@@ -38,7 +38,7 @@ impl ZcodeProvider {
 ///
 /// 两档的请求体格式完全一样（都是 Anthropic Messages）——差别只在地址、认证头，
 /// 以及 start-plan 那两道反滥用门禁（每请求验证码 + 强制系统提示词）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ZcodePlan {
     /// 编码套餐：付费订阅，凭证是永久 API key，直连服务商域名，没有门禁。
@@ -64,7 +64,7 @@ impl ZcodePlan {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ZcodeStatus {
     Active,
@@ -138,6 +138,48 @@ pub fn compute_label(
         return family.to_string();
     }
     format!("zcode…{}", tail(account_ref, 6))
+}
+
+/// 区分 Z.AI 与智谱（BigModel）服务商的显示标签，避免同邮箱跨服务商在接力队中撞名。
+pub fn compute_label_for_provider(
+    provider: ZcodeProvider,
+    email: Option<&str>,
+    family: Option<&str>,
+    plan: ZcodePlan,
+    account_ref: &str,
+) -> String {
+    let base = compute_label(email, family, plan, account_ref);
+    if provider == ZcodeProvider::Bigmodel {
+        let lower = base.to_ascii_lowercase();
+        if !lower.contains("bigmodel") && !base.contains("智谱") {
+            return format!("{base} · 智谱");
+        }
+    }
+    base
+}
+
+/// 为账号列表分配无冲突的唯一显示标签（同一邮箱/套餐族有多条记录时追加 `account_ref` 尾码或 `id`）。
+pub(crate) fn assign_labels(rows: &mut [ZcodeAccount]) {
+    let mut taken = std::collections::HashSet::new();
+    for a in rows.iter_mut() {
+        let own = compute_label_for_provider(
+            a.provider,
+            a.email.as_deref(),
+            a.family.as_deref(),
+            a.plan,
+            &a.account_ref,
+        );
+        let label = [
+            own.clone(),
+            format!("{own} · {}", tail(&a.account_ref, 6)),
+            format!("{own} · {}", a.id.as_str()),
+        ]
+        .into_iter()
+        .find(|candidate| !taken.contains(candidate))
+        .unwrap_or_else(|| format!("{own} · {}", a.id.as_str()));
+        taken.insert(label.clone());
+        a.label = label;
+    }
 }
 
 fn plan_short(plan: ZcodePlan) -> &'static str {

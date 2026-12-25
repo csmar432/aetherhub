@@ -45,15 +45,80 @@ pub fn set_raw(db: &Db, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// 读一个带类型的设置（可失败版本）：DB 错误或 JSON 损坏时返回 `Err`，
+/// 供事务读改写或需要 Fail-Closed 语义的安全配置读取使用。
+pub fn get_opt<T: DeserializeOwned>(db: &Db, key: &str) -> Result<Option<T>> {
+    match get_raw(db, key)? {
+        Some(raw) => serde_json::from_str(&raw).map(Some).map_err(|err| {
+            aetherhub_core::AppError::new(
+                aetherhub_core::ErrorCode::Database,
+                format!("设置项 {key} JSON 解析失败：{err}"),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn get_opt_tx<T: DeserializeOwned>(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+) -> Result<Option<T>> {
+    let raw: Option<String> = tx
+        .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+        .map(Some)
+        .or_else(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+        .map_err(|err| {
+            aetherhub_core::AppError::new(
+                aetherhub_core::ErrorCode::Database,
+                format!("读取设置项 {key} 失败：{err}"),
+            )
+        })?;
+    match raw {
+        Some(raw) => serde_json::from_str(&raw).map(Some).map_err(|err| {
+            aetherhub_core::AppError::new(
+                aetherhub_core::ErrorCode::Database,
+                format!("设置项 {key} JSON 解析失败：{err}"),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn set_tx<T: Serialize>(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    value: &T,
+) -> Result<()> {
+    let raw = serde_json::to_string(value)?;
+    tx.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![key, raw],
+    )
+    .map_err(|err| {
+        aetherhub_core::AppError::new(
+            aetherhub_core::ErrorCode::Database,
+            format!("写入设置项 {key} 失败：{err}"),
+        )
+    })?;
+    Ok(())
+}
+
 /// 读一个带类型的设置。**解析不了就返回默认值**而不是报错：一条设置坏掉不该让
 /// 整个界面打不开。
 pub fn get_or<T: DeserializeOwned>(db: &Db, key: &str, fallback: T) -> T {
-    match get_raw(db, key) {
-        Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_else(|err| {
-            tracing::warn!(key, %err, "设置项解析失败，回退到默认值");
+    match get_opt(db, key) {
+        Ok(Some(v)) => v,
+        Ok(None) => fallback,
+        Err(err) => {
+            tracing::warn!(key, %err, "设置项读取或解析失败，回退到默认值");
             fallback
-        }),
-        _ => fallback,
+        }
     }
 }
 

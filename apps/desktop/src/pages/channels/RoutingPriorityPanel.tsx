@@ -5,7 +5,7 @@
  * - 中部：模型搜索 + 分段筛子（`多源同名` / `全部模型` / `已自定义`）+ 单模型不限槽位「首选 → 替补链」；
  * - 底部折叠高级区：全局默认通道顺序（`channelOrder`）、通用模型别名映射（`modelAliases`）与可选全局强制模型（`forceModel`）。
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_ROUTING_POLICY } from "../../gateway/routingPolicy";
 import { errorText, gateway as gatewayApi } from "../../ipc/api";
 import type { ModelChannelOption, ModelRoutingRow, RoutingPolicy } from "../../ipc/types";
@@ -100,7 +100,7 @@ const ROUTING_PRESETS: Record<
 };
 
 function computePresetChannelOrder(
-  channels: ReadonlyArray<{ channelId: string }>,
+  channels: ReadonlyArray<{ channelId: string; platform?: string }>,
   presetId: Exclude<RoutingPresetId, "reset">,
 ): string[] {
   const rankMap = new Map<string, number>();
@@ -108,7 +108,10 @@ function computePresetChannelOrder(
   return channels
     .map((ch, idx) => ({
       channelId: ch.channelId,
-      rank: rankMap.get(ch.channelId.toLowerCase()) ?? Number.MAX_SAFE_INTEGER,
+      rank:
+        rankMap.get(ch.channelId.toLowerCase()) ??
+        (ch.platform ? rankMap.get(ch.platform.toLowerCase()) : undefined) ??
+        Number.MAX_SAFE_INTEGER,
       idx,
     }))
     .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
@@ -120,10 +123,11 @@ export function RoutingPriorityPanel({ reloadSignal = 0 }: { reloadSignal?: numb
   const [rows, setRows] = useState<ModelRoutingRow[]>([]);
   const [forceModelDraft, setForceModelDraft] = useState("");
   const [savedForceModel, setSavedForceModel] = useState("");
+  const savedForceModelRef = useRef("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [mode, setMode] = useState<FilterMode>("multi");
-  const [modeTouched, setModeTouched] = useState(false);
+  const modeTouchedRef = useRef(false);
   const [search, setSearch] = useState("");
   const [selectedModel, setSelectedModel] = useState<string>("");
 
@@ -143,12 +147,14 @@ export function RoutingPriorityPanel({ reloadSignal = 0 }: { reloadSignal?: numb
       setPolicy({ ...DEFAULT_ROUTING_POLICY, ...p });
       setRows(m);
       const fm = st?.settings.forceModel ?? "";
+      const prevSaved = savedForceModelRef.current;
+      savedForceModelRef.current = fm;
       setSavedForceModel(fm);
-      setForceModelDraft(fm);
+      setForceModelDraft((draft) => (draft === prevSaved ? fm : draft));
       setSelectedModel((prev) =>
         prev && m.some((r) => r.model === prev) ? prev : (m[0]?.model ?? ""),
       );
-      if (!modeTouched && m.length > 0 && !m.some((r) => r.multiSource)) {
+      if (!modeTouchedRef.current && m.length > 0 && !m.some((r) => r.multiSource)) {
         setMode("all");
       }
     } catch (e) {
@@ -156,7 +162,7 @@ export function RoutingPriorityPanel({ reloadSignal = 0 }: { reloadSignal?: numb
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [modeTouched]);
+  }, []);
 
   useEffect(() => {
     void load(false);
@@ -229,15 +235,20 @@ export function RoutingPriorityPanel({ reloadSignal = 0 }: { reloadSignal?: numb
 
   // 所有已出现通道（用于全局 channelOrder 排序）
   const knownChannels = useMemo(() => {
-    const map = new Map<string, { channelId: string; label: string; ready: boolean }>();
+    const map = new Map<string, { channelId: string; platform?: string; label: string; ready: boolean }>();
     for (const r of rows) {
       for (const c of r.channels) {
         if (!map.has(c.channelId)) {
-          map.set(c.channelId, { channelId: c.channelId, label: c.label, ready: c.ready });
+          map.set(c.channelId, {
+            channelId: c.channelId,
+            platform: c.platform,
+            label: c.label,
+            ready: c.ready,
+          });
         }
       }
     }
-    const ordered: Array<{ channelId: string; label: string; ready: boolean }> = [];
+    const ordered: Array<{ channelId: string; platform?: string; label: string; ready: boolean }> = [];
     for (const id of policy.channelOrder) {
       const hit = map.get(id);
       if (hit) {
@@ -314,6 +325,7 @@ export function RoutingPriorityPanel({ reloadSignal = 0 }: { reloadSignal?: numb
     setSaving(true);
     try {
       await gatewayApi.updateSettings({ forceModel: clean });
+      savedForceModelRef.current = clean;
       setSavedForceModel(clean);
       setForceModelDraft(clean);
       gatewayChanged();
@@ -471,7 +483,7 @@ export function RoutingPriorityPanel({ reloadSignal = 0 }: { reloadSignal?: numb
           label="筛选模型范围"
           value={mode}
           onChange={(next) => {
-            setModeTouched(true);
+            modeTouchedRef.current = true;
             setMode(next);
           }}
           items={[
@@ -525,7 +537,7 @@ export function RoutingPriorityPanel({ reloadSignal = 0 }: { reloadSignal?: numb
                 type="button"
                 className="btn btn-sm"
                 onClick={() => {
-                  setModeTouched(true);
+                  modeTouchedRef.current = true;
                   setMode("all");
                   setSearch("");
                 }}

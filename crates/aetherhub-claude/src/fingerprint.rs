@@ -717,8 +717,9 @@ fn inject_system(body: &mut Value) {
         .unwrap_or("")
         .to_ascii_lowercase();
     let fable = model.contains("fable");
-    let trimmed = original.trim().to_string();
-    let carry = !trimmed.is_empty() && trimmed != IDENTITY && !trimmed.contains(IDENTITY);
+    let cleaned = original.replace(IDENTITY, "");
+    let trimmed = cleaned.trim().to_string();
+    let carry = !trimmed.is_empty();
     if carry {
         let mut instruction = json!({
             "type": "text",

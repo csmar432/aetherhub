@@ -1875,7 +1875,7 @@ fn told_to_client(status: u16, e: &UpstreamError) -> (u16, String) {
 fn is_terminal_raw_event(event: &str, data: &str) -> bool {
     matches!(
         event,
-        "response.completed" | "response.failed" | "response.incomplete" | "message_stop"
+        "response.completed" | "response.failed" | "response.incomplete" | "message_stop" | "error"
     ) || data.trim() == "[DONE]"
 }
 
@@ -2002,7 +2002,15 @@ async fn relay(
                 }
             };
             // 若用户为该账号锁定了固定机器码，则恒定使用锁定指纹，防止跨环境漂移触发风控。
-            if let Some(pinned_mid) = policy.pinned_machine_id(&credential.label) {
+            let pinned_mid = policy
+                .pinned_machine_id(&format!("{}:{}", route.platform, credential.label))
+                .or_else(|| {
+                    (route.platform == crate::channel::GROKBOT)
+                        .then(|| format!("cursor:{}", credential.label))
+                        .and_then(|k| policy.pinned_machine_id(&k))
+                })
+                .or_else(|| policy.pinned_machine_id(&credential.label));
+            if let Some(pinned_mid) = pinned_mid {
                 credential.identity =
                     crate::identity::DeviceIdentity::pinned(&credential.access_token, pinned_mid);
             }
@@ -2357,11 +2365,13 @@ async fn run_images(
                     break 'pictures;
                 }
             };
+            let mut inflight_guard = InflightGuard::new(route.lane.as_ref(), &credential);
             if tried.contains(&credential.label) {
                 break;
             }
             tried.push(credential.label.clone());
             let result = route.upstream.image(&credential, &one).await;
+            inflight_guard.disarm();
             settle_media(
                 gw,
                 route,
@@ -2480,6 +2490,7 @@ async fn count_on_claude(
             return fallback();
         }
     };
+    let _inflight_guard = InflightGuard::new(channel.lane.as_ref(), &credential);
     if let Some(map) = body.as_object_mut() {
         map.insert("model".to_string(), Value::String(base_model.to_string()));
     }
@@ -2909,11 +2920,13 @@ async fn start_video(
             Ok(c) => c,
             Err(e) => return err_json(dialect, e.status, &last.unwrap_or(e).message),
         };
+        let mut inflight_guard = InflightGuard::new(route.lane.as_ref(), &credential);
         if tried.contains(&credential.label) {
             break;
         }
         tried.push(credential.label.clone());
         let result = route.upstream.video_start(&credential, &req).await;
+        inflight_guard.disarm();
         settle_media(
             &gw,
             route,
@@ -2970,9 +2983,10 @@ async fn video_status(
         return err_json(dialect, err.status(), err.message());
     }
     let reg = gw.registry();
-    let Some((route, credential)) = video_owner(&gw, &reg, &request_id).await else {
+    let Some((route, credential, holds_slot)) = video_owner(&gw, &reg, &request_id).await else {
         return err_json(dialect, 404, "video request not found");
     };
+    let _inflight_guard = holds_slot.then(|| InflightGuard::new(route.lane.as_ref(), &credential));
     let result = route.upstream.video_status(&credential, &request_id).await;
     match result {
         Ok(status) => {
@@ -2996,12 +3010,16 @@ async fn video_content(
         return err_json(dialect, err.status(), err.message());
     }
     let reg = gw.registry();
-    let Some((route, credential)) = video_owner(&gw, &reg, &request_id).await else {
+    let Some((route, credential, holds_slot)) = video_owner(&gw, &reg, &request_id).await else {
         return err_json(dialect, 404, "video request not found");
     };
-    let status = match route.upstream.video_status(&credential, &request_id).await {
-        Ok(s) => s,
-        Err(e) => return err_json(dialect, e.status, &e.message),
+    let status = {
+        let _inflight_guard =
+            holds_slot.then(|| InflightGuard::new(route.lane.as_ref(), &credential));
+        match route.upstream.video_status(&credential, &request_id).await {
+            Ok(s) => s,
+            Err(e) => return err_json(dialect, e.status, &e.message),
+        }
     };
     if let Some(jobs) = &gw.media_jobs {
         jobs.update_status(&request_id, &status);
@@ -3031,17 +3049,17 @@ async fn video_owner<'a>(
     gw: &Gateway,
     reg: &'a ChannelRegistry,
     request_id: &str,
-) -> Option<(&'a Channel, Credential)> {
+) -> Option<(&'a Channel, Credential, bool)> {
     if let Some(job) = gw.media_jobs.as_ref().and_then(|j| j.get(request_id)) {
         let ch = reg.get(&job.channel)?;
         let credential = ch.lane.acquire_label(&job.account).await.ok()?;
-        return Some((ch, credential));
+        return Some((ch, credential, false));
     }
     let ch = reg
         .iter()
         .find(|c| !c.gate.models(Capability::Video).is_empty())?;
     let credential = ch.lane.acquire(media::DEFAULT_VIDEO_MODEL).await.ok()?;
-    Some((ch, credential))
+    Some((ch, credential, true))
 }
 
 #[cfg(test)]
@@ -5398,5 +5416,14 @@ mod tests {
         let t_plain = estimate_tokens(&count_source(&text_only));
         let t_pdf = estimate_tokens(&count_source(&with_pdf));
         assert!(t_pdf > t_plain + 1_000, "plain={t_plain}, pdf={t_pdf}");
+    }
+
+    #[test]
+    fn terminal_raw_event_recognizes_anthropic_error() {
+        assert!(is_terminal_raw_event("error", r#"{"type":"error"}"#));
+        assert!(is_terminal_raw_event("message_stop", "{}"));
+        assert!(is_terminal_raw_event("response.failed", "{}"));
+        assert!(is_terminal_raw_event("", "[DONE]"));
+        assert!(!is_terminal_raw_event("content_block_delta", "{}"));
     }
 }

@@ -1100,6 +1100,17 @@ pub fn classify_doubao_error(
         .unwrap_or("未知错误")
         .trim();
     let lower = msg.to_ascii_lowercase();
+    // 710020202 为请求参数错误（单次超 256 KiB 或旧会话 ID 失效），必须在 is_auth 关键字扫描前拦截，
+    // 防止消息含 "session" / "过期" 时误判为登录失效导致整个号池被封禁！
+    if code == 710020202 {
+        return Some(crate::error::UpstreamError::new(
+            crate::error::UpstreamKind::BadRequest,
+            400,
+            format!(
+                "豆包「{provider_name}」请求参数无效或超限（code=710020202：{msg}，单次提示上限约 256 KiB 或旧会话已失效）"
+            ),
+        ));
+    }
     let is_auth = code == 710012001
         || code == 10000
         || code == 401
@@ -1115,16 +1126,6 @@ pub fn classify_doubao_error(
             401,
             format!(
                 "豆包「{provider_name}」登录态已失效（code={code}：{msg}）— 请先打开本机豆包桌面客户端刷新登录，再点击「一键同步本机豆包客户端」"
-            ),
-        ));
-    }
-    // 710020202 为请求参数错误（单次超 256 KiB 或旧会话 ID 失效），严禁误判为 RateLimit 导致整个号池被封禁！
-    if code == 710020202 {
-        return Some(crate::error::UpstreamError::new(
-            crate::error::UpstreamKind::BadRequest,
-            400,
-            format!(
-                "豆包「{provider_name}」请求参数无效或超限（code=710020202：{msg}，单次提示上限约 256 KiB 或旧会话已失效）"
             ),
         ));
     }
@@ -1837,6 +1838,33 @@ impl DoubaoSseState {
         };
         if self.message_id.is_empty() {
             self.message_id = next.to_string();
+            let migrated: Vec<(String, String)> = self
+                .emitted
+                .keys()
+                .filter_map(|k| {
+                    k.strip_prefix("default:")
+                        .map(|rest| (k.clone(), format!("{next}:{rest}")))
+                })
+                .collect();
+            for (old_k, new_k) in migrated {
+                if let Some(val) = self.emitted.remove(&old_k) {
+                    self.emitted
+                        .entry(new_k)
+                        .and_modify(|existing| {
+                            if val.len() > existing.len() {
+                                *existing = val.clone();
+                            }
+                        })
+                        .or_insert(val);
+                }
+            }
+            if let Some(rest) = self
+                .active_block_key
+                .as_deref()
+                .and_then(|k| k.strip_prefix("default:"))
+            {
+                self.active_block_key = Some(format!("{next}:{rest}"));
+            }
             return;
         }
         if self.message_id != next {
@@ -2026,6 +2054,11 @@ fn extract_content_blocks(
                 if !block_is_finish {
                     state.active_target = Some(DoubaoBlockKind::Thinking);
                     state.active_block_key = Some(bkey.clone());
+                } else if state.active_block_key.as_deref() == Some(bkey.as_str())
+                    || state.active_target == Some(DoubaoBlockKind::Thinking)
+                {
+                    state.active_target = None;
+                    state.active_block_key = None;
                 }
 
                 // 优先提取真实的嵌套思考文本/摘要，过滤 UI 占位标题
@@ -2150,9 +2183,14 @@ fn extract_content_blocks(
                         remember_thinking_block_id(block_id);
                     }
                 }
-                if !block_is_finish || kind == DoubaoBlockKind::Text {
+                if !block_is_finish {
                     state.active_target = Some(kind);
                     state.active_block_key = Some(bkey.clone());
+                } else if state.active_block_key.as_deref() == Some(bkey.as_str())
+                    || state.active_target == Some(kind)
+                {
+                    state.active_target = None;
+                    state.active_block_key = None;
                 }
 
                 let Some(t) = tb
@@ -2170,8 +2208,9 @@ fn extract_content_blocks(
                 }
             }
             Some(10082) => {
-                // 豆包交互式澄清提问块：立刻标记 finished = true，防止流式循环挂死等待 SSE_REPLY_END！
-                *finished = true;
+                // 豆包交互式澄清提问块：仅当非未完成分片（is_finish != Some(false)）且已完成或已产出提问文本时
+                // 才标记 finished = true，防止流式空壳首帧提前截断澄清问题，同时避免挂死等待 SSE_REPLY_END。
+                let raw_is_finish = b.get("is_finish").and_then(Value::as_bool);
                 let ask_key = if block_id.is_empty() {
                     format!("{msg_prefix}:ask")
                 } else {
@@ -2210,6 +2249,9 @@ fn extract_content_blocks(
                     ) {
                         append_line_piece(texts, &delta);
                     }
+                }
+                if raw_is_finish != Some(false) && (block_is_finish || !ask_buf.is_empty()) {
+                    *finished = true;
                 }
             }
             _ => {}
@@ -2298,7 +2340,11 @@ pub fn parse_sse_event_with_state(
                 let bkey = block_id
                     .as_deref()
                     .map(|bid| format!("{msg_prefix}:{bid}"))
-                    .or_else(|| state.active_block_key.clone())
+                    .or_else(|| {
+                        (state.active_target == Some(kind))
+                            .then(|| state.active_block_key.clone())
+                            .flatten()
+                    })
                     .unwrap_or_else(|| format!("{msg_prefix}:default"));
                 let kind_tag = match kind {
                     DoubaoBlockKind::Thinking => "thinking",
@@ -3480,9 +3526,12 @@ pub async fn keepalive_doubao(
                 provider = %provider.name,
                 provider_id = %provider.id,
                 note = %note,
-                "豆包保活探活遇到非鉴权瞬态异常，保留当前账号存活状态"
+                "豆包保活探活遇到非鉴权瞬态异常，本次跳过而不伪报健康"
             );
-            super::PoolKeepaliveOutcome::NotDue
+            super::PoolKeepaliveOutcome::Skipped(format!(
+                "豆包「{}」探活未确认（{note}）",
+                provider.name
+            ))
         }
     }
 }
@@ -3576,6 +3625,14 @@ fn capture_set_cookies(headers: &reqwest::header::HeaderMap, out: &mut Vec<Strin
                 out.push(trimmed.to_string());
             }
         }
+    }
+    if let Some(ms_tok) = headers
+        .get("x-ms-token")
+        .and_then(|hv| hv.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
+    {
+        out.push(format!("msToken={ms_tok}"));
     }
 }
 
@@ -6464,5 +6521,100 @@ mod tests {
             res.is_err(),
             "explicit auth error from brief_list with 0 /chat/ models must return Err, got {res:?}"
         );
+    }
+
+    #[test]
+    fn doubao_10082_finish_active_target_migration_710020202_and_ms_token() {
+        // 1. 710020202 带 "session" / "过期" 文案时仍必须归类为 BadRequest 而非 Auth
+        let e71 = classify_doubao_error(
+            "db-1",
+            200,
+            r#"{"code":710020202,"msg":"session expired or prompt too long"}"#,
+        )
+        .unwrap();
+        assert_eq!(e71.kind, crate::error::UpstreamKind::BadRequest);
+
+        // 2. 10082 未完成分片 (is_finish=false) 不得提前置 finished=true
+        let mut st = DoubaoSseState::new();
+        let partial_10082 = json!({
+            "patch_op": [{
+                "patch_object": 1,
+                "patch_type": 1,
+                "patch_value": {
+                    "content_block": [{
+                        "block_type": 10082,
+                        "block_id": "ask_s1",
+                        "is_finish": false,
+                        "content": {"interaction_ask_block": {"questions": []}}
+                    }]
+                }
+            }]
+        });
+        let p1 = st.parse_event("STREAM_CHUNK", &partial_10082);
+        assert!(!p1.finished);
+
+        // 3. 10040 思考块 is_finish=true 后清除 active_target，后续无 block_id CHUNK_DELTA 归正文
+        let mut st2 = DoubaoSseState::new();
+        let think_done = json!({
+            "patch_op": [{
+                "patch_object": 1,
+                "patch_type": 1,
+                "patch_value": {
+                    "content_block": [{
+                        "block_type": 10040,
+                        "block_id": "t1",
+                        "is_finish": false,
+                        "content": {"thinking_block": {"text": "hmm"}}
+                    }]
+                }
+            }]
+        });
+        let _ = st2.parse_event("STREAM_CHUNK", &think_done);
+        assert_eq!(st2.active_target, Some(DoubaoBlockKind::Thinking));
+        let think_fin = json!({
+            "patch_op": [{
+                "patch_object": 1,
+                "patch_type": 1,
+                "patch_value": {
+                    "content_block": [{
+                        "block_type": 10040,
+                        "block_id": "t1",
+                        "is_finish": true,
+                        "content": {"thinking_block": {"text": "hmm"}}
+                    }]
+                }
+            }]
+        });
+        let _ = st2.parse_event("STREAM_CHUNK", &think_fin);
+        assert_eq!(st2.active_target, None);
+        let delta_text = st2.parse_event("CHUNK_DELTA", &json!({"text": "hello"}));
+        assert_eq!(delta_text.text.as_deref(), Some("hello"));
+        assert!(delta_text.thinking.is_none());
+
+        // 4. default:* emitted 迁移到新 message_id，避免 FULL_MSG_NOTIFY 重复输出
+        let mut st3 = DoubaoSseState::new();
+        let _ = st3.parse_event("CHUNK_DELTA", &json!({"block_id": "b1", "text": "hello"}));
+        let full = json!({
+            "message_id": "msg_99",
+            "message": {
+                "content_block": [{
+                    "block_type": 10000,
+                    "block_id": "b1",
+                    "content": {"text_block": {"text": "hello world"}}
+                }]
+            }
+        });
+        let p_full = st3.parse_event("FULL_MSG_NOTIFY", &full);
+        assert_eq!(p_full.text.as_deref(), Some(" world"));
+
+        // 5. capture_set_cookies 捕获 x-ms-token
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert(
+            reqwest::header::HeaderName::from_static("x-ms-token"),
+            reqwest::header::HeaderValue::from_static("ms_xyz_99"),
+        );
+        let mut captured = Vec::new();
+        capture_set_cookies(&hdrs, &mut captured);
+        assert!(captured.iter().any(|c| c == "msToken=ms_xyz_99"));
     }
 }

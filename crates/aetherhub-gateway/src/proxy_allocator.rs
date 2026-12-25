@@ -22,6 +22,7 @@ use aetherhub_accounts::model::Status as CursorStatus;
 use aetherhub_antigravity::model::AntigravityStatus;
 use aetherhub_chatgpt::model::ChatGptStatus;
 use aetherhub_claude::model::ClaudeStatus;
+use aetherhub_gemini_web::GeminiWebStatus;
 use aetherhub_kiro::model::KiroStatus;
 use aetherhub_qoder::model::{QoderBackend, QoderStatus};
 use aetherhub_store::proxy_nodes::{
@@ -541,6 +542,29 @@ fn is_url_overseas_endpoint(base_url: &str, name: &str) -> bool {
     n.contains("intl") || n.contains("global") || n.contains("海外") || n.contains("国际")
 }
 
+fn canonical_allocator_platform(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "all" {
+        return "all".to_string();
+    }
+    match lower.as_str() {
+        "codex" | "chatgpt" => return channel::CHATGPT.to_string(),
+        "grokbot" | "grok" | "gb" | "sand" | "cursor" => return channel::CURSOR.to_string(),
+        "gemini-web" | "gemini_web" | "gweb" => return channel::GEMINI_WEB.to_string(),
+        _ => {}
+    }
+    if let Some(spec) = provider::builtin_pool_spec(&lower) {
+        return spec.id.to_string();
+    }
+    if let Some(cid) = channel::parse_id(&lower) {
+        return match cid {
+            channel::GROKBOT => channel::CURSOR.to_string(),
+            other => other.to_string(),
+        };
+    }
+    lower
+}
+
 /// 采集指定平台（或 `"all"` 全 18 渠道）所有账号的价值与风控画像。
 ///
 /// 显式排除已归档的 Cursor 账号（`archived_at.is_some()`）。
@@ -548,15 +572,10 @@ pub fn collect_account_priority_profiles(
     gateway: &GatewayService,
     platform: &str,
 ) -> Vec<AccountPriorityProfile> {
-    let target = platform.trim().to_ascii_lowercase();
-    let include_all = target.is_empty() || target == "all";
-    let matches_plat = |p: &str| -> bool {
-        include_all
-            || target == p
-            || (target == "codex" && p == channel::CHATGPT)
-            || (target == "grokbot" && p == channel::CURSOR)
-            || provider::builtin_pool_spec(&target).is_some_and(|s| s.id == p)
-    };
+    let target = canonical_allocator_platform(platform);
+    let include_all = target == "all";
+    let matches_plat =
+        |p: &str| -> bool { include_all || canonical_allocator_platform(p) == target };
 
     // 复用 pool_overview 获取 enrolled / cooled 实时状态，避免穿透私有字段
     let mut enrolled_map: HashMap<(String, String), (bool, bool)> = HashMap::new();
@@ -850,6 +869,43 @@ pub fn collect_account_priority_profiles(
                     cooled,
                     tier_label,
                     remaining_quota_pct: remaining,
+                    value_tier,
+                    score,
+                    requires_overseas_clean: true,
+                    strict_purity_weight: 1,
+                    reason,
+                });
+            }
+        }
+    }
+
+    // 6. Gemini Web (strict_purity_weight = 1, overseas clean)
+    if matches_plat(channel::GEMINI_WEB) {
+        if let Ok(list) = gateway.gemini_web.list() {
+            for a in list {
+                let id = a.id.to_string();
+                let (enrolled, cooled) = state_of(channel::GEMINI_WEB, &id);
+                let active = a.enabled && a.status == GeminiWebStatus::Active && a.has_refresh;
+                let tier_label = a.tier.clone();
+                let (value_tier, score, reason) = classify_account_value(
+                    active,
+                    enrolled,
+                    cooled,
+                    tier_label.as_deref(),
+                    None,
+                    false,
+                    false,
+                    1,
+                );
+                profiles.push(AccountPriorityProfile {
+                    platform: channel::GEMINI_WEB.to_string(),
+                    account_id: id,
+                    label: a.label,
+                    active,
+                    enrolled,
+                    cooled,
+                    tier_label,
+                    remaining_quota_pct: None,
                     value_tier,
                     score,
                     requires_overseas_clean: true,
@@ -1187,6 +1243,7 @@ fn pick_best_phase2_overflow_node(
     account: &AccountPriorityProfile,
     overflow_pool: &[NodeMeta<'_>],
     overflow_loads: &HashMap<String, usize>,
+    used_exit_ips: &HashSet<String>,
     max_per_node: usize,
 ) -> Option<usize> {
     let mut best_idx: Option<usize> = None;
@@ -1203,15 +1260,26 @@ fn pick_best_phase2_overflow_node(
             Some(prev_i) => {
                 let prev = &overflow_pool[prev_i];
                 let prev_load = overflow_loads.get(&prev.node.id).copied().unwrap_or(0);
+                let cand_distinct = cand
+                    .exit_ip
+                    .as_ref()
+                    .is_none_or(|ip| !used_exit_ips.contains(ip));
+                let prev_distinct = prev
+                    .exit_ip
+                    .as_ref()
+                    .is_none_or(|ip| !used_exit_ips.contains(ip));
                 if !account.requires_overseas_clean {
                     prev.is_cn_preferred()
                         .cmp(&cand.is_cn_preferred())
+                        .then_with(|| prev_distinct.cmp(&cand_distinct))
                         .then_with(|| load.cmp(&prev_load))
                         .then_with(|| cand.latency_ms.cmp(&prev.latency_ms))
                         .then_with(|| cand.node.id.cmp(&prev.node.id))
                         == std::cmp::Ordering::Less
                 } else {
-                    load.cmp(&prev_load)
+                    prev_distinct
+                        .cmp(&cand_distinct)
+                        .then_with(|| load.cmp(&prev_load))
                         .then_with(|| prev.grade_rank.cmp(&cand.grade_rank))
                         .then_with(|| prev.score.cmp(&cand.score))
                         .then_with(|| cand.latency_ms.cmp(&prev.latency_ms))
@@ -1234,16 +1302,10 @@ pub fn compute_smart_assignments(
     existing_bindings: &[AccountProxyBinding],
     options: &SmartAssignOptions,
 ) -> SmartAssignPlan {
-    let target_plat = options.platform.trim().to_ascii_lowercase();
-    let is_all = target_plat.is_empty() || target_plat == "all";
-    let in_scope_platform = |plat: &str| -> bool {
-        if is_all {
-            true
-        } else {
-            let p = plat.trim().to_ascii_lowercase();
-            p == target_plat || (target_plat == "codex" && p == "chatgpt")
-        }
-    };
+    let target_plat = canonical_allocator_platform(&options.platform);
+    let is_all = target_plat == "all";
+    let in_scope_platform =
+        |plat: &str| -> bool { is_all || canonical_allocator_platform(plat) == target_plat };
 
     let mut eligible_nodes: Vec<NodeMeta<'_>> = nodes
         .iter()
@@ -1290,8 +1352,10 @@ pub fn compute_smart_assignments(
     // 1. 保留作用域外的绑定，以及作用域内需要保留的绑定（UnboundOnly 保留有效绑定；SmartExclusive/RebalanceAll 按 preserve_manual 保留 Manual）
     let mut final_bindings: Vec<AccountProxyBinding> = Vec::new();
     let mut preserved_accounts: HashSet<(String, String)> = HashSet::new();
-    let mut occupied_node_ids: HashSet<String> = HashSet::new();
+    let mut exclusive_occupied_node_ids: HashSet<String> = HashSet::new();
+    let mut preserved_overflow_loads: HashMap<String, usize> = HashMap::new();
     let mut used_exit_ips: HashSet<String> = HashSet::new();
+    let mut exclusive_exit_ips: HashSet<String> = HashSet::new();
 
     let node_ip_map: HashMap<&str, &str> = eligible_nodes
         .iter()
@@ -1299,11 +1363,20 @@ pub fn compute_smart_assignments(
         .collect();
 
     for b in existing_bindings {
-        let plat = b.platform.trim().to_ascii_lowercase();
+        let plat = canonical_allocator_platform(&b.platform);
         let acct = b.account_id.trim().to_string();
         if !in_scope_platform(&plat) {
             final_bindings.push(b.clone());
-            occupied_node_ids.insert(b.node_id.clone());
+            if b.allocation_mode == BindingAllocationMode::SharedOverflow {
+                *preserved_overflow_loads
+                    .entry(b.node_id.clone())
+                    .or_insert(0) += 1;
+            } else {
+                exclusive_occupied_node_ids.insert(b.node_id.clone());
+                if let Some(ip) = node_ip_map.get(b.node_id.as_str()) {
+                    exclusive_exit_ips.insert((*ip).to_string());
+                }
+            }
             if let Some(ip) = node_ip_map.get(b.node_id.as_str()) {
                 used_exit_ips.insert((*ip).to_string());
             }
@@ -1321,7 +1394,16 @@ pub fn compute_smart_assignments(
         if keep {
             final_bindings.push(b.clone());
             preserved_accounts.insert((plat, acct));
-            occupied_node_ids.insert(b.node_id.clone());
+            if b.allocation_mode == BindingAllocationMode::SharedOverflow {
+                *preserved_overflow_loads
+                    .entry(b.node_id.clone())
+                    .or_insert(0) += 1;
+            } else {
+                exclusive_occupied_node_ids.insert(b.node_id.clone());
+                if let Some(ip) = node_ip_map.get(b.node_id.as_str()) {
+                    exclusive_exit_ips.insert((*ip).to_string());
+                }
+            }
             if let Some(ip) = node_ip_map.get(b.node_id.as_str()) {
                 used_exit_ips.insert((*ip).to_string());
             }
@@ -1332,21 +1414,33 @@ pub fn compute_smart_assignments(
     let mut pending_accounts: Vec<AccountPriorityProfile> = scope_profiles
         .into_iter()
         .filter(|p| {
-            !preserved_accounts.contains(&(p.platform.to_ascii_lowercase(), p.account_id.clone()))
+            !preserved_accounts.contains(&(
+                canonical_allocator_platform(&p.platform),
+                p.account_id.clone(),
+            ))
         })
         .collect();
     sort_profiles_descending(&mut pending_accounts);
 
-    // 3. 计算空闲可用节点池
+    // 3. 计算空闲可用节点池（Phase 1 严格使用零占用的纯空闲节点）
     let mut free_nodes: Vec<NodeMeta<'_>> = eligible_nodes
         .iter()
-        .filter(|n| !occupied_node_ids.contains(&n.node.id))
+        .filter(|n| {
+            !exclusive_occupied_node_ids.contains(&n.node.id)
+                && !preserved_overflow_loads.contains_key(&n.node.id)
+        })
         .cloned()
         .collect();
 
     let free_count = free_nodes.len();
     let pending_count = pending_accounts.len();
     let cap = options.max_accounts_per_overflow_node.max(1);
+    let existing_overflow_spare: usize = eligible_nodes
+        .iter()
+        .filter(|n| !exclusive_occupied_node_ids.contains(&n.node.id))
+        .filter_map(|n| preserved_overflow_loads.get(&n.node.id))
+        .map(|&load| cap.saturating_sub(load))
+        .sum();
 
     let high_value_count = pending_accounts
         .iter()
@@ -1379,8 +1473,12 @@ pub fn compute_smart_assignments(
     } else if !options.allow_low_quota_overflow || cap <= 1 {
         free_count
     } else {
-        let deficit = pending_count - free_count;
-        let needed_overflow = deficit.div_ceil(cap - 1);
+        let deficit = (pending_count - free_count).saturating_sub(existing_overflow_spare);
+        let needed_overflow = if deficit == 0 {
+            0
+        } else {
+            deficit.div_ceil(cap - 1)
+        };
         let max_overflow = if protected_count <= free_count {
             free_count.saturating_sub(protected_count)
         } else {
@@ -1404,9 +1502,10 @@ pub fn compute_smart_assignments(
             let chosen = free_nodes.remove(idx);
             if let Some(ref ip) = chosen.exit_ip {
                 used_exit_ips.insert(ip.clone());
+                exclusive_exit_ips.insert(ip.clone());
             }
             final_bindings.push(AccountProxyBinding {
-                platform: acct.platform.to_ascii_lowercase(),
+                platform: canonical_allocator_platform(&acct.platform),
                 account_id: acct.account_id.clone(),
                 node_id: chosen.node.id.clone(),
                 allocation_mode: BindingAllocationMode::Exclusive,
@@ -1421,12 +1520,23 @@ pub fn compute_smart_assignments(
         }
     }
 
-    // 5. Phase 2: 低配额尾部共享溢出（仅使用 Phase 1 未被独享锁定的剩余节点池）
-    let overflow_pool = free_nodes;
+    // 5. Phase 2: 低配额尾部共享溢出（使用 Phase 1 剩余空闲节点 + 既有未满的 SharedOverflow 节点，绝不碰 Exclusive/Manual 节点）
+    let mut overflow_pool = free_nodes;
     let mut overflow_loads: HashMap<String, usize> = overflow_pool
         .iter()
         .map(|n| (n.node.id.clone(), 0usize))
         .collect();
+    for node in &eligible_nodes {
+        if exclusive_occupied_node_ids.contains(&node.node.id) {
+            continue;
+        }
+        if let Some(&existing_load) = preserved_overflow_loads.get(&node.node.id) {
+            if !overflow_loads.contains_key(&node.node.id) {
+                overflow_loads.insert(node.node.id.clone(), existing_load);
+                overflow_pool.push(node.clone());
+            }
+        }
+    }
 
     for acct in phase2_accounts {
         if !options.allow_low_quota_overflow {
@@ -1438,13 +1548,17 @@ pub fn compute_smart_assignments(
             unassigned_due_to_cap += 1;
             continue;
         }
-        if let Some(idx) =
-            pick_best_phase2_overflow_node(acct, &overflow_pool, &overflow_loads, cap)
-        {
+        if let Some(idx) = pick_best_phase2_overflow_node(
+            acct,
+            &overflow_pool,
+            &overflow_loads,
+            &exclusive_exit_ips,
+            cap,
+        ) {
             let chosen = &overflow_pool[idx];
             *overflow_loads.entry(chosen.node.id.clone()).or_insert(0) += 1;
             final_bindings.push(AccountProxyBinding {
-                platform: acct.platform.to_ascii_lowercase(),
+                platform: canonical_allocator_platform(&acct.platform),
                 account_id: acct.account_id.clone(),
                 node_id: chosen.node.id.clone(),
                 allocation_mode: BindingAllocationMode::SharedOverflow,
@@ -2193,5 +2307,165 @@ mod tests {
         );
         assert_eq!(dep_tier, AccountValueTier::LowQuotaOverflow);
         assert_eq!(dep_pct, Some(0));
+    }
+
+    #[test]
+    fn phase2_avoids_phase1_exit_ips_reuses_existing_overflow_loads_and_unifies_aliases() {
+        // 1. 平台别名统一：grokbot -> cursor, gweb/gemini_web -> gemini-web, codex -> chatgpt
+        assert_eq!(canonical_allocator_platform("grokbot"), channel::CURSOR);
+        assert_eq!(canonical_allocator_platform("gweb"), channel::GEMINI_WEB);
+        assert_eq!(
+            canonical_allocator_platform("gemini_web"),
+            channel::GEMINI_WEB
+        );
+        assert_eq!(canonical_allocator_platform("codex"), channel::CHATGPT);
+
+        // 2. Phase 2 优先避开 Phase 1 独享已占用的出口 IP
+        let nodes = vec![
+            make_node(
+                "n_p1",
+                "US",
+                NodeQualityGrade::S,
+                95,
+                100,
+                "77.77.77.1",
+                IpPurityClass::Residential,
+            ),
+            make_node(
+                "n_dup_ip",
+                "US",
+                NodeQualityGrade::A,
+                90,
+                80,
+                "77.77.77.1",
+                IpPurityClass::Residential,
+            ),
+            make_node(
+                "n_fresh_ip",
+                "JP",
+                NodeQualityGrade::B,
+                70,
+                120,
+                "88.88.88.2",
+                IpPurityClass::Datacenter,
+            ),
+        ];
+        let profiles = vec![
+            make_profile("claude", "hv1", AccountValueTier::HighValue, 920, true, 3),
+            make_profile(
+                "cursor",
+                "lq1",
+                AccountValueTier::LowQuotaOverflow,
+                190,
+                true,
+                1,
+            ),
+            make_profile(
+                "cursor",
+                "lq2",
+                AccountValueTier::LowQuotaOverflow,
+                180,
+                true,
+                1,
+            ),
+            make_profile(
+                "cursor",
+                "lq3",
+                AccountValueTier::LowQuotaOverflow,
+                170,
+                true,
+                1,
+            ),
+            make_profile(
+                "cursor",
+                "lq4",
+                AccountValueTier::LowQuotaOverflow,
+                160,
+                true,
+                1,
+            ),
+            make_profile(
+                "cursor",
+                "lq5",
+                AccountValueTier::LowQuotaOverflow,
+                150,
+                true,
+                1,
+            ),
+        ];
+        let opts = SmartAssignOptions {
+            max_accounts_per_overflow_node: 3,
+            ..Default::default()
+        };
+        let plan = compute_smart_assignments(&profiles, &nodes, &[], &opts);
+        let hv1 = plan
+            .bindings
+            .iter()
+            .find(|b| b.account_id == "hv1")
+            .unwrap();
+        assert_eq!(hv1.node_id, "n_p1");
+        // Phase 2 的前 3 个低配额号（lq1..lq3）必须优先落到不同出口 IP 的 n_fresh_ip，
+        // 即使 n_dup_ip 评级更高，也不能先污染 Phase 1 独享出口 IP 77.77.77.1。
+        for id in ["lq1", "lq2", "lq3"] {
+            let b = plan.bindings.iter().find(|b| b.account_id == id).unwrap();
+            assert_eq!(
+                b.node_id, "n_fresh_ip",
+                "{id} should prefer distinct exit IP n_fresh_ip over n_dup_ip: {:?}",
+                plan.bindings
+            );
+        }
+
+        // 3. UnboundOnly 时，既有 SharedOverflow 节点的剩余配额可被继续利用，且不会碰 Exclusive 节点
+        let existing = vec![
+            AccountProxyBinding {
+                platform: "claude".into(),
+                account_id: "hv1".into(),
+                node_id: "n_p1".into(),
+                allocation_mode: BindingAllocationMode::Exclusive,
+                priority_score: Some(920),
+            },
+            AccountProxyBinding {
+                platform: "cursor".into(),
+                account_id: "lq1".into(),
+                node_id: "n_fresh_ip".into(),
+                allocation_mode: BindingAllocationMode::SharedOverflow,
+                priority_score: Some(180),
+            },
+        ];
+        let nodes2 = vec![nodes[0].clone(), nodes[2].clone()];
+        let profiles2 = vec![
+            make_profile("claude", "hv1", AccountValueTier::HighValue, 920, true, 3),
+            make_profile(
+                "cursor",
+                "lq1",
+                AccountValueTier::LowQuotaOverflow,
+                180,
+                true,
+                1,
+            ),
+            make_profile(
+                "grokbot",
+                "lq_new",
+                AccountValueTier::LowQuotaOverflow,
+                150,
+                true,
+                1,
+            ),
+        ];
+        let opts2 = SmartAssignOptions {
+            mode: AutoAssignMode::UnboundOnly,
+            platform: "grokbot".into(),
+            max_accounts_per_overflow_node: 2,
+            ..Default::default()
+        };
+        let plan2 = compute_smart_assignments(&profiles2, &nodes2, &existing, &opts2);
+        let new_b = plan2
+            .bindings
+            .iter()
+            .find(|b| b.account_id == "lq_new")
+            .expect("lq_new should fit into existing SharedOverflow node spare capacity");
+        assert_eq!(new_b.node_id, "n_fresh_ip");
+        assert_eq!(new_b.allocation_mode, BindingAllocationMode::SharedOverflow);
+        assert_eq!(new_b.platform, channel::CURSOR);
     }
 }

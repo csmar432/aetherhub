@@ -508,7 +508,15 @@ impl ClaudeService {
             let expires = self.expiry_of(id)?;
             let stale = ClaudeAccounts::expires_soon(expires.as_deref(), unix_now());
             if stale || self.accounts.access(id)?.is_none() {
-                self.refresh_oauth(id).await?;
+                let refreshed = self.refresh_oauth(id).await?;
+                if !refreshed {
+                    let latest_exp = self.expiry_of(id)?;
+                    if ClaudeAccounts::expires_within(latest_exp.as_deref(), unix_now(), 0) {
+                        let msg = "Claude OAuth 凭证已过期且无法续期，请重新授权。";
+                        let _ = self.accounts.set_error(id, ClaudeStatus::NeedsLogin, msg);
+                        return Err(AppError::unauthorized(msg).with_hint("重新授权一次。"));
+                    }
+                }
             }
         }
         self.accounts.access(id)?.ok_or_else(|| {
@@ -545,7 +553,7 @@ impl ClaudeService {
         if has_access && !ClaudeAccounts::expires_within(expires.as_deref(), unix_now(), margin) {
             return Ok(false);
         }
-        self.refresh_oauth_inner(&account_id, Some(margin), None, false)
+        self.refresh_oauth_inner(&account_id, Some(margin), None, false, true)
             .await
     }
 
@@ -625,11 +633,7 @@ impl ClaudeService {
                 .ok_or_else(|| AppError::unauthorized("没有可用的 Claude setup-token。"))?;
             return Ok(tok.expose().to_string());
         }
-        let before = self
-            .accounts
-            .access(&account_id)?
-            .map(|s| s.expose().to_string());
-        self.refresh_oauth_inner(&account_id, None, before.as_deref(), false)
+        self.refresh_oauth_inner(&account_id, None, None, false, false)
             .await?;
         let fresh = self.accounts.access(&account_id)?.ok_or_else(|| {
             AppError::unauthorized("没有可用的 Claude 登录态。").with_hint("重新授权一次。")
@@ -653,7 +657,7 @@ impl ClaudeService {
         {
             return Ok(false);
         }
-        self.refresh_oauth_inner(&account_id, None, rejected_access, false)
+        self.refresh_oauth_inner(&account_id, None, rejected_access, false, false)
             .await?;
         Ok(true)
     }
@@ -732,11 +736,9 @@ impl ClaudeService {
             .await
     }
 
-    async fn refresh_oauth(&self, id: &ClaudeAccountId) -> Result<()> {
-        let _ = self
-            .refresh_oauth_inner(id, Some(protocol::REFRESH_AHEAD_SECS), None, true)
-            .await?;
-        Ok(())
+    async fn refresh_oauth(&self, id: &ClaudeAccountId) -> Result<bool> {
+        self.refresh_oauth_inner(id, Some(protocol::REFRESH_AHEAD_SECS), None, true, false)
+            .await
     }
 
     /// 核心单飞刷新逻辑。
@@ -744,22 +746,33 @@ impl ClaudeService {
     /// - `margin_secs = None`: 强制刷新；若提供了 `rejected_access` 且锁内已有不同且新鲜的新 access token，直接复用。
     /// - `allow_stale_fallback`: 仅实时 `access_token()` 路径允许暂态失败时回退到未过期旧票；
     ///   后台保活 `keepalive_refresh_if_due()` 传 `false`，确保暂态错误透传给退避/熔断器。
+    /// - `only_active`: 仅后台保活传 `true`；主动取票与强制刷新允许 `NeedsLogin` 账号用现存 RT 重试恢复。
     async fn refresh_oauth_inner(
         &self,
         id: &ClaudeAccountId,
         margin_secs: Option<i64>,
         rejected_access: Option<&str>,
         allow_stale_fallback: bool,
+        only_active: bool,
     ) -> Result<bool> {
         let lock = self.refresh_lock(id);
         let guard = lock.lock().await;
         let account = self.accounts.get(id)?;
-        if account.auth_mode != ClaudeAuthMode::Oauth
-            || !account.enabled
-            || account.status != ClaudeStatus::Active
-            || !account.has_refresh
-        {
-            return Ok(false);
+        if only_active {
+            if account.auth_mode != ClaudeAuthMode::Oauth
+                || !account.enabled
+                || account.status != ClaudeStatus::Active
+                || !account.has_refresh
+            {
+                return Ok(false);
+            }
+        } else {
+            if account.status == ClaudeStatus::Dead || !account.enabled {
+                return Err(AppError::unauthorized("这个 Claude 账号停用了。"));
+            }
+            if account.auth_mode != ClaudeAuthMode::Oauth {
+                return Ok(false);
+            }
         }
         let expires = self.expiry_of(id)?;
         let current_access = self.accounts.access(id)?;
@@ -776,9 +789,18 @@ impl ClaudeService {
                 return Ok(false);
             }
         }
-        let refresh = self.accounts.refresh_token(id)?.ok_or_else(|| {
-            AppError::unauthorized("这个号没有 refresh token，续不上。").with_hint("重新授权一次。")
-        })?;
+        let Some(refresh) = self.accounts.refresh_token(id)? else {
+            if allow_stale_fallback
+                && margin_secs.is_some()
+                && current_access.is_some()
+                && !ClaudeAccounts::expires_within(expires.as_deref(), unix_now(), 0)
+            {
+                return Ok(false);
+            }
+            let msg = "这个号没有 refresh token，续不上。";
+            let _ = self.accounts.set_error(id, ClaudeStatus::NeedsLogin, msg);
+            return Err(AppError::unauthorized(msg).with_hint("重新授权一次。"));
+        };
         let proxy = self.resolve_account_proxy_checked(id, Some(&account))?;
         match oauth::refresh_with_proxy(refresh.expose(), proxy.as_deref()).await {
             Ok(tokens) => {

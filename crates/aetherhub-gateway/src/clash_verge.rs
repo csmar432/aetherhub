@@ -747,6 +747,11 @@ fn parse_inline_flow_map(raw: &str) -> Option<BTreeMap<String, String>> {
     Some(map)
 }
 
+fn is_yaml_null(v: &str) -> bool {
+    let t = v.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("null") || t == "~"
+}
+
 /// 提取 YAML 顶层（缩进 0）标量键的值。
 pub fn extract_top_level_scalar(yaml: &str, key: &str) -> Option<String> {
     for raw_line in yaml.lines() {
@@ -761,7 +766,7 @@ pub fn extract_top_level_scalar(yaml: &str, key: &str) -> Option<String> {
         if let Some((k, v)) = split_yaml_kv(trimmed) {
             if k == key {
                 let val = v.trim().to_string();
-                if !val.is_empty() && val != "null" && val != "~" {
+                if !is_yaml_null(&val) {
                     return Some(val);
                 }
                 return None;
@@ -834,7 +839,7 @@ pub fn extract_yaml_sequence_maps(yaml: &str, section_key: &str) -> Vec<BTreeMap
                         map = flow;
                     }
                 } else if let Some((k, v)) = split_yaml_kv(rest) {
-                    if !v.is_empty() {
+                    if !is_yaml_null(&v) {
                         map.insert(k, v);
                     }
                 }
@@ -857,7 +862,7 @@ pub fn extract_yaml_sequence_maps(yaml: &str, section_key: &str) -> Vec<BTreeMap
         if let Some((ref prefix, parent_indent)) = nested_prefix {
             if indent > parent_indent {
                 if let Some((k, v)) = split_yaml_kv(trimmed) {
-                    if !v.is_empty() {
+                    if !is_yaml_null(&v) {
                         cur.insert(format!("{prefix}.{k}"), v);
                     }
                 }
@@ -878,7 +883,7 @@ pub fn extract_yaml_sequence_maps(yaml: &str, section_key: &str) -> Vec<BTreeMap
                     if k == "option" {
                         nested_prefix = Some((k, indent));
                     }
-                } else {
+                } else if !is_yaml_null(&v) {
                     cur.insert(k, v);
                 }
             }
@@ -1273,24 +1278,24 @@ async fn discover_internal(custom_dir: Option<&str>) -> InternalDiscovery {
         if let Some(ref cuid) = current_uid {
             if let Some(active) = by_uid.get(cuid) {
                 out.detection.active_profile_name = active.get("name").cloned();
-                if let Some(file) = active.get("file") {
+                if let Some(file) = active.get("file").filter(|s| !is_yaml_null(s)) {
                     let candidate = profiles_dir.join(file);
                     if candidate.is_file() {
                         active_profile_file = Some(candidate);
                     }
                 }
-                if let Some(merge_uid) = active.get("option.merge") {
+                if let Some(merge_uid) = active.get("option.merge").filter(|s| !is_yaml_null(s)) {
                     if let Some(merge_item) = by_uid.get(merge_uid) {
-                        if let Some(mfile) = merge_item.get("file") {
+                        if let Some(mfile) = merge_item.get("file").filter(|s| !is_yaml_null(s)) {
                             active_merge_path = Some(profiles_dir.join(mfile));
                         }
                     } else {
                         active_merge_path = Some(profiles_dir.join(format!("{merge_uid}.yaml")));
                     }
                 }
-                if let Some(script_uid) = active.get("option.script") {
+                if let Some(script_uid) = active.get("option.script").filter(|s| !is_yaml_null(s)) {
                     if let Some(script_item) = by_uid.get(script_uid) {
-                        if let Some(sfile) = script_item.get("file") {
+                        if let Some(sfile) = script_item.get("file").filter(|s| !is_yaml_null(s)) {
                             active_script_path = Some(profiles_dir.join(sfile));
                         }
                     } else {
@@ -1747,9 +1752,67 @@ pub fn upsert_fenced_merge_yaml(existing: &str, listeners: &[ClashListenerInfo])
     }
 }
 
+fn strip_fenced_script_js(text: &str) -> String {
+    let stripped = remove_fenced_block(text, JS_FENCE_START, JS_FENCE_END);
+    let trimmed = if text.trim_start().starts_with(JS_FENCE_START) {
+        stripped.strip_prefix('\n').unwrap_or(&stripped)
+    } else {
+        &stripped
+    };
+    trimmed
+        .replace(
+            "return __aetherhubInjectListeners(config);",
+            "return config;",
+        )
+        .replace("return __aetherhubInjectListeners(config)", "return config")
+}
+
+fn inject_call_into_main_js(code: &str) -> String {
+    if code.contains("__aetherhubInjectListeners") {
+        return code.to_string();
+    }
+    if code.contains("return config;") {
+        return code.replacen(
+            "return config;",
+            "return __aetherhubInjectListeners(config);",
+            1,
+        );
+    }
+    let needle = "return config";
+    let mut search_from = 0usize;
+    while let Some(rel) = code[search_from..].find(needle) {
+        let start = search_from + rel;
+        let after = start + needle.len();
+        let prev_ok = code[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'));
+        let tail = &code[after..];
+        let next_ok = tail
+            .chars()
+            .next()
+            .is_none_or(|c| matches!(c, ';' | '\r' | '\n' | '}' | ' ' | '\t' | '/'));
+        let rest_of_line = tail.lines().next().unwrap_or("").trim();
+        let expr_ended = rest_of_line.is_empty()
+            || rest_of_line.starts_with(';')
+            || rest_of_line.starts_with('}')
+            || rest_of_line.starts_with("//")
+            || rest_of_line.starts_with("/*");
+        if prev_ok && next_ok && expr_ended {
+            let mut out = String::with_capacity(code.len() + 32);
+            out.push_str(&code[..start]);
+            out.push_str("return __aetherhubInjectListeners(config)");
+            out.push_str(tail);
+            return out;
+        }
+        search_from = after;
+    }
+    code.to_string()
+}
+
 /// 幂等写入或替换 `profiles/Script.js` 中的围栏监听器注入逻辑。
 pub fn upsert_fenced_script_js(existing: &str, listeners: &[ClashListenerInfo]) -> String {
-    let cleaned = remove_fenced_block(existing, JS_FENCE_START, JS_FENCE_END);
+    let cleaned = strip_fenced_script_js(existing);
     if listeners.is_empty() {
         return cleaned;
     }
@@ -1775,16 +1838,8 @@ pub fn upsert_fenced_script_js(existing: &str, listeners: &[ClashListenerInfo]) 
             "{helper}\nfunction main(config) {{\n  return __aetherhubInjectListeners(config);\n}}\n"
         )
     } else if cleaned.contains("function main(") {
-        // 将注入助手前置，若 main 尚未调用则包裹 return config
-        let body = if cleaned.contains("__aetherhubInjectListeners") {
-            cleaned
-        } else {
-            cleaned.replacen(
-                "return config;",
-                "return __aetherhubInjectListeners(config);",
-                1,
-            )
-        };
+        // 将注入助手前置，若 main 尚未调用则包裹 return config（兼容有无分号写法）
+        let body = inject_call_into_main_js(&cleaned);
         format!("{helper}\n{body}")
     } else {
         format!(
@@ -2055,7 +2110,7 @@ pub async fn rollback_clash_verge_listeners(
                 } else if target.is_file() {
                     let cur = std::fs::read_to_string(&target).unwrap_or_default();
                     let stripped = if target.extension().and_then(|s| s.to_str()) == Some("js") {
-                        remove_fenced_block(&cur, JS_FENCE_START, JS_FENCE_END)
+                        strip_fenced_script_js(&cur)
                     } else {
                         remove_fenced_block(&cur, YAML_FENCE_START, YAML_FENCE_END)
                     };
@@ -2099,48 +2154,67 @@ pub async fn rollback_clash_verge_listeners(
                 format!("已删除 AetherHub 新建的 {}", target.display()),
             )
         }
-    } else if let Some(ref merge_path) = discovered.detection.active_profile_merge_path {
-        let target = PathBuf::from(merge_path);
-        if target.is_file() {
-            let cur = std::fs::read_to_string(&target).unwrap_or_default();
-            if cur.contains(YAML_FENCE_START) {
-                let stripped = remove_fenced_block(&cur, YAML_FENCE_START, YAML_FENCE_END);
-                std::fs::write(&target, stripped)
-                    .map_err(|e| AppError::internal(format!("剥离围栏块失败：{e}")))?;
-                (
-                    Some(merge_path.clone()),
-                    None,
-                    format!(
-                        "已剥离 {} 中的 AetherHub 多端口监听器围栏块",
-                        target.display()
-                    ),
-                )
-            } else {
-                return Ok(ClashRollbackOutcome {
-                    restored: false,
-                    target_path: Some(merge_path.clone()),
-                    backup_path: None,
-                    reloaded: false,
-                    message: "未找到可回滚的备份记录或围栏配置。".into(),
-                });
+    } else {
+        let mut fallback: Option<(Option<String>, Option<String>, String)> = None;
+        if let Some(ref merge_path) = discovered.detection.active_profile_merge_path {
+            let target = PathBuf::from(merge_path);
+            if target.is_file() {
+                let cur = std::fs::read_to_string(&target).unwrap_or_default();
+                if cur.contains(YAML_FENCE_START) {
+                    let stripped = remove_fenced_block(&cur, YAML_FENCE_START, YAML_FENCE_END);
+                    std::fs::write(&target, stripped)
+                        .map_err(|e| AppError::internal(format!("剥离围栏块失败：{e}")))?;
+                    fallback = Some((
+                        Some(merge_path.clone()),
+                        None,
+                        format!(
+                            "已剥离 {} 中的 AetherHub 多端口监听器围栏块",
+                            target.display()
+                        ),
+                    ));
+                }
             }
+        }
+        if fallback.is_none() {
+            if let Some(ref target) = discovered.script_path {
+                if target.is_file() {
+                    let cur = std::fs::read_to_string(target).unwrap_or_default();
+                    if cur.contains(JS_FENCE_START) || cur.contains("__aetherhubInjectListeners") {
+                        let stripped = strip_fenced_script_js(&cur);
+                        std::fs::write(target, stripped)
+                            .map_err(|e| AppError::internal(format!("剥离脚本围栏块失败：{e}")))?;
+                        fallback = Some((
+                            Some(target.display().to_string()),
+                            None,
+                            format!(
+                                "已剥离 {} 中的 AetherHub 多端口监听器脚本注入",
+                                target.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(done) = fallback {
+            done
         } else {
             return Ok(ClashRollbackOutcome {
                 restored: false,
-                target_path: None,
+                target_path: discovered
+                    .detection
+                    .active_profile_merge_path
+                    .clone()
+                    .or_else(|| {
+                        discovered
+                            .script_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                    }),
                 backup_path: None,
                 reloaded: false,
-                message: "未找到可回滚的备份记录。".into(),
+                message: "未找到可回滚的备份记录或围栏配置。".into(),
             });
         }
-    } else {
-        return Ok(ClashRollbackOutcome {
-            restored: false,
-            target_path: None,
-            backup_path: None,
-            reloaded: false,
-            message: "未找到可回滚的备份记录。".into(),
-        });
     };
 
     let reloaded = if discovered.detection.controller_reachable {
@@ -2386,5 +2460,61 @@ proxies:
         assert!(rolled.restored);
         let m1_restored = std::fs::read_to_string(profiles_dir.join("m1.yaml")).unwrap();
         assert_eq!(m1_restored, "dns:\n  enable: true\n");
+    }
+
+    #[test]
+    fn yaml_null_and_tilde_are_ignored_in_sequence_maps() {
+        let yaml = "items:\n- uid: s1\n  name: Demo\n  file: s1.yaml\n  option:\n    merge: null\n    script: ~\n    extra: Null\n";
+        let items = extract_yaml_sequence_maps(yaml, "items");
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].contains_key("option.merge"));
+        assert!(!items[0].contains_key("option.script"));
+        assert!(!items[0].contains_key("option.extra"));
+    }
+
+    #[tokio::test]
+    async fn script_js_supports_no_semicolon_and_reverts_on_strip_and_rollback() {
+        let listeners = vec![ClashListenerInfo {
+            name: "ah-19300".into(),
+            listener_type: "socks".into(),
+            listen: "127.0.0.1".into(),
+            port: 19300,
+            proxy: "US 01".into(),
+            region: Some("US".into()),
+            proxy_url: "socks5h://127.0.0.1:19300".into(),
+        }];
+        let orig = "function main(config) {\n  return config\n}\n";
+        let injected = upsert_fenced_script_js(orig, &listeners);
+        assert!(injected.contains(JS_FENCE_START));
+        assert!(injected.contains("return __aetherhubInjectListeners(config)"));
+        // 再次写入保持幂等
+        assert_eq!(upsert_fenced_script_js(&injected, &listeners), injected);
+        // 清空监听器或剥离时必须把 return __aetherhubInjectListeners(config) 还原为 return config
+        let stripped = upsert_fenced_script_js(&injected, &[]);
+        assert!(!stripped.contains("__aetherhubInjectListeners"));
+        assert!(stripped.contains("return config"));
+
+        // 无备份记录时 rollback_clash_verge_listeners 也应能剥离 Script.js 围栏
+        let dir = tempfile::tempdir().unwrap();
+        let profiles_dir = dir.path().join("profiles");
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+        std::fs::write(
+            dir.path().join("profiles.yaml"),
+            "current: sub1\nitems:\n- uid: sub1\n  file: sub1.yaml\n  option:\n    merge: null\n    script: sc1\n- uid: sc1\n  file: sc1.js\n",
+        )
+        .unwrap();
+        std::fs::write(profiles_dir.join("sub1.yaml"), "proxies: []\n").unwrap();
+        std::fs::write(profiles_dir.join("sc1.js"), &injected).unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        let custom = dir.path().to_string_lossy().into_owned();
+        let rolled = rollback_clash_verge_listeners(&db, Some(&custom))
+            .await
+            .unwrap();
+        assert!(rolled.restored);
+        let after = std::fs::read_to_string(profiles_dir.join("sc1.js")).unwrap();
+        assert!(!after.contains(JS_FENCE_START));
+        assert!(!after.contains("__aetherhubInjectListeners"));
+        assert!(after.contains("return config"));
     }
 }

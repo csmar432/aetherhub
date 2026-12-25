@@ -233,6 +233,24 @@ fn written_model(model: &str, is_channel: impl Fn(&str) -> bool) -> String {
 }
 
 pub async fn apply(state: &ServerState, tool: &str, route: ClientRoute) -> Result<ConnectResult> {
+    apply_inner(state, tool, route, true).await
+}
+
+/// 离线写入客户端配置与路由：不临时拉起短命网关，供常驻守护进程未运行时的 CLI 命令使用。
+pub async fn apply_offline(
+    state: &ServerState,
+    tool: &str,
+    route: ClientRoute,
+) -> Result<ConnectResult> {
+    apply_inner(state, tool, route, false).await
+}
+
+async fn apply_inner(
+    state: &ServerState,
+    tool: &str,
+    route: ClientRoute,
+    ensure_gateway_running: bool,
+) -> Result<ConnectResult> {
     let tool = tool_of(tool)?;
     let route = route.cleaned();
     if route.model.is_empty() {
@@ -245,7 +263,7 @@ pub async fn apply(state: &ServerState, tool: &str, route: ClientRoute) -> Resul
         .set_route(tool.id(), Some(route.clone()), written.as_deref())?;
 
     let mut gateway_started = false;
-    if !state.gateway.is_running() {
+    if ensure_gateway_running && !state.gateway.is_running() {
         state.gateway.start().await?;
         gateway_started = true;
     }

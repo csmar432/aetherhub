@@ -127,16 +127,14 @@ async fn web_to_session_against(
         .redirect(redirect_policy)
         .cookie_provider(jar.clone());
     if let Some(url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        match reqwest::Proxy::all(url) {
-            Ok(proxy) => {
-                let proxy =
-                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
-                builder = builder.no_proxy().proxy(proxy);
-            }
-            Err(err) => {
-                tracing::warn!(%err, proxy = %url, "Cursor web 转换出站代理地址无效，忽略");
-            }
-        }
+        let proxy = reqwest::Proxy::all(url)
+            .map_err(|err| {
+                AppError::invalid(format!(
+                    "Cursor web 转换出站代理地址无效（Fail-Closed 阻断）：{err}"
+                ))
+            })?
+            .no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+        builder = builder.no_proxy().proxy(proxy);
     } else if site.host_str() == Some("127.0.0.1") {
         builder = builder.no_proxy();
     }

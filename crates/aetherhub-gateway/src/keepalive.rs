@@ -29,7 +29,7 @@ use aetherhub_core::{now_iso, Result};
 use aetherhub_store::key_providers::{self, ApiFormat, KeyProvider};
 use aetherhub_store::{settings, Db};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -821,6 +821,7 @@ pub struct KeepaliveRuntime {
     sweeping: AtomicBool,
     metrics: Mutex<KeepaliveMetrics>,
     pub(crate) daily_breaker: DailyCircuitBreaker,
+    pub(crate) daily_ledger_lock: Mutex<()>,
 }
 
 impl Default for KeepaliveRuntime {
@@ -830,6 +831,7 @@ impl Default for KeepaliveRuntime {
             sweeping: AtomicBool::new(false),
             metrics: Mutex::new(KeepaliveMetrics::default()),
             daily_breaker: DailyCircuitBreaker::new(),
+            daily_ledger_lock: Mutex::new(()),
         }
     }
 }
@@ -864,7 +866,7 @@ impl GatewayService {
     /// 读取当前全渠道保活守护状态（含全部 18 渠道个性化策略、熔断器、每日签到账本与最近事件）。
     pub fn keepalive_status(&self) -> KeepaliveStatus {
         let cfg = KeepaliveConfig::load(&self.db);
-        let counts = self.channel_account_counts();
+        let inventory = self.channel_account_inventory();
         let today = daily_tasks::current_local_date(&self.db);
         let ledger = daily_tasks::load_daily_ledger(&self.db);
         let now = Instant::now();
@@ -877,13 +879,17 @@ impl GatewayService {
         let mut open_circuit_count = 0usize;
         let mut today_checkins_done = 0usize;
         let mut today_checkins_total = 0usize;
+        let empty_ids: HashSet<String> = HashSet::new();
 
         let channels = CHANNEL_SPECS
             .iter()
             .map(|spec| {
                 let pol = cfg.resolve_channel(spec);
-                let (enabled_accounts, total_accounts) =
-                    counts.get(spec.platform).copied().unwrap_or((0, 0));
+                let (live_enabled_ids, enabled_accounts, total_accounts) =
+                    match inventory.get(spec.platform) {
+                        Some((ids, total)) => (ids, ids.len(), *total),
+                        None => (&empty_ids, 0, 0),
+                    };
                 let tel = m.channels.get(spec.platform);
                 let (cb_state, open_until) = match tel.and_then(|t| t.circuit_open_until) {
                     Some(until) if until > now => {
@@ -899,6 +905,7 @@ impl GatewayService {
                         pol.daily_enabled,
                         &pol.disabled_daily_actions,
                         enabled_accounts,
+                        Some(live_enabled_ids),
                         &ledger,
                         &today,
                     );
@@ -1121,12 +1128,19 @@ impl GatewayService {
 
     /// 手动重置某渠道（或全部渠道）的熔断器与账号指数退避。
     pub fn keepalive_reset_circuit(&self, platform: Option<&str>) -> KeepaliveStatus {
+        let target_plat = match platform.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match channel_spec(raw) {
+                Some(spec) => Some(spec.platform),
+                None => return self.keepalive_status(),
+            },
+            None => None,
+        };
         let mut m = self
             .keepalive
             .metrics
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(raw) = platform.and_then(channel_spec).map(|s| s.platform) {
+        if let Some(raw) = target_plat {
             if let Some(t) = m.channels.get_mut(raw) {
                 t.consecutive_failures = 0;
                 t.circuit_open_until = None;
@@ -1165,7 +1179,7 @@ impl GatewayService {
             tokio::time::sleep(Duration::from_secs(25)).await;
             loop {
                 let cfg = KeepaliveConfig::load(&svc.db);
-                if cfg.enabled {
+                if cfg.enabled || cfg.daily_tasks_enabled {
                     let report = svc.run_keepalive_sweep(false, None).await;
                     if report.refreshed > 0
                         || report.heartbeats > 0
@@ -1305,6 +1319,13 @@ impl GatewayService {
         manual_force: bool,
         only_platform: Option<&str>,
     ) -> KeepaliveSweepReport {
+        let filter_plat = match only_platform.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match channel_spec(raw) {
+                Some(spec) => Some(spec.platform),
+                None => return KeepaliveSweepReport::default(),
+            },
+            None => None,
+        };
         if self
             .keepalive
             .sweeping
@@ -1325,7 +1346,6 @@ impl GatewayService {
         let cfg = KeepaliveConfig::load(&self.db);
         let strict_isolation = outbound::strict_proxy_isolation_enabled();
         let local_hour = current_local_hour(&self.db);
-        let filter_plat = only_platform.and_then(channel_spec).map(|s| s.platform);
         let mut report = KeepaliveSweepReport::default();
 
         // 预先查一次全部 key_providers，避免 10 个内置号池重复查 SQLite。
@@ -1343,42 +1363,40 @@ impl GatewayService {
                 }
             }
             let policy = cfg.resolve_channel(spec);
-            if !manual_force && !policy.enabled {
-                continue;
-            }
-            if !manual_force && self.is_channel_circuit_open(spec.platform) {
-                continue;
-            }
-            if !manual_force && cfg.is_channel_in_quiet_hours(&policy, local_hour) {
-                // 免打扰时段跳过非紧急会话心跳与探活；OAuth 临期续期仍正常放行以防断流
-                if matches!(
+            let in_quiet_skip = !manual_force
+                && cfg.is_channel_in_quiet_hours(&policy, local_hour)
+                && matches!(
                     spec.strategy,
                     KeepaliveStrategy::SessionHeartbeat | KeepaliveStrategy::HealthProbe
-                ) {
-                    continue;
-                }
-            }
+                );
+            let run_keepalive = manual_force
+                || (cfg.enabled
+                    && policy.enabled
+                    && !self.is_channel_circuit_open(spec.platform)
+                    && !in_quiet_skip);
 
-            if spec.group == "subscriptions" {
-                self.sweep_subscription_channel(
-                    spec,
-                    &policy,
-                    manual_force,
-                    strict_isolation,
-                    ide_cursor_email.as_deref(),
-                    &mut report,
-                )
-                .await;
-            } else {
-                self.sweep_builtin_pool_channel(
-                    spec,
-                    &policy,
-                    &all_providers,
-                    manual_force,
-                    strict_isolation,
-                    &mut report,
-                )
-                .await;
+            if run_keepalive {
+                if spec.group == "subscriptions" {
+                    self.sweep_subscription_channel(
+                        spec,
+                        &policy,
+                        manual_force,
+                        strict_isolation,
+                        ide_cursor_email.as_deref(),
+                        &mut report,
+                    )
+                    .await;
+                } else {
+                    self.sweep_builtin_pool_channel(
+                        spec,
+                        &policy,
+                        &all_providers,
+                        manual_force,
+                        strict_isolation,
+                        &mut report,
+                    )
+                    .await;
+                }
             }
 
             // 后台自动巡检融合每日签到/活动/额度同步（独立熔断器、独立错峰窗口，绝不影响令牌保活）
@@ -1434,6 +1452,7 @@ impl GatewayService {
         let margin = policy.refresh_margin_secs.unwrap_or(600);
         let cadence = policy.heartbeat_cadence_secs.unwrap_or(3600);
         let plat = spec.platform;
+        let half_open_probe = !manual_force && self.is_channel_half_open(plat);
 
         match plat {
             "cursor" => {
@@ -1445,6 +1464,9 @@ impl GatewayService {
                     .into_iter()
                     .filter(|a| a.archived_at.is_none())
                 {
+                    if !manual_force && self.is_channel_circuit_open(plat) {
+                        break;
+                    }
                     if ide_cursor_email.is_some_and(|em| em.eq_ignore_ascii_case(a.email.trim())) {
                         report.skipped += 1;
                         continue;
@@ -1479,8 +1501,15 @@ impl GatewayService {
                     } else {
                         SweepItemOutcome::NotDue
                     };
+                    let did_probe = !matches!(
+                        outcome,
+                        SweepItemOutcome::NotDue | SweepItemOutcome::IsolatedSkip(_)
+                    );
                     self.finish_account_outcome(plat, &id_str, &a.email, policy, outcome, report)
                         .await;
+                    if half_open_probe && did_probe {
+                        break;
+                    }
                 }
             }
             "chatgpt" => {
@@ -1491,6 +1520,9 @@ impl GatewayService {
                     .into_iter()
                     .filter(|a| a.enabled)
                 {
+                    if !manual_force && self.is_channel_circuit_open(plat) {
+                        break;
+                    }
                     let id = a.id.to_string();
                     let label = a.email.clone().unwrap_or_else(|| a.account_ref.clone());
                     if !self.begin_account_check(plat, &id, manual_force, report) {
@@ -1522,8 +1554,15 @@ impl GatewayService {
                             Err(e) => SweepItemOutcome::Error(format!("续期失败：{e}")),
                         }
                     };
+                    let did_probe = !matches!(
+                        outcome,
+                        SweepItemOutcome::NotDue | SweepItemOutcome::IsolatedSkip(_)
+                    );
                     self.finish_account_outcome(plat, &id, &label, policy, outcome, report)
                         .await;
+                    if half_open_probe && did_probe {
+                        break;
+                    }
                 }
             }
             "antigravity" => {
@@ -1534,6 +1573,9 @@ impl GatewayService {
                     .into_iter()
                     .filter(|a| a.enabled)
                 {
+                    if !manual_force && self.is_channel_circuit_open(plat) {
+                        break;
+                    }
                     let id = a.id.to_string();
                     let label = a.email.clone().unwrap_or_else(|| a.label.clone());
                     if !self.begin_account_check(plat, &id, manual_force, report) {
@@ -1564,8 +1606,15 @@ impl GatewayService {
                             Err(e) => SweepItemOutcome::Error(format!("续期失败：{e}")),
                         }
                     };
+                    let did_probe = !matches!(
+                        outcome,
+                        SweepItemOutcome::NotDue | SweepItemOutcome::IsolatedSkip(_)
+                    );
                     self.finish_account_outcome(plat, &id, &label, policy, outcome, report)
                         .await;
+                    if half_open_probe && did_probe {
+                        break;
+                    }
                 }
             }
             "claude" => {
@@ -1576,6 +1625,9 @@ impl GatewayService {
                     .into_iter()
                     .filter(|a| a.enabled)
                 {
+                    if !manual_force && self.is_channel_circuit_open(plat) {
+                        break;
+                    }
                     let id = a.id.to_string();
                     let label = a.email.clone().unwrap_or_else(|| a.label.clone());
                     if !self.begin_account_check(plat, &id, manual_force, report) {
@@ -1606,8 +1658,15 @@ impl GatewayService {
                             Err(e) => SweepItemOutcome::Error(format!("续期失败：{e}")),
                         }
                     };
+                    let did_probe = !matches!(
+                        outcome,
+                        SweepItemOutcome::NotDue | SweepItemOutcome::IsolatedSkip(_)
+                    );
                     self.finish_account_outcome(plat, &id, &label, policy, outcome, report)
                         .await;
+                    if half_open_probe && did_probe {
+                        break;
+                    }
                 }
             }
             "kiro" => {
@@ -1618,6 +1677,9 @@ impl GatewayService {
                     .into_iter()
                     .filter(|a| a.enabled)
                 {
+                    if !manual_force && self.is_channel_circuit_open(plat) {
+                        break;
+                    }
                     let id = a.id.to_string();
                     let label = a.email.clone().unwrap_or_else(|| a.label());
                     if !self.begin_account_check(plat, &id, manual_force, report) {
@@ -1648,8 +1710,15 @@ impl GatewayService {
                             Err(e) => SweepItemOutcome::Error(format!("续期失败：{e}")),
                         }
                     };
+                    let did_probe = !matches!(
+                        outcome,
+                        SweepItemOutcome::NotDue | SweepItemOutcome::IsolatedSkip(_)
+                    );
                     self.finish_account_outcome(plat, &id, &label, policy, outcome, report)
                         .await;
+                    if half_open_probe && did_probe {
+                        break;
+                    }
                 }
             }
             "qoder" => {
@@ -1660,6 +1729,9 @@ impl GatewayService {
                     .into_iter()
                     .filter(|a| a.enabled && a.has_credential())
                 {
+                    if !manual_force && self.is_channel_circuit_open(plat) {
+                        break;
+                    }
                     let id = a.id.to_string();
                     let label = a.email.clone().unwrap_or_else(|| a.label.clone());
                     if !self.begin_account_check(plat, &id, manual_force, report) {
@@ -1678,8 +1750,15 @@ impl GatewayService {
                             Err(e) => SweepItemOutcome::Error(format!("换新失败：{e}")),
                         }
                     };
+                    let did_probe = !matches!(
+                        outcome,
+                        SweepItemOutcome::NotDue | SweepItemOutcome::IsolatedSkip(_)
+                    );
                     self.finish_account_outcome(plat, &id, &label, policy, outcome, report)
                         .await;
+                    if half_open_probe && did_probe {
+                        break;
+                    }
                 }
             }
             "zcode" => {
@@ -1690,6 +1769,9 @@ impl GatewayService {
                     .into_iter()
                     .filter(|a| a.enabled)
                 {
+                    if !manual_force && self.is_channel_circuit_open(plat) {
+                        break;
+                    }
                     let id = a.id.to_string();
                     let label = a.label();
                     if !self.begin_account_check(plat, &id, manual_force, report) {
@@ -1717,8 +1799,15 @@ impl GatewayService {
                             Err(e) => SweepItemOutcome::Error(format!("CodingPlan 探活异常：{e}")),
                         }
                     };
+                    let did_probe = !matches!(
+                        outcome,
+                        SweepItemOutcome::NotDue | SweepItemOutcome::IsolatedSkip(_)
+                    );
                     self.finish_account_outcome(plat, &id, &label, policy, outcome, report)
                         .await;
+                    if half_open_probe && did_probe {
+                        break;
+                    }
                 }
             }
             _ => {}
@@ -1738,11 +1827,15 @@ impl GatewayService {
         let margin = policy.refresh_margin_secs.unwrap_or(600);
         let cadence = policy.heartbeat_cadence_secs.unwrap_or(1500);
         let auto_resync = policy.auto_resync_local;
+        let half_open_probe = !manual_force && self.is_channel_half_open(plat);
 
         for p in all_providers
             .iter()
             .filter(|p| p.enabled && p.api_format.builtin_pool_id() == Some(plat))
         {
+            if !manual_force && self.is_channel_circuit_open(plat) {
+                break;
+            }
             if !self.begin_account_check(plat, &p.id, manual_force, report) {
                 continue;
             }
@@ -1895,8 +1988,15 @@ impl GatewayService {
             }
 
             let outcome: SweepItemOutcome = pool_out.into();
+            let did_probe = !matches!(
+                outcome,
+                SweepItemOutcome::NotDue | SweepItemOutcome::IsolatedSkip(_)
+            );
             self.finish_account_outcome(plat, &p.id, &p.name, policy, outcome, report)
                 .await;
+            if half_open_probe && did_probe {
+                break;
+            }
         }
     }
 
@@ -2042,15 +2142,16 @@ impl GatewayService {
         bo.next_retry_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
 
         // 通道级熔断器
+        let now = Instant::now();
         let tel = m.channels.entry(platform.to_string()).or_default();
+        let was_open = tel.circuit_open_until.is_some_and(|until| until > now);
         tel.last_run_at = Some(now_iso());
         tel.total_errors += 1;
         tel.consecutive_failures = tel.consecutive_failures.saturating_add(1);
         tel.last_error = Some(detail.clone());
-        let tripped = tel.consecutive_failures >= policy.failure_threshold;
+        let tripped = tel.consecutive_failures >= policy.failure_threshold && !was_open;
         if tripped {
-            tel.circuit_open_until =
-                Some(Instant::now() + Duration::from_secs(policy.cooldown_secs));
+            tel.circuit_open_until = Some(now + Duration::from_secs(policy.cooldown_secs));
             tel.circuit_open_until_iso = Some(future_iso(policy.cooldown_secs));
         }
 
@@ -2081,6 +2182,19 @@ impl GatewayService {
             .is_some_and(|until| until > Instant::now())
     }
 
+    fn is_channel_half_open(&self, platform: &str) -> bool {
+        let now = Instant::now();
+        let m = self
+            .keepalive
+            .metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        m.channels
+            .get(platform)
+            .and_then(|t| t.circuit_open_until)
+            .is_some_and(|until| until <= now)
+    }
+
     fn cadence_due(&self, key: &str, cadence_secs: u64) -> bool {
         let m = self
             .keepalive
@@ -2102,64 +2216,83 @@ impl GatewayService {
         m.last_cadence_hit.insert(key.to_string(), Instant::now());
     }
 
-    /// 统计 18 个渠道各自的 `(enabled_count, total_count)`。
-    fn channel_account_counts(&self) -> HashMap<&'static str, (usize, usize)> {
-        let mut out: HashMap<&'static str, (usize, usize)> = HashMap::new();
+    /// 统计各渠道的 `(live_enabled_ids, total_count)`（供视图统计与账本过滤已删除/停用账号）。
+    fn channel_account_inventory(&self) -> HashMap<&'static str, (HashSet<String>, usize)> {
+        let mut out: HashMap<&'static str, (HashSet<String>, usize)> = HashMap::new();
         if let Ok(list) = self.accounts.repo.list() {
             let live: Vec<_> = list
                 .into_iter()
                 .filter(|a| a.archived_at.is_none())
                 .collect();
             let total = live.len();
-            let enabled = live
-                .iter()
+            let enabled: HashSet<String> = live
+                .into_iter()
                 .filter(|a| a.has_refresh || a.has_api_key)
-                .count();
+                .map(|a| a.id.to_string())
+                .collect();
             out.insert("cursor", (enabled, total));
         }
         if let Ok(list) = self.chatgpt.list() {
-            out.insert(
-                "chatgpt",
-                (list.iter().filter(|a| a.enabled).count(), list.len()),
-            );
+            let total = list.len();
+            let enabled: HashSet<String> = list
+                .into_iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.id.to_string())
+                .collect();
+            out.insert("chatgpt", (enabled, total));
         }
         if let Ok(list) = self.antigravity.list() {
-            out.insert(
-                "antigravity",
-                (list.iter().filter(|a| a.enabled).count(), list.len()),
-            );
+            let total = list.len();
+            let enabled: HashSet<String> = list
+                .into_iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.id.to_string())
+                .collect();
+            out.insert("antigravity", (enabled, total));
         }
         if let Ok(list) = self.claude.list() {
-            out.insert(
-                "claude",
-                (list.iter().filter(|a| a.enabled).count(), list.len()),
-            );
+            let total = list.len();
+            let enabled: HashSet<String> = list
+                .into_iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.id.to_string())
+                .collect();
+            out.insert("claude", (enabled, total));
         }
         if let Ok(list) = self.kiro.list() {
-            out.insert(
-                "kiro",
-                (list.iter().filter(|a| a.enabled).count(), list.len()),
-            );
+            let total = list.len();
+            let enabled: HashSet<String> = list
+                .into_iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.id.to_string())
+                .collect();
+            out.insert("kiro", (enabled, total));
         }
         if let Ok(list) = self.qoder.list() {
-            out.insert(
-                "qoder",
-                (list.iter().filter(|a| a.enabled).count(), list.len()),
-            );
+            let total = list.len();
+            let enabled: HashSet<String> = list
+                .into_iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.id.to_string())
+                .collect();
+            out.insert("qoder", (enabled, total));
         }
         if let Ok(list) = self.zcode.list() {
-            out.insert(
-                "zcode",
-                (list.iter().filter(|a| a.enabled).count(), list.len()),
-            );
+            let total = list.len();
+            let enabled: HashSet<String> = list
+                .into_iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.id.to_string())
+                .collect();
+            out.insert("zcode", (enabled, total));
         }
         if let Ok(providers) = key_providers::list(&self.db) {
             for p in providers {
                 if let Some(plat) = p.api_format.builtin_pool_id() {
-                    let e = out.entry(plat).or_insert((0, 0));
+                    let e = out.entry(plat).or_insert_with(|| (HashSet::new(), 0));
                     e.1 += 1;
                     if p.enabled {
-                        e.0 += 1;
+                        e.0.insert(p.id);
                     }
                 }
             }
@@ -2292,5 +2425,83 @@ mod tests {
 
         let catpaw = channel_spec("catpaw").unwrap();
         assert!(!cfg.resolve_channel(catpaw).daily_enabled);
+    }
+
+    fn test_gateway_for_keepalive() -> Arc<GatewayService> {
+        use crate::service::SubscriptionServices;
+        use aetherhub_accounts::AccountsService;
+        use aetherhub_antigravity::AntigravityService;
+        use aetherhub_chatgpt::ChatGptService;
+        use aetherhub_claude::ClaudeService;
+        use aetherhub_cursor::Cursor;
+        use aetherhub_gemini_web::GeminiWebService;
+        use aetherhub_kiro::KiroService;
+        use aetherhub_mesh::{MeshConfig, MeshService};
+        use aetherhub_qoder::QoderService;
+        use aetherhub_store::{SecretStore, SqliteSecrets};
+        use aetherhub_zcode::ZcodeService;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(dir.path().join("keepalive.db")).unwrap());
+        let secrets: Arc<dyn SecretStore> = Arc::new(SqliteSecrets::new(db.clone()));
+        let cursor = Arc::new(Cursor::at(dir.path().join("cursor")));
+        let accounts = Arc::new(AccountsService::new(db.clone(), secrets.clone()));
+        let subs = SubscriptionServices {
+            chatgpt: Arc::new(ChatGptService::new(db.clone(), secrets.clone())),
+            kiro: Arc::new(KiroService::new(db.clone(), secrets.clone())),
+            zcode: Arc::new(ZcodeService::new(db.clone(), secrets.clone())),
+            qoder: Arc::new(QoderService::new(db.clone(), secrets.clone())),
+            claude: Arc::new(ClaudeService::new(db.clone(), secrets.clone())),
+            antigravity: Arc::new(AntigravityService::new(db.clone(), secrets.clone())),
+            gemini_web: Arc::new(GeminiWebService::new(db.clone(), secrets.clone())),
+            mesh: Arc::new(MeshService::new(MeshConfig::default())),
+        };
+        std::mem::forget(dir);
+        Arc::new(GatewayService::with_services(
+            db, secrets, cursor, accounts, subs,
+        ))
+    }
+
+    #[tokio::test]
+    async fn unknown_platform_never_wipes_circuits_and_circuit_event_fires_once() {
+        let svc = test_gateway_for_keepalive();
+        let wb = channel_spec("workbuddy").unwrap();
+        let mut pol = KeepaliveConfig::default().resolve_channel(wb);
+        pol.failure_threshold = 2;
+        pol.cooldown_secs = 600;
+
+        // 1. Failure #1 -> closed; #2 -> opens and emits 1 "circuit" event; #3 -> already open, no duplicate "circuit"
+        svc.record_failure("workbuddy", "workbuddy:a1", "WB-1", &pol, "err1".into());
+        assert!(!svc.is_channel_circuit_open("workbuddy"));
+        svc.record_failure("workbuddy", "workbuddy:a2", "WB-2", &pol, "err2".into());
+        assert!(svc.is_channel_circuit_open("workbuddy"));
+        svc.record_failure("workbuddy", "workbuddy:a3", "WB-3", &pol, "err3".into());
+        assert!(svc.is_channel_circuit_open("workbuddy"));
+
+        let st = svc.keepalive_status();
+        let circuit_events = st
+            .recent_events
+            .iter()
+            .filter(|e| e.platform == "workbuddy" && e.action == "circuit")
+            .count();
+        assert_eq!(
+            circuit_events, 1,
+            "circuit event must fire only on closed->open transition"
+        );
+
+        // 2. Unknown platform in reset/sweep must return early without wiping workbuddy's open circuit
+        let _ = svc.keepalive_reset_circuit(Some("nonexistent_platform_xyz"));
+        assert!(
+            svc.is_channel_circuit_open("workbuddy"),
+            "unknown platform must not wipe all channel circuits"
+        );
+        let sweep = svc
+            .run_keepalive_sweep(true, Some("nonexistent_platform_xyz"))
+            .await;
+        assert_eq!(sweep.checked, 0);
+
+        // 3. Valid platform resets cleanly
+        let _ = svc.keepalive_reset_circuit(Some("workbuddy"));
+        assert!(!svc.is_channel_circuit_open("workbuddy"));
     }
 }

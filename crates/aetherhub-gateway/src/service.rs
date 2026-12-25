@@ -1595,7 +1595,7 @@ impl GatewayService {
             reg = reg.with(Channel {
                 id: channel::GROKBOT,
                 platform: channel::GROKBOT,
-                label: "Grok Bot 反代",
+                label: "Cursor (Grok Bot)",
                 vendor: "grokbot",
                 prefixes: crate::grokbot::ROUTE_PREFIXES,
                 lane: self.grokbot_lane.clone(),
@@ -1710,6 +1710,44 @@ impl GatewayService {
                 })
             })
             .collect();
+
+        // 内置 Cursor (Grok Bot) 原生反代通道：复用本机已导入的 Cursor 账号池，只要有可用号就纳入快照与模型广场。
+        if !seen_ids.contains(channel::GROKBOT) {
+            if let Some(ch) = reg.get(channel::GROKBOT) {
+                if ch.gate.ready() {
+                    seen_ids.insert(ch.id.to_string());
+                    let lane_snap = self.grokbot_lane.snapshot();
+                    let members = lane_snap
+                        .candidates
+                        .iter()
+                        .map(|c| Member {
+                            id: c.label.clone(),
+                            label: c.label.clone(),
+                        })
+                        .collect();
+                    out.push(ChannelSnapshot {
+                        id: ch.id,
+                        platform: ch.platform,
+                        label: ch.label,
+                        vendor: ch.vendor,
+                        multiplier_bps: 10_000,
+                        members,
+                        ready: true,
+                        media_ready: false,
+                        lane: lane_snap,
+                        chat_models: ch
+                            .gate
+                            .models(Capability::Chat)
+                            .into_iter()
+                            .map(|id| channel::qualify(ch.id, &id))
+                            .collect(),
+                        image_models: Vec::new(),
+                        video_models: Vec::new(),
+                        prefixes: ch.prefixes.to_vec(),
+                    });
+                }
+            }
+        }
 
         let all_providers = aetherhub_store::key_providers::list(&self.db).unwrap_or_default();
         for spec in provider::BUILTIN_POOL_SPECS {
@@ -1894,7 +1932,10 @@ impl GatewayService {
         let current = self.settings().default_channel;
         let adopt_default = taken.is_empty()
             && current != channel::MESH
-            && (current == channel::CURSOR || self.store.get(&current).is_none());
+            && self
+                .view()
+                .get(&current)
+                .is_none_or(|ch| ch.gate.unavailable_reason().is_some());
         self.store
             .create_with_multiplier(&id, info.id, &label, members, input.multiplier_bps)?;
         if adopt_default {
@@ -2176,8 +2217,8 @@ impl GatewayService {
                     } else {
                         channel::qualify(ch.id, &id)
                     };
-                    let (series_id, variant) = if let Some(base) = id.strip_suffix("-thinking") {
-                        (base.to_string(), "thinking".to_string())
+                    let (series_id, variant) = if modality == "chat" {
+                        crate::models::split_reasoning_variant(&id)
                     } else {
                         (id.clone(), "standard".to_string())
                     };
@@ -2657,9 +2698,21 @@ impl GatewayService {
                 .or_else(|| bindings.get(&format!("provider:{id}")))
                 .cloned()
         };
-        let lookup_pin = |label: &str, id: &str| -> Option<String> {
+        let lookup_pin = |plat: &str, label: &str, id: &str| -> Option<String> {
             policy
-                .pinned_machine_id(label)
+                .pinned_machine_id(&format!("{plat}:{label}"))
+                .or_else(|| policy.pinned_machine_id(&format!("{plat}:{id}")))
+                .or_else(|| {
+                    (plat == channel::CURSOR)
+                        .then(|| format!("{}:{label}", channel::GROKBOT))
+                        .and_then(|k| policy.pinned_machine_id(&k))
+                })
+                .or_else(|| {
+                    (plat == channel::CURSOR)
+                        .then(|| format!("{}:{id}", channel::GROKBOT))
+                        .and_then(|k| policy.pinned_machine_id(&k))
+                })
+                .or_else(|| policy.pinned_machine_id(label))
                 .or_else(|| policy.pinned_machine_id(id))
                 .map(str::to_string)
         };
@@ -2734,7 +2787,7 @@ impl GatewayService {
                         tier: a.membership.clone(),
                         quota_pct,
                         bound_proxy_node_id: lookup_proxy("cursor", &id),
-                        pinned_machine_id: lookup_pin(&a.email, &id),
+                        pinned_machine_id: lookup_pin(channel::CURSOR, &a.email, &id),
                         grokbot_eligible,
                     });
                 }
@@ -2876,7 +2929,7 @@ impl GatewayService {
                         tier,
                         quota_pct,
                         bound_proxy_node_id: lookup_proxy(plat, &a.id),
-                        pinned_machine_id: lookup_pin(&a.label, &a.id),
+                        pinned_machine_id: lookup_pin(plat, &a.label, &a.id),
                         grokbot_eligible: false,
                     });
                 }
@@ -2933,7 +2986,7 @@ impl GatewayService {
                         tier: Some(label.to_string()),
                         quota_pct: None,
                         bound_proxy_node_id: lookup_proxy(plat, &p.id),
-                        pinned_machine_id: lookup_pin(&p.name, &p.id),
+                        pinned_machine_id: lookup_pin(plat, &p.name, &p.id),
                         grokbot_eligible: false,
                     }
                 })
@@ -2997,7 +3050,7 @@ impl GatewayService {
                         tier: Some(p.api_format.as_str().to_string()),
                         quota_pct: None,
                         bound_proxy_node_id: lookup_proxy(channel::PROVIDER, &p.id),
-                        pinned_machine_id: lookup_pin(&p.name, &p.id),
+                        pinned_machine_id: lookup_pin(channel::PROVIDER, &p.name, &p.id),
                         grokbot_eligible: false,
                     }
                 })
@@ -3093,9 +3146,11 @@ impl GatewayService {
                     .or_else(|| stored.iter().find(|c| c.platform == plat));
                 let members = self.resolve_members(&plat, &account_ids)?;
                 let current_default = self.settings().default_channel;
-                let default_is_tombstone = current_default == channel::CURSOR
-                    || (current_default != channel::MESH
-                        && self.store.get(&current_default).is_none());
+                let default_is_tombstone = current_default != channel::MESH
+                    && self
+                        .view()
+                        .get(&current_default)
+                        .is_none_or(|ch| ch.gate.unavailable_reason().is_some());
 
                 if let Some(ch) = primary {
                     let before = ch.members.list();

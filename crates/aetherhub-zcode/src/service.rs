@@ -658,23 +658,37 @@ impl ZcodeService {
             if acct.plan == ZcodePlan::CodingPlan {
                 has_coding_plan = true;
                 if let Ok(Some(secret)) = self.repo.secret(&acct.id, ZcodeSecret::ApiKey) {
-                    let key = secret.expose().to_string();
+                    let key = (acct.provider, secret.expose().to_string());
                     if !seen_keys.insert(key) {
-                        // 相同 API Key 的重复账号，修剪掉
+                        // 相同服务商且相同 API Key 的重复账号，修剪掉
                         to_remove.push(acct.id.clone());
                     }
                 }
             }
         }
 
-        // 若已有 coding-plan 账号，修剪掉冗余的同一邮箱 start-plan 账号
+        // 若已有同服务商同邮箱的 coding-plan 账号，修剪掉冗余的 start-plan 账号；
+        // 绝不误删 email=None 或跨服务商的 start-plan 账号。
         if has_coding_plan {
             for acct in &accounts {
                 if acct.plan == ZcodePlan::StartPlan {
+                    let Some(acct_email) = acct
+                        .email
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty())
+                    else {
+                        continue;
+                    };
                     let same_email_coding = accounts.iter().any(|other| {
                         other.id != acct.id
                             && other.plan == ZcodePlan::CodingPlan
-                            && (other.email == acct.email || acct.email.is_none())
+                            && other.provider == acct.provider
+                            && other
+                                .email
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|e| e.eq_ignore_ascii_case(acct_email))
                     });
                     if same_email_coding {
                         to_remove.push(acct.id.clone());
@@ -778,9 +792,12 @@ impl ZcodeService {
                         .filter(|acct| live.iter().any(|item| item.id == acct.id))
                         .cloned()
                         .collect();
-                    if !survivors.is_empty() {
-                        report.accounts = survivors;
+                    if survivors.is_empty() {
+                        return Err(AppError::invalid(
+                            "导入的 ZCode 账号已被去重清理（与现有同服务商同邮箱编码套餐或 API Key 重复）。",
+                        ));
                     }
+                    report.accounts = survivors;
                 }
             }
         }
@@ -943,7 +960,7 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].plan, ZcodePlan::CodingPlan);
 
-        // Importing via import_text also prunes redundant StartPlan entries
+        // Anonymous StartPlan (email=None) must NOT be deleted blindly, while same-email StartPlan IS pruned on import
         reopened
             .repo
             .upsert(
@@ -959,16 +976,36 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(reopened.list().unwrap().len(), 2);
+        reopened
+            .repo
+            .upsert(
+                &ImportedAccount {
+                    provider: ZcodeProvider::Zai,
+                    plan: ZcodePlan::StartPlan,
+                    family: None,
+                    account_uuid: Some("u-dup".into()),
+                    email: Some("dev@example.com".into()),
+                    api_key: None,
+                    jwt: Some("dup.jwt.sig".into()),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(reopened.list().unwrap().len(), 3);
 
         reopened
             .import_text("other123.secret456", ZcodeProvider::Zai, None)
             .unwrap();
         let after_import = reopened.list().unwrap();
+        // Same-email StartPlan ("dev@example.com") pruned; anonymous StartPlan ("u-anon") safely kept
+        assert!(!after_import
+            .iter()
+            .any(|acct| acct.plan == ZcodePlan::StartPlan
+                && acct.email.as_deref() == Some("dev@example.com")));
         assert!(after_import
             .iter()
-            .all(|acct| acct.plan == ZcodePlan::CodingPlan));
-        assert_eq!(after_import.len(), 2);
+            .any(|acct| acct.plan == ZcodePlan::StartPlan && acct.email.is_none()));
+        assert_eq!(after_import.len(), 3);
     }
 
     fn spawn_one_shot_http(status_line: &'static str, body: &'static str) -> String {

@@ -622,13 +622,13 @@ pub fn is_token_expired(raw_key: &str, skew_secs: i64) -> bool {
 /// - `12153`：会话已失效 → `Auth (401)`。
 pub fn classify_workbuddy_error(name: &str, status: u16, body: &str) -> Option<UpstreamError> {
     let trimmed = body.trim();
-    let parsed_json = if trimmed.starts_with('{') {
+    let mut parsed_json = if trimmed.starts_with('{') {
         serde_json::from_str::<Value>(trimmed).ok()
     } else {
         None
     };
 
-    let json_code: Option<String> = parsed_json.as_ref().and_then(|v| {
+    let extract_json_code = |v: &Value| -> Option<String> {
         for ptr in [
             "/code",
             "/error/code",
@@ -646,26 +646,57 @@ pub fn classify_workbuddy_error(name: &str, status: u16, body: &str) -> Option<U
             }
         }
         None
-    });
+    };
+    let is_clean_completion_obj = |v: &Value| -> bool {
+        let code_clean = matches!(extract_json_code(v).as_deref(), None | Some("0"));
+        if !code_clean {
+            return false;
+        }
+        let has_non_empty_choices = v
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let is_chat_object = matches!(
+            v.get("object").and_then(Value::as_str),
+            Some("chat.completion" | "chat.completion.chunk")
+        ) && v.get("choices").is_none_or(Value::is_array);
+        has_non_empty_choices || is_chat_object
+    };
 
-    // 仅当 HTTP 200 且无非零业务码、且存在非空 choices 数组（或无错误码的 completion chunk）时直接放行，
-    // 防止 `{"code":11140,"choices":null}` 被误判成成功响应。
-    let biz_code_clean = matches!(json_code.as_deref(), None | Some("0"));
-    if status == 200 && biz_code_clean {
+    if status == 200 {
         if let Some(ref v) = parsed_json {
-            let has_non_empty_choices = v
-                .get("choices")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| !arr.is_empty());
-            let is_chat_object = matches!(
-                v.get("object").and_then(Value::as_str),
-                Some("chat.completion" | "chat.completion.chunk")
-            ) && v.get("choices").is_none_or(Value::is_array);
-            if has_non_empty_choices || is_chat_object {
+            if is_clean_completion_obj(v) {
+                return None;
+            }
+        } else {
+            let mut saw_sse_line = false;
+            for line in trimmed.lines() {
+                let lt = line.trim();
+                if lt.starts_with("data:") || lt.starts_with("event:") || lt.starts_with(':') {
+                    saw_sse_line = true;
+                }
+                let Some(rest) = lt.strip_prefix("data:") else {
+                    continue;
+                };
+                let candidate = rest.trim();
+                if candidate.starts_with('{') {
+                    if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+                        if is_clean_completion_obj(&v) {
+                            return None;
+                        }
+                        if parsed_json.is_none() && extract_json_code(&v).is_some() {
+                            parsed_json = Some(v);
+                        }
+                    }
+                }
+            }
+            if saw_sse_line && parsed_json.is_none() {
                 return None;
             }
         }
     }
+
+    let json_code: Option<String> = parsed_json.as_ref().and_then(extract_json_code);
 
     let err_msg_lower = parsed_json
         .as_ref()
@@ -693,13 +724,15 @@ pub fn classify_workbuddy_error(name: &str, status: u16, body: &str) -> Option<U
         .unwrap_or_else(|| body.to_ascii_lowercase());
 
     let now_ms = now_unix_ms();
+    let allow_raw_scan = status != 200;
     let has_code = |code: &str| {
         json_code.as_deref() == Some(code)
-            || body.contains(&format!("\"code\":{code}"))
-            || body.contains(&format!("\"code\": {code}"))
-            || body.contains(&format!("\"code\":\"{code}\""))
-            || body.contains(&format!("\"code\": \"{code}\""))
-            || body.contains(&format!("code={code}"))
+            || (allow_raw_scan
+                && (body.contains(&format!("\"code\":{code}"))
+                    || body.contains(&format!("\"code\": {code}"))
+                    || body.contains(&format!("\"code\":\"{code}\""))
+                    || body.contains(&format!("\"code\": \"{code}\""))
+                    || body.contains(&format!("code={code}"))))
     };
     if has_code("11140") {
         let is_soft_rate_limit = err_msg_lower.contains("rate-limit")
@@ -1330,6 +1363,9 @@ pub async fn refresh_if_due(
     let creds = WorkBuddyCredentials::parse(&latest_raw);
     let now2 = now_unix_secs();
     if !is_due_for_refresh(&creds, clamped_margin, now2) {
+        if latest_raw.trim() != raw_key.trim() && !creds.access_token.trim().is_empty() {
+            return Ok(Some(latest_raw));
+        }
         return Ok(None);
     }
     let Some(rt) = creds.refresh_token.clone().filter(|s| !s.trim().is_empty()) else {
@@ -1943,6 +1979,10 @@ fn probe_dynamic_wb_at_rest_key() -> Option<([u8; 32], String)> {
     static CACHED: OnceLock<Option<([u8; 32], String)>> = OnceLock::new();
     CACHED
         .get_or_init(|| {
+            #[cfg_attr(
+                not(any(target_os = "macos", target_os = "windows")),
+                allow(unused_mut)
+            )]
             let mut candidates: Vec<PathBuf> = Vec::new();
             #[cfg(target_os = "macos")]
             {
@@ -3132,7 +3172,7 @@ pub fn build_headers_for_scope_with_conv(
 fn billing_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)x-anthropic-billing-header:[^;\n]*;?\s*").expect("valid regex")
+        Regex::new(r#"(?i)x-anthropic-billing-header:[^;\n"}\\]*;?\s*"#).expect("valid regex")
     })
 }
 
@@ -3143,7 +3183,7 @@ fn bare_billing_header_re() -> &'static Regex {
 
 fn cc_kv_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bcc_[a-z0-9_]+=[^;\n]*;?\s*").expect("valid regex"))
+    RE.get_or_init(|| Regex::new(r#"(?i)\bcc_[a-z0-9_]+=[^;\n"}\\]*;?\s*"#).expect("valid regex"))
 }
 
 fn deepseek_harness_re() -> &'static Regex {
@@ -4311,5 +4351,62 @@ mod tests {
         assert!(hdrs
             .iter()
             .any(|(k, v)| k == "X-Conversation-ID" && v == "sticky-conv-uuid-1234"));
+    }
+
+    #[tokio::test]
+    async fn workbuddy_sse_200_refresh_rotation_and_tool_args_json_preserved() {
+        // 1. HTTP 200 正常 SSE 流含错误码正文不得误报错误
+        let ok_sse = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"code=11140 \\\"code\\\":14018\"}}]}\n\ndata: [DONE]\n\n";
+        assert!(classify_workbuddy_error("wb-1", 200, ok_sse).is_none());
+
+        // HTTP 200 SSE 错误帧仍能被捕获
+        let err_sse = "data: {\"code\":11140,\"msg\":\"restricted\"}\n\n";
+        let err = classify_workbuddy_error("wb-1", 200, err_sse).unwrap();
+        assert_eq!(err.kind, UpstreamKind::Quota);
+
+        // 2. tool_calls arguments 中的指纹脱敏不能吞掉 JSON 的 `"`、`}`、`\`
+        let mut body = json!({
+            "model": "glm-5.3",
+            "messages": [{
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "run",
+                        "arguments": "{\"cmd\":\"x-anthropic-billing-header:abc; cc_ver=1.2\\nnext\"}"
+                    }
+                }]
+            }]
+        });
+        sanitize_chat_body(&mut body, false);
+        let cleaned_args = body["messages"][0]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        let parsed_args: Value = serde_json::from_str(cleaned_args)
+            .expect("tool_calls arguments must remain valid JSON after sanitization");
+        assert_eq!(parsed_args["cmd"].as_str().unwrap(), "\nnext");
+
+        // 3. refresh_if_due 锁内发现并发协程已轮换出未过期令牌时，必须返回 Ok(Some(latest_raw))
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db);
+        let stale_raw = json!({
+            "accessToken": "wb_stale",
+            "refreshToken": "rt_stale",
+            "expiresAt": 1000
+        })
+        .to_string();
+        let rotated_raw = json!({
+            "accessToken": "wb_rotated",
+            "refreshToken": "rt_rotated",
+            "expiresAt": 4_102_444_800i64
+        })
+        .to_string();
+        super::super::persist_provider_secret(&secrets, "wb-rot-1", &rotated_raw).unwrap();
+        let out = refresh_if_due("wb-rot-1", &stale_raw, "http://127.0.0.1:1", &secrets, 120)
+            .await
+            .unwrap();
+        assert_eq!(out.as_deref(), Some(rotated_raw.as_str()));
     }
 }

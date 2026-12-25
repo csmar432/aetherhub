@@ -315,6 +315,58 @@ pub fn chatgpt_catalog(chat_models: &[String]) -> Vec<CatalogEntry> {
     chat.chain(images).collect()
 }
 
+/// 拆出主模型与思考/推理档位后缀（`claude-opus-5-5-high` → `("claude-opus-5-5", "high")`）。
+///
+/// 只剥离思考/推理强度档位（`-thinking*` / `-tiered*` / `-minimal` / `-low` / `-medium` /
+/// `-high` / `-xhigh` / `-max-fast` / 推理家族的 `-max`），不误伤真正的独立型号（如
+/// `qwen4-max`、`qwen3.8-max`、`gemini-3.1-flash-lite`、`gpt-5.4-mini`、`minimax-m4`）。
+pub fn split_reasoning_variant(id: &str) -> (String, String) {
+    let trimmed = id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "-thinking-max-fast",
+        "-thinking-xhigh",
+        "-thinking-high",
+        "-thinking-medium",
+        "-thinking-low",
+        "-thinking-max",
+        "-thinking-minimal",
+        "-tiered-xhigh",
+        "-tiered-high",
+        "-tiered-medium",
+        "-tiered-low",
+        "-tiered",
+        "-max-fast",
+        "-thinking",
+        "-thought",
+        "-xhigh",
+        "-minimal",
+        "-medium",
+        "-high",
+        "-low",
+    ];
+    for suf in SUFFIXES {
+        if lower.ends_with(suf) && trimmed.len() > suf.len() + 2 {
+            let cut = trimmed.len() - suf.len();
+            return (trimmed[..cut].to_string(), suf[1..].to_string());
+        }
+    }
+    if lower.ends_with("-max") && trimmed.len() > 6 {
+        let base_lower = &lower[..lower.len() - 4];
+        let is_reasoning_family = base_lower.starts_with("claude-")
+            || base_lower.starts_with("gpt-")
+            || base_lower.starts_with("gemini-")
+            || base_lower.starts_with("grok-")
+            || base_lower.starts_with("o1")
+            || base_lower.starts_with("o3");
+        if is_reasoning_family {
+            let cut = trimmed.len() - 4;
+            return (trimmed[..cut].to_string(), "max".to_string());
+        }
+    }
+    (trimmed.to_string(), "standard".to_string())
+}
+
 /// 把一条目录项的 id / series 写成 `{通道}/{模型}`。已经带前缀的不叠。
 pub fn qualify_entry(channel: &str, mut entry: CatalogEntry) -> CatalogEntry {
     let raw_id = entry.id.clone();
@@ -637,5 +689,49 @@ mod tests {
             "不是日期不能砍"
         );
         assert_eq!(strip_version_suffix("grok-4.6"), "grok-4.6");
+    }
+
+    #[test]
+    fn split_reasoning_variant_folds_tiers_without_touching_product_names() {
+        assert_eq!(
+            split_reasoning_variant("claude-opus-5-5-low"),
+            ("claude-opus-5-5".into(), "low".into())
+        );
+        assert_eq!(
+            split_reasoning_variant("claude-opus-5-5-medium"),
+            ("claude-opus-5-5".into(), "medium".into())
+        );
+        assert_eq!(
+            split_reasoning_variant("claude-opus-5-5-high"),
+            ("claude-opus-5-5".into(), "high".into())
+        );
+        assert_eq!(
+            split_reasoning_variant("claude-opus-5-5-thinking"),
+            ("claude-opus-5-5".into(), "thinking".into())
+        );
+        assert_eq!(
+            split_reasoning_variant("gemini-4-neon-xhigh"),
+            ("gemini-4-neon".into(), "xhigh".into())
+        );
+        assert_eq!(
+            split_reasoning_variant("gemini-4-hydrogen-tiered-xhigh"),
+            ("gemini-4-hydrogen".into(), "tiered-xhigh".into())
+        );
+        assert_eq!(
+            split_reasoning_variant("claude-opus-5-thinking-max-fast"),
+            ("claude-opus-5".into(), "thinking-max-fast".into())
+        );
+        assert_eq!(
+            split_reasoning_variant("qwen4-max"),
+            ("qwen4-max".into(), "standard".into())
+        );
+        assert_eq!(
+            split_reasoning_variant("qwen3.8-max"),
+            ("qwen3.8-max".into(), "standard".into())
+        );
+        assert_eq!(
+            split_reasoning_variant("gemini-3.1-flash-lite"),
+            ("gemini-3.1-flash-lite".into(), "standard".into())
+        );
     }
 }

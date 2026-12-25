@@ -62,6 +62,7 @@ pub struct AccountsService {
     default_http: reqwest::Client,
     http: RwLock<reqwest::Client>,
     proxy_url: RwLock<Option<String>>,
+    proxy_error: RwLock<Option<String>>,
     proxy_clients: Mutex<HashMap<String, reqwest::Client>>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// 批量刷的单飞闸。前端的 busy 标记是组件局部的（切个 tab 再回来就重置了），
@@ -78,6 +79,7 @@ impl AccountsService {
             default_http: http.clone(),
             http: RwLock::new(http),
             proxy_url: RwLock::new(None),
+            proxy_error: RwLock::new(None),
             proxy_clients: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             refreshing: AtomicBool::new(false),
@@ -94,14 +96,34 @@ impl AccountsService {
                 return;
             }
         }
-        let next = usage::http_client_with_proxy(clean.as_deref());
-        *self.http.write().unwrap_or_else(|e| e.into_inner()) = next;
+        match usage::http_client_with_proxy(clean.as_deref()) {
+            Ok(next) => {
+                *self.http.write().unwrap_or_else(|e| e.into_inner()) = next;
+                *self.proxy_error.write().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            Err(err) => {
+                tracing::warn!(%err, proxy = ?clean, "Cursor 全局出站代理地址无效，启用 Fail-Closed 阻断");
+                *self.proxy_error.write().unwrap_or_else(|e| e.into_inner()) = Some(err.message);
+            }
+        }
         *self.proxy_url.write().unwrap_or_else(|e| e.into_inner()) = clean;
     }
 
     /// 返回当前生效的（含可选出站代理的）HTTP 客户端克隆。
     pub fn client(&self) -> reqwest::Client {
         self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn client_checked(&self) -> Result<reqwest::Client> {
+        if let Some(msg) = self
+            .proxy_error
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(AppError::invalid(msg));
+        }
+        Ok(self.client())
     }
 
     fn current_proxy(&self) -> Option<String> {
@@ -178,10 +200,10 @@ impl AccountsService {
     ) -> Result<reqwest::Client> {
         let resolved = self.resolve_account_proxy_checked(id, account)?;
         let Some(bound_url) = resolved else {
-            return Ok(self.client());
+            return self.client_checked();
         };
         if self.current_proxy().as_deref() == Some(bound_url.as_str()) {
-            return Ok(self.client());
+            return self.client_checked();
         }
         let mut cache = self.proxy_clients.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = cache.get(&bound_url) {
@@ -190,7 +212,7 @@ impl AccountsService {
         if cache.len() >= 64 {
             cache.clear();
         }
-        let built = usage::http_client_with_proxy(Some(&bound_url));
+        let built = usage::http_client_with_proxy(Some(&bound_url))?;
         cache.insert(bound_url, built.clone());
         Ok(built)
     }
@@ -945,8 +967,8 @@ impl AccountsService {
             tok_email.to_string()
         } else {
             let http = match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(url) => usage::http_client_with_proxy(Some(url)),
-                None => self.client(),
+                Some(url) => usage::http_client_with_proxy(Some(url))?,
+                None => self.client_checked()?,
             };
             token::resolve_email_from_token(&http, tokens.access_token.expose()).await?
         };
@@ -964,6 +986,7 @@ impl AccountsService {
         if let Some(user_id) = token::extract_user_id(tokens.access_token.expose()) {
             self.repo.set_workos_user_id(&account.id, &user_id)?;
         }
+        self.repo.mark_active_clear_error(&account.id)?;
         self.repo.get(&account.id)
     }
 

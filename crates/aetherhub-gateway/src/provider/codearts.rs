@@ -18,10 +18,12 @@
 //! 2. 冒号分段：`ak:sk`、`ak:sk:security_token` 或 `ak:sk:security_token:auth_token`
 //! 3. 裸 token：直接走 `x-auth-token` + `Bearer`（兼容代理转发场景）
 
+#[cfg(not(windows))]
+use super::common::user_home_dir;
 use super::common::{
     async_lock_for, hex_lower, jwt_claim_identity, now_unix_ms, now_unix_secs,
     provider_matches_local_identity, sha256_hex, short_identity_suffix,
-    upsert_local_pool_provider_with_identity, user_home_dir,
+    upsert_local_pool_provider_with_identity,
 };
 use crate::error::{UpstreamError, UpstreamKind};
 use aetherhub_core::{AppError, Result};
@@ -1985,15 +1987,11 @@ pub fn classify_codearts_error(name: &str, status: u16, body: &str) -> Option<Up
     }
 
     if has_code("TM.00001050")
-        || has_code("4291")
+        || error_code.is_some_and(|c| c.eq_ignore_ascii_case("4291"))
         || error_msg.is_some_and(|m| m.contains("积分已耗尽"))
         || (allow_raw_scan && body.contains("积分已耗尽"))
     {
-        let code_str = error_code.unwrap_or(if body.contains("4291") {
-            "4291"
-        } else {
-            "TM.00001050"
-        });
+        let code_str = error_code.unwrap_or("TM.00001050");
         let detail = error_msg.unwrap_or("积分已耗尽");
         return Some(
             UpstreamError::new(
@@ -3162,5 +3160,24 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn codearts_4291_only_matches_parsed_error_code() {
+        let false_pos = classify_codearts_error(
+            "ca-1",
+            500,
+            r#"{"error_code":"APIG.0500","error_msg":"backend timeout request_id=req-942918"}"#,
+        )
+        .unwrap();
+        assert_ne!(false_pos.kind, UpstreamKind::Quota);
+
+        let exact = classify_codearts_error(
+            "ca-1",
+            429,
+            r#"{"error_code":"4291","error_msg":"quota exceeded"}"#,
+        )
+        .unwrap();
+        assert_eq!(exact.kind, UpstreamKind::Quota);
     }
 }

@@ -138,7 +138,7 @@ export function LocalBackups() {
         </span>
       </header>
       <p className="set-sect-sub">
-        整库快照，含明文凭证，仅本机用户可读 · <code className="mono">~/.roviix/backups</code>
+        整库快照，含明文凭证，仅本机用户可读 · <code className="mono">~/.aetherhub/backups</code>
       </p>
 
       {list === null ? (

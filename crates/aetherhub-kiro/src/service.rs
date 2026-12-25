@@ -320,14 +320,34 @@ fn imported_from_object(v: &serde_json::Value) -> Option<Imported> {
 
 fn parse_dashed(raw: &str) -> Option<Imported> {
     let mut out = Imported::default();
+    let mut opaques: Vec<String> = Vec::new();
     for part in raw.split("----").map(str::trim).filter(|p| !p.is_empty()) {
         if part.contains('@') || part.contains(char::is_whitespace) {
             continue;
         }
         if looks_like_jwt(part) && out.access_token.is_none() {
             out.access_token = Some(part.to_string());
-        } else if looks_like_opaque_token(part) && out.refresh_token.is_none() {
-            out.refresh_token = Some(part.to_string());
+        } else if looks_like_opaque_token(part) {
+            if part.starts_with("aor") && out.refresh_token.is_none() {
+                out.refresh_token = Some(part.to_string());
+            } else if part.starts_with("aoa") && out.access_token.is_none() {
+                out.access_token = Some(part.to_string());
+            } else {
+                opaques.push(part.to_string());
+            }
+        }
+    }
+    let refresh_from_prefix = out.refresh_token.is_some();
+    for tok in opaques {
+        if out.refresh_token.is_none() {
+            out.refresh_token = Some(tok);
+        } else if out.access_token.is_none() {
+            if refresh_from_prefix {
+                out.access_token = Some(tok);
+            } else {
+                // 两段无前缀不透明 token（access----refresh）时，第一段为 access，第二段为 refresh
+                out.access_token = out.refresh_token.replace(tok);
+            }
         }
     }
     (!out.is_empty()).then_some(out)
@@ -455,10 +475,15 @@ impl KiroService {
             .clone()
     }
 
-    fn token_client_for_proxy(&self, proxy_url: Option<&str>) -> TokenClient {
+    fn token_client_for_proxy(&self, proxy_url: Option<&str>) -> Result<TokenClient> {
         let clean = proxy_url.map(str::trim).filter(|s| !s.is_empty());
         let Some(url) = clean else {
-            return self.token_client();
+            if aetherhub_store::proxy_nodes::strict_isolation_enabled(&self.db) {
+                return Err(AppError::invalid(
+                    "已开启强代理隔离：Kiro 登录与导入必须显式指定启用中的代理节点，已阻断直连/全局出口。",
+                ));
+            }
+            return Ok(self.token_client());
         };
         let oidc_base = self
             .tokens
@@ -466,7 +491,10 @@ impl KiroService {
             .unwrap_or_else(|e| e.into_inner())
             .oidc_base()
             .to_string();
-        TokenClient::with_oidc_base(build_http_client(Some(url)), oidc_base)
+        Ok(TokenClient::with_oidc_base(
+            build_http_client(Some(url)),
+            oidc_base,
+        ))
     }
 
     fn account_idc_region(&self, id: &KiroAccountId) -> Option<String> {
@@ -686,7 +714,7 @@ impl KiroService {
     ) -> Result<LoginHandle> {
         self.sweep_logins();
         let clean_proxy = normalize_proxy(proxy_url);
-        let tokens = self.token_client_for_proxy(clean_proxy.as_deref());
+        let tokens = self.token_client_for_proxy(clean_proxy.as_deref())?;
         let client = tokens.register().await?;
         let device = tokens.start_device(&client).await?;
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -755,11 +783,19 @@ impl KiroService {
                 });
                 return Err(err);
             }
-            match self
-                .token_client_for_proxy(proxy_url.as_deref())
-                .poll_once(&client, &device.device_code)
-                .await
-            {
+            let poll_client = match self.token_client_for_proxy(proxy_url.as_deref()) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.logins.lock().expect("logins").remove(session_id);
+                    on_state(LoginState::Failed {
+                        session_id: sid,
+                        message: err.message.clone(),
+                        hint: err.hint.clone(),
+                    });
+                    return Err(err);
+                }
+            };
+            match poll_client.poll_once(&client, &device.device_code).await {
                 Ok(Some(tokens)) => {
                     self.logins.lock().expect("logins").remove(session_id);
                     match self
@@ -901,56 +937,38 @@ impl KiroService {
             )
         })?;
 
+        let callback_state = state.as_deref().ok_or_else(|| {
+            AppError::invalid("授权回调缺少 state 参数，请粘贴完整的 kiro:// 回调链接。")
+        })?;
         let session = {
             let mut logins = self.social_logins.lock().expect("social_logins");
-            if !session_id.is_empty() {
-                if let Some(s) = logins.remove(session_id) {
-                    s
-                } else if let Some(st) = state.as_deref() {
-                    let found_key = logins
-                        .iter()
-                        .find(|(_, s)| s.state == st)
-                        .map(|(k, _)| k.clone());
-                    if let Some(k) = found_key {
-                        logins.remove(&k).unwrap()
-                    } else if logins.len() == 1 {
-                        let key = logins.keys().next().cloned().unwrap();
-                        logins.remove(&key).unwrap()
-                    } else {
+            let key = if !session_id.is_empty() {
+                if let Some(s) = logins.get(session_id) {
+                    if s.state != callback_state {
                         return Err(AppError::invalid(
-                            "社交登录会话已过期或不存在，请重新发起登录。",
+                            "授权回调的 state 与当前登录会话不匹配，请重新发起登录。",
                         ));
                     }
-                } else if logins.len() == 1 {
-                    let key = logins.keys().next().cloned().unwrap();
-                    logins.remove(&key).unwrap()
+                    Some(session_id.to_string())
                 } else {
-                    return Err(AppError::invalid(
-                        "社交登录会话已过期或不存在，请重新发起登录。",
-                    ));
+                    logins
+                        .iter()
+                        .find(|(_, s)| s.state == callback_state)
+                        .map(|(k, _)| k.clone())
                 }
-            } else if let Some(st) = state.as_deref() {
-                let found_key = logins
-                    .iter()
-                    .find(|(_, s)| s.state == st)
-                    .map(|(k, _)| k.clone());
-                if let Some(k) = found_key {
-                    logins.remove(&k).unwrap()
-                } else if logins.len() == 1 {
-                    let key = logins.keys().next().cloned().unwrap();
-                    logins.remove(&key).unwrap()
-                } else {
-                    return Err(AppError::invalid(
-                        "社交登录会话已过期或不存在，请重新发起登录。",
-                    ));
-                }
-            } else if logins.len() == 1 {
-                let key = logins.keys().next().cloned().unwrap();
-                logins.remove(&key).unwrap()
             } else {
-                return Err(AppError::invalid(
-                    "社交登录会话已过期或不存在，请重新发起登录。",
-                ));
+                logins
+                    .iter()
+                    .find(|(_, s)| s.state == callback_state)
+                    .map(|(k, _)| k.clone())
+            };
+            match key.and_then(|k| logins.remove(&k)) {
+                Some(s) => s,
+                None => {
+                    return Err(AppError::invalid(
+                        "社交登录会话已过期或 state 不匹配，请重新发起登录。",
+                    ));
+                }
             }
         };
 
@@ -965,7 +983,7 @@ impl KiroService {
             .or(session.proxy_url);
 
         let (tokens, profile_arn) = self
-            .token_client_for_proxy(effective_proxy.as_deref())
+            .token_client_for_proxy(effective_proxy.as_deref())?
             .exchange_social_code(&code, &session.code_verifier)
             .await?;
 
@@ -1131,7 +1149,7 @@ impl KiroService {
             .expires_at
             .is_some_and(|exp| exp <= OffsetDateTime::now_utc() + Duration::from_secs(60));
         let refreshed = stale && self.refresh_for_import(tokens, region, proxy_url).await;
-        let client = self.token_client_for_proxy(proxy_url);
+        let client = self.token_client_for_proxy(proxy_url)?;
         let first = client
             .usage_limits(tokens.access_token.expose(), token_type, profile_arn)
             .await;
@@ -1331,7 +1349,7 @@ impl KiroService {
         proxy_url: Option<&str>,
     ) -> Result<ImportReport> {
         let trimmed = text.trim();
-        if trimmed.starts_with("kiro://") || trimmed.contains("code=") {
+        if trimmed.starts_with("kiro://") {
             if let Ok(up) = self
                 .complete_social_login_with_proxy("", trimmed, proxy_url)
                 .await
@@ -1472,6 +1490,11 @@ impl KiroService {
         let tokens = if let Some(url) = clean_proxy {
             TokenClient::with_oidc_base(build_http_client(Some(url)), oidc_base)
         } else {
+            if aetherhub_store::proxy_nodes::strict_isolation_enabled(&self.db) {
+                return Err(AppError::invalid(
+                    "已开启强代理隔离：导入 Kiro 凭证刷新必须显式指定启用中的代理节点，已阻断直连/全局出口。",
+                ));
+            }
             let current = self.token_client();
             if current.oidc_base() == oidc_base {
                 current

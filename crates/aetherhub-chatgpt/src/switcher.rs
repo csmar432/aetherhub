@@ -69,6 +69,8 @@ struct OriginalSnapshot {
     installation_id: Option<String>,
     executor_installation_id: Option<String>,
     executor_profile_id: Option<String>,
+    #[serde(default)]
+    global_state_installation_id: Option<String>,
     auth_backup_path: Option<String>,
     #[serde(default)]
     backup_dir: Option<String>,
@@ -590,10 +592,21 @@ fn launch_codex_desktop() -> bool {
     }
 }
 
-/// 更新 `.codex-global-state.json` 中的 `electron-local-remote-control-installation-id`（不动其他字段）。
-fn patch_global_state_installation_id(
+/// 读取 `.codex-global-state.json` 当前的 `electron-local-remote-control-installation-id`。
+fn read_global_state_installation_id(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("electron-local-remote-control-installation-id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 更新或移除 `.codex-global-state.json` 中的 `electron-local-remote-control-installation-id`（不动其他字段）。
+fn patch_global_state_installation_id_opt(
     path: &Path,
-    installation_id: &str,
+    installation_id: Option<&str>,
 ) -> Result<Option<Vec<u8>>> {
     if !path.exists() {
         return Ok(None);
@@ -605,11 +618,31 @@ fn patch_global_state_installation_id(
     let Some(obj) = val.as_object_mut() else {
         return Ok(None);
     };
-    obj.insert(
-        "electron-local-remote-control-installation-id".into(),
-        json!(installation_id),
-    );
+    match installation_id {
+        Some(id) => {
+            obj.insert(
+                "electron-local-remote-control-installation-id".into(),
+                json!(id),
+            );
+        }
+        None => {
+            if obj
+                .remove("electron-local-remote-control-installation-id")
+                .is_none()
+            {
+                return Ok(None);
+            }
+        }
+    }
     Ok(Some(serde_json::to_vec(&val)?))
+}
+
+/// 更新 `.codex-global-state.json` 中的 `electron-local-remote-control-installation-id`（不动其他字段）。
+fn patch_global_state_installation_id(
+    path: &Path,
+    installation_id: &str,
+) -> Result<Option<Vec<u8>>> {
+    patch_global_state_installation_id_opt(path, Some(installation_id))
 }
 
 /// 若 `~/.codex/auth.json.lock` 刚在 1 秒内被 Codex CLI 触碰，短暂退让避免与 CLI 续期碰撞。
@@ -765,6 +798,9 @@ impl ChatGptService {
             installation_id: read_trimmed(&paths.installation_id_file()),
             executor_installation_id: paths.executor_id_file().and_then(|p| read_trimmed(&p)),
             executor_profile_id: paths.executor_profile_file().and_then(|p| read_trimmed(&p)),
+            global_state_installation_id: read_global_state_installation_id(
+                &paths.global_state_file(),
+            ),
             auth_backup_path: saved
                 .as_ref()
                 .map(|d| d.join("auth.json"))
@@ -779,24 +815,32 @@ impl ChatGptService {
         Ok(())
     }
 
-    /// 读取或为该账号分配一套永久固定的独立机器码。
-    fn ensure_account_device_ids(
+    /// 读取或预生成该账号专属的固定机器码（不提前落库，等事务写盘成功后再持久化，防止回滚后 DB 漂移）。
+    fn prepare_account_device_ids(
         &self,
         id: &ChatGptAccountId,
         rotate: bool,
-    ) -> Result<(CodexDeviceIds, bool)> {
+    ) -> (CodexDeviceIds, bool) {
         let db = self.repo_db();
         let key = device_setting_key(id);
         if !rotate {
             if let Some(existing) =
                 aetherhub_store::settings::get_or::<Option<CodexDeviceIds>>(&db, &key, None)
             {
-                return Ok((existing, false));
+                return (existing, false);
             }
         }
-        let fresh = CodexDeviceIds::generate();
-        aetherhub_store::settings::set(&db, &key, &fresh)?;
-        Ok((fresh, true))
+        (CodexDeviceIds::generate(), true)
+    }
+
+    fn persist_account_device_ids(
+        &self,
+        id: &ChatGptAccountId,
+        device_ids: &CodexDeviceIds,
+    ) -> Result<()> {
+        let db = self.repo_db();
+        let key = device_setting_key(id);
+        aetherhub_store::settings::set(&db, &key, device_ids)
     }
 
     /// 完备且谨慎地将本机 Codex CLI / Desktop 切换到指定 ChatGPT 账号。
@@ -875,18 +919,23 @@ impl ChatGptService {
             snapshot_current_files(paths, &backup_dir)?.map(|p| p.display().to_string());
         prune_old_backups(&paths.backup_root);
 
-        // 3. 获取或分配该账号专属的固定机器码三元组
+        // 3. 准备该账号专属的固定机器码三元组（事务写盘成功后才落库）
         let (device_ids, device_rotated) =
-            self.ensure_account_device_ids(id, opts.rotate_device_id)?;
+            self.prepare_account_device_ids(id, opts.rotate_device_id);
 
         // 4. 构造官方 Codex CLI / Desktop 完整 auth.json（含 oauth_provenance，保留已有 OPENAI_API_KEY）
         let now_rfc3339 = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+        let same_account = prev_ref
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&account.account_ref));
         let last_refresh_val = if refreshed_token {
             now_rfc3339
-        } else {
+        } else if same_account {
             existing_last_refresh.unwrap_or_else(|| account.updated_at.clone())
+        } else {
+            account.updated_at.clone()
         };
         let mut tokens_obj = serde_json::Map::new();
         tokens_obj.insert(
@@ -952,6 +1001,11 @@ impl ChatGptService {
             return Err(err);
         }
 
+        // 5.5 事务写盘成功后才把新生成的机器码持久化到数据库，杜绝回滚时 DB 与磁盘裂脑
+        if device_rotated {
+            self.persist_account_device_ids(id, &device_ids)?;
+        }
+
         // 6. 清理过期套餐模型缓存（绝不动 config.toml / sessions / sqlite）
         let mut models_cache_cleared = false;
         if opts.clear_models_cache {
@@ -992,7 +1046,7 @@ impl ChatGptService {
         })
     }
 
-    /// 一键还原首次切号前的原始 `auth.json` 与原始机器码（全事务 + 缺失原备份时显式报错防裂脑）。
+    /// 一键还原首次切号前的原始 `auth.json` 与原始机器码（冷切停桌面端 + 全事务 + 还原 global_state 键）。
     pub async fn restore_codex_original(&self, paths: &CodexPaths) -> Result<CodexSwitchStatus> {
         let switch_lock = self.codex_switch_lock();
         let _guard = switch_lock.lock().await;
@@ -1067,6 +1121,23 @@ impl ChatGptService {
             None
         };
 
+        // 冷切保护：还原前先优雅退出正在运行的 Codex / ChatGPT 桌面端，防止旧进程写回覆盖还原结果
+        let was_desktop_running = is_codex_desktop_running();
+        if was_desktop_running {
+            quit_codex_desktop_graceful().await?;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            wait_if_cli_lock_hot(&paths.auth_lock()).await;
+        }
+
+        let restore_gs_id: Option<String> =
+            snap.global_state_installation_id.clone().or_else(|| {
+                inst_bytes
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+
         let mut tx = TransactionalWrites::new();
         let res = (|| -> Result<()> {
             match auth_bytes {
@@ -1074,18 +1145,14 @@ impl ChatGptService {
                 None => tx.remove_if_exists(&paths.auth_json())?,
             }
             match inst_bytes {
-                Some(ref b) => {
-                    tx.write(&paths.installation_id_file(), b)?;
-                    if let Ok(orig_id) = std::str::from_utf8(b) {
-                        if let Some(gs_bytes) = patch_global_state_installation_id(
-                            &paths.global_state_file(),
-                            orig_id.trim(),
-                        )? {
-                            tx.write(&paths.global_state_file(), &gs_bytes)?;
-                        }
-                    }
-                }
+                Some(ref b) => tx.write(&paths.installation_id_file(), b)?,
                 None => tx.remove_if_exists(&paths.installation_id_file())?,
+            }
+            if let Some(gs_bytes) = patch_global_state_installation_id_opt(
+                &paths.global_state_file(),
+                restore_gs_id.as_deref(),
+            )? {
+                tx.write(&paths.global_state_file(), &gs_bytes)?;
             }
             if let Some(exec_file) = paths.executor_id_file() {
                 match exec_bytes {
@@ -1103,12 +1170,18 @@ impl ChatGptService {
         })();
         if let Err(err) = res {
             tx.rollback();
+            if was_desktop_running {
+                let _ = launch_codex_desktop();
+            }
             return Err(err);
         }
 
         let cache = paths.models_cache_file();
         if cache.exists() {
             let _ = fs::remove_file(&cache);
+        }
+        if was_desktop_running {
+            let _ = launch_codex_desktop();
         }
         self.codex_switch_status(paths)
     }

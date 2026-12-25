@@ -68,11 +68,22 @@ pub async fn refresh_to_session(
         .map_err(|err| AppError::network(format!("刷新 token 请求失败：{err}")))?;
 
     let status = res.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+    let body = res.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(AppError::unauthorized("refresh_token 已过期或无效。"));
     }
-    let body = res.text().await.unwrap_or_default();
     if !status.is_success() {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+            let is_invalid_grant = json
+                .get("error")
+                .and_then(|v| v.as_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("invalid_grant"));
+            let should_logout = json.get("shouldLogout").and_then(|v| v.as_bool()) == Some(true)
+                || json.get("should_logout").and_then(|v| v.as_bool()) == Some(true);
+            if is_invalid_grant || should_logout {
+                return Err(AppError::unauthorized("refresh_token 已过期或无效。"));
+            }
+        }
         return Err(AppError::upstream(format!("刷新接口返回 {status}")));
     }
     let json: serde_json::Value =

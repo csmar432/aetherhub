@@ -19,6 +19,7 @@
  *   输入框留空等人接着问；只有提示词（或接会话失败）就新草稿预选那个模型、提示词填好，不替人发。
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { usableCandidate } from "../../gateway/channels";
 import { isVideoRef, playground, type Kind, type Message, type ThreadDetail, type ThreadSummary } from "../../ipc/playground";
 import { setGatewayRunning } from "../../relay/gatewayBus";
 import type { RelayState } from "../../relay/useRelay";
@@ -128,7 +129,20 @@ export function Workbench({
   const selectedRef = useRef(selectedId);
   selectedRef.current = selectedId;
 
-  const cat = useMemo<Catalogs>(() => ({ local: relay.local }), [relay.local]);
+  const hasLiveMeshModels = useMemo(
+    () => Boolean(relay.local?.some((m) => m.vendor === "aetherhub-mesh" && m.id.toLowerCase() !== "auto/smart")),
+    [relay.local],
+  );
+  const cat = useMemo<Catalogs>(
+    () => ({
+      local: relay.local
+        ? relay.local.filter(
+            (m) => hasLiveMeshModels || (m.vendor !== "aetherhub-mesh" && m.id.toLowerCase() !== "auto/smart"),
+          )
+        : null,
+    }),
+    [relay.local, hasLiveMeshModels],
+  );
   const reloadRelay = relay.reload;
 
   const reloadThreads = useCallback(async () => {
@@ -301,16 +315,20 @@ export function Workbench({
         : { text: "暂不能出图", hint: "需要接入可出图的账号：Cursor 或 ChatGPT", fixLabel: "去添加", fix: () => onGo(go("accounts")) };
     }
     if (!relay.gateway?.running) return { text: "本地网关未开启", fixLabel: T.gatewayStartNow, fix: startGateway };
+    const cursorUnavailable = Boolean(relay.gateway.cursorInferenceUnavailableReason);
+    const hasUsableCursor = Boolean(
+      relay.gateway.lane?.candidates?.some(usableCandidate) && (!cursorUnavailable || kind !== "chat"),
+    );
     const hasReadyChannel = Boolean(
-      relay.gateway.lane?.candidates?.length ||
-        relay.gateway.channels?.some((c) => c.ready) ||
-        (relay.local && relay.local.length > 0),
+      hasUsableCursor ||
+        relay.gateway.channels?.some((c) => c.ready || (kind !== "chat" && c.mediaReady)) ||
+        hasLiveMeshModels,
     );
     if (!hasReadyChannel) return { text: "号池里没有可用账号", fixLabel: "去通道", fix: () => onGo(go("channels")) };
     if (!ids.length && !relay.loading) return { text: kind === "chat" ? "没有可用的对话模型" : kind === "video" ? "没有可用的视频模型" : "没有可用的绘图模型", fixLabel: "去模型", fix: () => onGo(go("models")) };
     if (!target.model.trim()) return { text: "请先选择模型", fixLabel: "去模型", fix: () => onGo(go("models")) };
     return null;
-  }, [target, kind, localCanDo, relay.gateway, relay.local, relay.loading, ids.length, onGo, startGateway]);
+  }, [target, kind, localCanDo, relay.gateway, relay.loading, hasLiveMeshModels, ids.length, onGo, startGateway]);
 
   // 已有会话的目标改动：本地先改、稍后落库。模型选择器支持手输，一个字一次 IPC 太吵。
   const persist = useRef<number | undefined>(undefined);

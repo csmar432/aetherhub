@@ -646,6 +646,7 @@ pub fn build_channel_daily_views(
     daily_enabled: bool,
     disabled_actions: &[String],
     enabled_accounts: usize,
+    live_enabled_ids: Option<&HashSet<String>>,
     ledger: &BTreeMap<String, DailyActionLedgerEntry>,
     today: &str,
 ) -> (Vec<DailyActionView>, usize, usize) {
@@ -667,6 +668,9 @@ pub fn build_channel_daily_views(
             if entry.platform != platform || entry.action_id != spec.id {
                 continue;
             }
+            if live_enabled_ids.is_some_and(|ids| !ids.contains(&entry.account_id)) {
+                continue;
+            }
             if is_completed_today(Some(entry), today) {
                 done_count += 1;
             }
@@ -683,7 +687,7 @@ pub fn build_channel_daily_views(
         let capped_done = if today_total > 0 {
             done_count.min(today_total)
         } else {
-            done_count
+            done_count.min(enabled_accounts)
         };
         if daily_enabled && action_enabled {
             chan_done += capped_done;
@@ -711,7 +715,7 @@ pub fn build_channel_daily_views(
             label: spec.label.to_string(),
             hint: spec.hint.to_string(),
             enabled: action_enabled,
-            today_done: done_count,
+            today_done: capped_done,
             today_total,
             last_summary,
         });
@@ -809,8 +813,8 @@ pub async fn sweep_channel_daily_tasks(
         return report;
     }
 
-    let mut ledger = load_daily_ledger(&svc.db);
-    let mut dirty = false;
+    let ledger_snapshot = load_daily_ledger(&svc.db);
+    let mut pending_updates: BTreeMap<String, DailyActionLedgerEntry> = BTreeMap::new();
 
     match ctx.platform {
         "workbuddy" | "loomy" | "raccoon" | "quwork" | "trae" | "doubao" | "codearts"
@@ -857,7 +861,10 @@ pub async fn sweep_channel_daily_tasks(
                     let bypass_done_cache = ctx.manual_force
                         || explicit_quota_sync
                         || (only_account.is_some() && spec.kind == DailyTaskKind::QuotaSync);
-                    if !bypass_done_cache && is_completed_today(ledger.get(&key), &today) {
+                    let existing_entry = pending_updates
+                        .get(&key)
+                        .or_else(|| ledger_snapshot.get(&key));
+                    if !bypass_done_cache && is_completed_today(existing_entry, &today) {
                         report.already_done += 1;
                         continue;
                     }
@@ -866,9 +873,9 @@ pub async fn sweep_channel_daily_tasks(
                     if proxy_blocked {
                         record_daily_outcome(
                             &svc.keepalive.daily_breaker,
-                            &mut ledger,
+                            &ledger_snapshot,
+                            &mut pending_updates,
                             &mut report,
-                            &mut dirty,
                             ctx.platform,
                             &today,
                             &p.id,
@@ -890,9 +897,9 @@ pub async fn sweep_channel_daily_tasks(
                     let did_net = outcome.status != "skipped";
                     record_daily_outcome(
                         &svc.keepalive.daily_breaker,
-                        &mut ledger,
+                        &ledger_snapshot,
+                        &mut pending_updates,
                         &mut report,
-                        &mut dirty,
                         ctx.platform,
                         &today,
                         &p.id,
@@ -936,7 +943,10 @@ pub async fn sweep_channel_daily_tasks(
                     let bypass_done_cache = ctx.manual_force
                         || explicit_quota_sync
                         || (only_account.is_some() && spec.kind == DailyTaskKind::QuotaSync);
-                    if !bypass_done_cache && is_completed_today(ledger.get(&key), &today) {
+                    let existing_entry = pending_updates
+                        .get(&key)
+                        .or_else(|| ledger_snapshot.get(&key));
+                    if !bypass_done_cache && is_completed_today(existing_entry, &today) {
                         report.already_done += 1;
                         continue;
                     }
@@ -945,9 +955,9 @@ pub async fn sweep_channel_daily_tasks(
                     if proxy_blocked {
                         record_daily_outcome(
                             &svc.keepalive.daily_breaker,
-                            &mut ledger,
+                            &ledger_snapshot,
+                            &mut pending_updates,
                             &mut report,
-                            &mut dirty,
                             ctx.platform,
                             &today,
                             &target.id,
@@ -965,9 +975,9 @@ pub async fn sweep_channel_daily_tasks(
                     };
                     record_daily_outcome(
                         &svc.keepalive.daily_breaker,
-                        &mut ledger,
+                        &ledger_snapshot,
+                        &mut pending_updates,
                         &mut report,
-                        &mut dirty,
                         ctx.platform,
                         &today,
                         &target.id,
@@ -984,9 +994,18 @@ pub async fn sweep_channel_daily_tasks(
         _ => {}
     }
 
-    if dirty {
-        prune_ledger(&mut ledger, &today, DAILY_LEDGER_RETENTION_DAYS);
-        let _ = save_daily_ledger(&svc.db, &ledger);
+    if !pending_updates.is_empty() {
+        let _guard = svc
+            .keepalive
+            .daily_ledger_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut latest = load_daily_ledger(&svc.db);
+        for (k, v) in pending_updates {
+            latest.insert(k, v);
+        }
+        prune_ledger(&mut latest, &today, DAILY_LEDGER_RETENTION_DAYS);
+        let _ = save_daily_ledger(&svc.db, &latest);
     }
 
     report
@@ -995,9 +1014,9 @@ pub async fn sweep_channel_daily_tasks(
 #[allow(clippy::too_many_arguments)]
 fn record_daily_outcome(
     breaker: &DailyCircuitBreaker,
-    ledger: &mut BTreeMap<String, DailyActionLedgerEntry>,
+    ledger_snapshot: &BTreeMap<String, DailyActionLedgerEntry>,
+    pending_updates: &mut BTreeMap<String, DailyActionLedgerEntry>,
     report: &mut DailyTaskSweepReport,
-    dirty: &mut bool,
     platform: &str,
     today: &str,
     account_id: &str,
@@ -1030,7 +1049,10 @@ fn record_daily_outcome(
     let key = ledger_key(platform, account_id, spec.id);
     let preserved_balance = outcome.balance_text.or_else(|| {
         if matches!(outcome.status, "error" | "skipped") {
-            ledger.get(&key).and_then(|prev| prev.balance_text.clone())
+            pending_updates
+                .get(&key)
+                .or_else(|| ledger_snapshot.get(&key))
+                .and_then(|prev| prev.balance_text.clone())
         } else {
             None
         }
@@ -1048,9 +1070,8 @@ fn record_daily_outcome(
         reward_delta: outcome.reward_delta,
         balance_text: preserved_balance,
     };
-    ledger.insert(key, entry.clone());
+    pending_updates.insert(key, entry.clone());
     report.entries.push(entry);
-    *dirty = true;
 }
 
 struct SubDailyTarget {
@@ -1398,7 +1419,19 @@ pub async fn execute_qoder_campaigns_at(
     if !(200..300).contains(&code) {
         return ActionExecutionOutcome::error(format!("Qoder 活动列表返回 HTTP {code}"));
     }
-    let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let val: Value = match serde_json::from_str::<Value>(&text) {
+        Ok(v) if v.is_object() || v.is_array() => v,
+        _ => {
+            return ActionExecutionOutcome::error(
+                "Qoder 活动列表返回非 JSON 响应（可能被网关/WAF 拦截）",
+            );
+        }
+    };
+    if val.is_object() {
+        if let Some(err) = check_biz_envelope_error(&val, "Qoder 活动列表") {
+            return err;
+        }
+    }
     let rows = parse_qoder_campaigns(&val);
 
     let now_secs = SystemTime::now()
@@ -1468,7 +1501,25 @@ pub async fn execute_qoder_campaigns_at(
             }
             continue;
         }
-        let c_val: Value = serde_json::from_str(&c_text).unwrap_or(Value::Null);
+        let c_val: Value = match serde_json::from_str::<Value>(&c_text) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                if first_err.is_none() {
+                    first_err =
+                        Some("Qoder 领取接口返回非 JSON 响应（可能被网关/WAF 拦截）".to_string());
+                }
+                continue;
+            }
+        };
+        if let Some(err) = check_biz_envelope_error(&c_val, "Qoder 领取接口") {
+            if err.status == "auth_expired" {
+                return err;
+            }
+            if first_err.is_none() {
+                first_err = Some(err.summary);
+            }
+            continue;
+        }
         if c_val.get("replayed").and_then(Value::as_bool) == Some(true) {
             already_count += 1;
             continue;
@@ -1758,9 +1809,19 @@ async fn execute_workbuddy_action(
             if !(200..300).contains(&code) {
                 return ActionExecutionOutcome::error(format!("签到状态接口返回 HTTP {code}"));
             }
-            let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            if pick_i64_any(&val, &["code", "errCode"]) == Some(10001) {
+            let val: Value = match serde_json::from_str::<Value>(&text) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return ActionExecutionOutcome::error(
+                        "签到状态返回非 JSON 响应（可能被网关/WAF 拦截）",
+                    );
+                }
+            };
+            if pick_i64_any(&val, &["code", "errCode", "error_code"]) == Some(10001) {
                 return ActionExecutionOutcome::skipped(WORKBUDDY_ENTERPRISE_SKIP_MSG);
+            }
+            if let Some(err) = check_biz_envelope_error(&val, "WorkBuddy 签到状态") {
+                return err;
             }
             let parsed_status = parse_workbuddy_checkin_status(&val);
             if parsed_status.checked_in {
@@ -1840,13 +1901,18 @@ async fn execute_workbuddy_action(
                 if !(200..300).contains(&code) {
                     continue;
                 }
-                let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                let biz_code = pick_i64_any(&val, &["code", "errCode"]);
+                let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if !val.is_object() {
+                    continue;
+                }
+                let biz_code = pick_i64_any(&val, &["code", "errCode", "error_code"]);
                 if biz_code == Some(10001) {
                     saw_enterprise_10001 = true;
                     continue;
                 }
-                if biz_code.is_some_and(|c| c != 0 && c != 200) {
+                if !is_ok_json_envelope(&val) {
                     continue;
                 }
                 saw_any_ok = true;
@@ -1876,26 +1942,26 @@ async fn execute_workbuddy_action(
                         ));
                     }
                     if (200..300).contains(&c_code) {
-                        let c_val: Value = serde_json::from_str(&c_text).unwrap_or(Value::Null);
-                        let c_biz = pick_i64_any(&c_val, &["code", "errCode"]).unwrap_or(0);
-                        if c_biz == 0 || c_biz == 200 {
-                            let c_data = c_val
-                                .get("data")
-                                .filter(|d| d.is_object())
-                                .unwrap_or(&c_val);
-                            let got = pick_f64_any(
-                                c_data,
-                                &[
-                                    "credit",
-                                    "credit_num",
-                                    "credit_granted",
-                                    "credits",
-                                    "amount",
-                                ],
-                            )
-                            .unwrap_or(credit_num);
-                            total_credit += got.max(0.0);
-                            claimed_labels.push(label.to_string());
+                        if let Ok(c_val) = serde_json::from_str::<Value>(&c_text) {
+                            if is_ok_json_envelope(&c_val) {
+                                let c_data = c_val
+                                    .get("data")
+                                    .filter(|d| d.is_object())
+                                    .unwrap_or(&c_val);
+                                let got = pick_f64_any(
+                                    c_data,
+                                    &[
+                                        "credit",
+                                        "credit_num",
+                                        "credit_granted",
+                                        "credits",
+                                        "amount",
+                                    ],
+                                )
+                                .unwrap_or(credit_num);
+                                total_credit += got.max(0.0);
+                                claimed_labels.push(label.to_string());
+                            }
                         }
                     }
                 }
@@ -1944,9 +2010,19 @@ async fn execute_workbuddy_action(
             if !(200..300).contains(&code) {
                 return ActionExecutionOutcome::error(format!("猫猫旅行状态返回 HTTP {code}"));
             }
-            let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            if pick_i64_any(&val, &["code", "errCode"]) == Some(10001) {
+            let val: Value = match serde_json::from_str::<Value>(&text) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return ActionExecutionOutcome::error(
+                        "猫猫旅行状态返回非 JSON 响应（可能被网关/WAF 拦截）",
+                    );
+                }
+            };
+            if pick_i64_any(&val, &["code", "errCode", "error_code"]) == Some(10001) {
                 return ActionExecutionOutcome::skipped(WORKBUDDY_ENTERPRISE_SKIP_MSG);
+            }
+            if let Some(err) = check_biz_envelope_error(&val, "猫猫旅行状态") {
+                return err;
             }
             let parsed = parse_workbuddy_travel_status(&val);
             match parsed.state.as_str() {
@@ -1977,17 +2053,35 @@ async fn execute_workbuddy_action(
                             "猫猫旅行收菜返回 HTTP {c_code}"
                         ));
                     }
-                    let c_val: Value = serde_json::from_str(&c_text).unwrap_or(Value::Null);
+                    let c_val: Value = match serde_json::from_str::<Value>(&c_text) {
+                        Ok(v) if v.is_object() => v,
+                        _ => {
+                            return ActionExecutionOutcome::error(
+                                "猫猫旅行收菜返回非 JSON 响应（可能被网关/WAF 拦截）",
+                            );
+                        }
+                    };
+                    if let Some(err) = check_biz_envelope_error(&c_val, "猫猫旅行收菜") {
+                        return err;
+                    }
                     let reward = extract_reward_text(&c_val);
                     // 收菜后顺手再次派猫出发（尽力而为，不影响收菜成功判定）
                     stagger_jittered().await;
                     let loc_id = parsed.location_id.unwrap_or(1);
                     let depart_url = format!("{root}/v2/activity/growth/buddy/travel/depart");
-                    let departed = build_req(reqwest::Method::POST, &depart_url)
+                    let departed = match build_req(reqwest::Method::POST, &depart_url)
                         .json(&json!({ "locationId": loc_id, "location_id": loc_id }))
                         .send()
                         .await
-                        .is_ok_and(|r| r.status().is_success());
+                    {
+                        Ok(r) if r.status().is_success() => {
+                            let d_text = r.text().await.unwrap_or_default();
+                            serde_json::from_str::<Value>(&d_text)
+                                .ok()
+                                .is_some_and(|v| is_ok_json_envelope(&v))
+                        }
+                        _ => false,
+                    };
                     let summary = if departed {
                         format!("猫猫旅行已收菜并再次出发（地点 #{loc_id}）")
                     } else {
@@ -2011,6 +2105,7 @@ async fn execute_workbuddy_action(
                         }
                     };
                     let d_code = dep_resp.status().as_u16();
+                    let d_text = dep_resp.text().await.unwrap_or_default();
                     if d_code == 401 || d_code == 403 {
                         return ActionExecutionOutcome::auth_expired("猫猫出发鉴权失效");
                     }
@@ -2018,6 +2113,17 @@ async fn execute_workbuddy_action(
                         return ActionExecutionOutcome::error(format!(
                             "猫猫旅行出发返回 HTTP {d_code}"
                         ));
+                    }
+                    let d_val: Value = match serde_json::from_str::<Value>(&d_text) {
+                        Ok(v) if v.is_object() => v,
+                        _ => {
+                            return ActionExecutionOutcome::error(
+                                "猫猫旅行出发返回非 JSON 响应（可能被网关/WAF 拦截）",
+                            );
+                        }
+                    };
+                    if let Some(err) = check_biz_envelope_error(&d_val, "猫猫旅行出发") {
+                        return err;
                     }
                     ActionExecutionOutcome::done(
                         format!("猫猫已出发旅行（地点 #{loc_id}）"),
@@ -2500,6 +2606,9 @@ pub fn parse_workbuddy_checkin_status(v: &Value) -> ParsedWorkBuddyCheckinStatus
 }
 
 pub fn parse_workbuddy_checkin_claim(v: &Value) -> ActionExecutionOutcome {
+    if !v.is_object() {
+        return ActionExecutionOutcome::error("签到返回非 JSON 响应（可能被网关/WAF 拦截）");
+    }
     let msg = pick_str_any(v, &["message", "msg", "error"]).unwrap_or_default();
     let code = pick_i64_any(v, &["code", "errCode", "error_code"]);
     if let Some(c) = code {
@@ -2523,6 +2632,26 @@ pub fn parse_workbuddy_checkin_claim(v: &Value) -> ActionExecutionOutcome {
                 }
             ));
         }
+    }
+    if v.get("success").and_then(Value::as_bool) == Some(false) {
+        let low = msg.to_ascii_lowercase();
+        if msg.contains("已签到") || low.contains("already") {
+            return ActionExecutionOutcome::already_done(
+                "今日已签到",
+                parse_workbuddy_credits_balance(v),
+            );
+        }
+        if low.contains("unauth") || low.contains("expired") {
+            return ActionExecutionOutcome::auth_expired("签到鉴权失败");
+        }
+        return ActionExecutionOutcome::error(format!(
+            "签到返回失败（success=false{}）",
+            if msg.is_empty() {
+                String::new()
+            } else {
+                format!(": {msg}")
+            }
+        ));
     }
     let reward = extract_reward_text(v);
     let balance = parse_workbuddy_credits_balance(v);
@@ -3606,6 +3735,11 @@ pub fn parse_raccoon_points_balance(v: &Value) -> Option<String> {
 }
 
 pub fn parse_raccoon_login_points(v: &Value) -> ActionExecutionOutcome {
+    if !v.is_object() {
+        return ActionExecutionOutcome::error(
+            "小浣熊登录领积分返回非 JSON 响应（可能被网关/WAF 拦截）",
+        );
+    }
     let data = v.get("data").filter(|d| d.is_object()).unwrap_or(v);
     let msg = pick_str_any(v, &["message", "msg"])
         .or_else(|| pick_str_any(data, &["message", "msg"]))
@@ -3627,7 +3761,7 @@ pub fn parse_raccoon_login_points(v: &Value) -> ActionExecutionOutcome {
     if already {
         return ActionExecutionOutcome::already_done("今日小浣熊登录积分已领取", balance);
     }
-    if let Some(c) = pick_i64_any(v, &["code", "errCode"]) {
+    if let Some(c) = pick_i64_any(v, &["code", "errCode", "error_code"]) {
         if c != 0 && c != 200 {
             if c == 401 || c == 403 {
                 return ActionExecutionOutcome::auth_expired(format!(
@@ -3643,6 +3777,16 @@ pub fn parse_raccoon_login_points(v: &Value) -> ActionExecutionOutcome {
                 }
             ));
         }
+    }
+    if v.get("success").and_then(Value::as_bool) == Some(false) {
+        return ActionExecutionOutcome::error(format!(
+            "小浣熊登录领积分返回失败（success=false{}）",
+            if msg.is_empty() {
+                String::new()
+            } else {
+                format!(": {msg}")
+            }
+        ));
     }
     let popup_pts = data
         .get("popup")
@@ -4112,14 +4256,21 @@ async fn execute_trae_action(
                         "Trae 执行签到返回 HTTP {c_code}"
                     ));
                 }
-                let c_val: Value = serde_json::from_str(&c_text).unwrap_or(Value::Null);
-                let biz_code = pick_i64_any(&c_val, &["code", "errCode"]).unwrap_or(0);
-                if biz_code == 1005 {
+                let c_val: Value = match serde_json::from_str::<Value>(&c_text) {
+                    Ok(v) if v.is_object() => v,
+                    _ => {
+                        return ActionExecutionOutcome::error(
+                            "Trae 签到返回非 JSON 响应（可能被网关/WAF 拦截）",
+                        );
+                    }
+                };
+                let biz_code = pick_i64_any(&c_val, &["code", "errCode", "error_code"]);
+                if biz_code == Some(1005) {
                     return ActionExecutionOutcome::skipped(
                         "Trae 当前套餐周期签到次数已达上限 (1005)",
                     );
                 }
-                if biz_code == 9074 {
+                if biz_code == Some(9074) {
                     if gen == 0 {
                         continue;
                     }
@@ -4129,16 +4280,8 @@ async fn execute_trae_action(
                         "Trae 签到返回 9074（已切换派生设备号重试）：{msg}"
                     ));
                 }
-                if biz_code != 0 {
-                    let msg = pick_str_any(&c_val, &["message", "msg"]).unwrap_or_default();
-                    return ActionExecutionOutcome::error(format!(
-                        "Trae 签到返回业务码 {biz_code}{}",
-                        if msg.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {msg}")
-                        }
-                    ));
+                if let Some(err) = check_biz_envelope_error(&c_val, "Trae 签到") {
+                    return err;
                 }
                 let reward = extract_reward_text(&c_val).or_else(|| {
                     parsed
@@ -4457,16 +4600,46 @@ async fn execute_doubao_action(
     let origin = origin_from_base_url(&provider.base_url, doubao::DEFAULT_ORIGIN);
     let scope = format!("doubao:{}", provider.id);
     let client = outbound::http_client_for_account(&scope);
-    let base_hdrs = doubao::build_headers(raw_key);
-    let qs = doubao::build_browser_query(Some(&scope), raw_key);
+    let mut current_cookie = raw_key.to_string();
 
-    let absorb_headers = |hdrs: &reqwest::header::HeaderMap| {
+    let absorb_headers = |cookie_buf: &mut String, hdrs: &reqwest::header::HeaderMap| {
         if let Some(sec) = secrets {
-            crate::provider::absorb_and_persist_set_cookies(sec, &provider.id, raw_key, hdrs);
+            if crate::provider::absorb_and_persist_set_cookies(sec, &provider.id, cookie_buf, hdrs)
+            {
+                if let Ok(Some(fresh)) =
+                    sec.get(&aetherhub_store::keys::key_provider_secret(&provider.id))
+                {
+                    let fresh_str = fresh.expose().trim();
+                    if !fresh_str.is_empty() {
+                        *cookie_buf = fresh_str.to_string();
+                        return;
+                    }
+                }
+            }
+        }
+        let mut set_cookies: Vec<String> = hdrs
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|hv| hv.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if let Some(ms_token) = hdrs
+            .get("x-ms-token")
+            .and_then(|hv| hv.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
+        {
+            set_cookies.push(format!("msToken={ms_token}"));
+        }
+        if let Some(merged) = crate::provider::merge_cookie_header(cookie_buf, &set_cookies) {
+            *cookie_buf = merged;
         }
     };
 
-    let build_post = |url: &str| {
+    let build_post = |url: &str, cookie: &str| {
+        let base_hdrs = doubao::build_headers(cookie);
         let mut req = client
             .post(url)
             .timeout(DAILY_HTTP_TIMEOUT)
@@ -4482,7 +4655,8 @@ async fn execute_doubao_action(
         req
     };
 
-    let build_get = |url: &str| {
+    let build_get = |url: &str, cookie: &str| {
+        let base_hdrs = doubao::build_headers(cookie);
         let mut req = client
             .get(url)
             .timeout(DAILY_HTTP_TIMEOUT)
@@ -4501,32 +4675,39 @@ async fn execute_doubao_action(
 
     match action_id {
         "credits_sync" | "quota_sync" => {
-            let primary_url =
-                format!("{origin}/alice/commerce/sale/subscription/quota/summary/?{qs}");
-            let fallback_url = format!("{origin}/alice/membership/get_user_quota_summary?{qs}");
             let attempts = [
                 (
                     0usize,
-                    &primary_url,
+                    "/alice/commerce/sale/subscription/quota/summary/",
                     json!({ "product_line": "membership" }),
                 ),
-                (0usize, &primary_url, json!({})),
+                (
+                    0usize,
+                    "/alice/commerce/sale/subscription/quota/summary/",
+                    json!({}),
+                ),
                 (
                     1usize,
-                    &fallback_url,
+                    "/alice/membership/get_user_quota_summary",
                     json!({ "product_line": "membership" }),
                 ),
-                (1usize, &fallback_url, json!({})),
+                (
+                    1usize,
+                    "/alice/membership/get_user_quota_summary",
+                    json!({}),
+                ),
             ];
 
             let mut last_http = 0u16;
             let mut last_err: Option<String> = None;
             let mut skip_endpoint: Option<usize> = None;
-            for (ep_idx, url, body) in attempts {
+            for (ep_idx, path, body) in attempts {
                 if skip_endpoint == Some(ep_idx) {
                     continue;
                 }
-                let resp = match build_post(url).json(&body).send().await {
+                let qs = doubao::build_browser_query(Some(&scope), &current_cookie);
+                let url = format!("{origin}{path}?{qs}");
+                let resp = match build_post(&url, &current_cookie).json(&body).send().await {
                     Ok(r) => r,
                     Err(e) => {
                         last_err = Some(format!("豆包额度同步网络异常：{e}"));
@@ -4534,7 +4715,7 @@ async fn execute_doubao_action(
                         continue;
                     }
                 };
-                absorb_headers(resp.headers());
+                absorb_headers(&mut current_cookie, resp.headers());
                 let code = resp.status().as_u16();
                 last_http = code;
                 let text = resp.text().await.unwrap_or_default();
@@ -4580,18 +4761,23 @@ async fn execute_doubao_action(
         "daily_checkin" | "checkin_status" => {
             // ── Layer 1：安全每日登录活跃刷新（GET /chat/ + POST /samantha/user/preference/get）──
             let home_url = format!("{origin}/chat/");
-            if let Ok(home_resp) = build_get(&home_url).send().await {
-                absorb_headers(home_resp.headers());
+            if let Ok(home_resp) = build_get(&home_url, &current_cookie).send().await {
+                absorb_headers(&mut current_cookie, home_resp.headers());
             }
 
-            let pref_url = format!("{origin}/samantha/user/preference/get?{qs}");
-            let pref_resp = match build_post(&pref_url).json(&json!({})).send().await {
+            let pref_qs = doubao::build_browser_query(Some(&scope), &current_cookie);
+            let pref_url = format!("{origin}/samantha/user/preference/get?{pref_qs}");
+            let pref_resp = match build_post(&pref_url, &current_cookie)
+                .json(&json!({}))
+                .send()
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     return ActionExecutionOutcome::error(format!("豆包登录活跃探针网络异常：{e}"))
                 }
             };
-            absorb_headers(pref_resp.headers());
+            absorb_headers(&mut current_cookie, pref_resp.headers());
             let p_code = pref_resp.status().as_u16();
             let p_text = pref_resp.text().await.unwrap_or_default();
             if p_code == 401 || p_code == 403 {
@@ -4602,22 +4788,51 @@ async fn execute_doubao_action(
                     "豆包登录活跃接口返回 HTTP {p_code}"
                 ));
             }
-            let p_val: Value = serde_json::from_str(&p_text).unwrap_or(Value::Null);
-            let p_biz = pick_i64_any(&p_val, &["code", "status_code"]).unwrap_or(0);
-            if p_biz == 710012001 {
+            let p_val: Value = match serde_json::from_str::<Value>(&p_text) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return ActionExecutionOutcome::error(
+                        "豆包登录活跃接口返回非 JSON 响应（可能被网关/WAF 拦截）",
+                    );
+                }
+            };
+            let p_biz = pick_i64_any(&p_val, &["code", "errCode", "status_code"]);
+            if p_biz == Some(710012001) {
                 return ActionExecutionOutcome::auth_expired("登录态已失效，请重新扫码");
             }
             if let Some(err) = doubao::classify_doubao_error(&provider.name, p_code, &p_text) {
                 if err.kind == crate::error::UpstreamKind::Auth {
                     return ActionExecutionOutcome::auth_expired("登录态已失效，请重新扫码");
                 }
+                return ActionExecutionOutcome::error(err.message);
+            }
+            if let Some(err) = check_biz_envelope_error(&p_val, "豆包登录活跃接口") {
+                return err;
+            }
+            if let Some(c) = pick_i64_any(&p_val, &["status_code"]) {
+                if c != 0 && c != 200 {
+                    let msg = pick_str_any(&p_val, &["message", "msg"]).unwrap_or_default();
+                    return ActionExecutionOutcome::error(format!(
+                        "豆包登录活跃接口返回业务码 {c}{}",
+                        if msg.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {msg}")
+                        }
+                    ));
+                }
             }
 
             // ── Layer 2：活动签到状态只读巡检（严禁网页端 POST /alice/ug/campaign/landing/checkin！）──
-            let launch_url = format!("{origin}/alice/user/launch?{qs}");
+            let launch_qs = doubao::build_browser_query(Some(&scope), &current_cookie);
+            let launch_url = format!("{origin}/alice/user/launch?{launch_qs}");
             let mut group_code = "pc_incentive_task_mvp_v3".to_string();
-            if let Ok(launch_resp) = build_post(&launch_url).json(&json!({})).send().await {
-                absorb_headers(launch_resp.headers());
+            if let Ok(launch_resp) = build_post(&launch_url, &current_cookie)
+                .json(&json!({}))
+                .send()
+                .await
+            {
+                absorb_headers(&mut current_cookie, launch_resp.headers());
                 if launch_resp.status().is_success() {
                     let l_text = launch_resp.text().await.unwrap_or_default();
                     let l_val: Value = serde_json::from_str(&l_text).unwrap_or(Value::Null);
@@ -4634,21 +4849,23 @@ async fn execute_doubao_action(
                 }
             }
 
-            let detail_urls = [
-                format!("{origin}/alice/ug/campaign/landing/v3/detail?{qs}"),
-                format!("{origin}/alice/ug/campaign/v3/detail/?{qs}"),
-                format!("{origin}/alice/ug/campaign/list/?{qs}"),
+            let detail_paths = [
+                "/alice/ug/campaign/landing/v3/detail",
+                "/alice/ug/campaign/v3/detail/",
+                "/alice/ug/campaign/list/",
             ];
             let mut parsed_status: Option<ParsedDoubaoCheckinStatus> = None;
-            for d_url in detail_urls {
-                let Ok(resp) = build_post(&d_url)
+            for d_path in detail_paths {
+                let d_qs = doubao::build_browser_query(Some(&scope), &current_cookie);
+                let d_url = format!("{origin}{d_path}?{d_qs}");
+                let Ok(resp) = build_post(&d_url, &current_cookie)
                     .json(&json!({ "campaign_group_code": group_code }))
                     .send()
                     .await
                 else {
                     continue;
                 };
-                absorb_headers(resp.headers());
+                absorb_headers(&mut current_cookie, resp.headers());
                 let code = resp.status().as_u16();
                 if code == 404 || !(200..300).contains(&code) {
                     continue;
@@ -5288,19 +5505,16 @@ async fn execute_codearts_action(
                     "CodeArts 领奖接口返回 HTTP {c_code}"
                 ));
             }
-            let c_val: Value = serde_json::from_str(&c_text).unwrap_or(Value::Null);
-            if let Some(biz) = pick_i64_any(&c_val, &["code"]) {
-                if biz != 0 && biz != 200 {
-                    let msg = pick_str_any(&c_val, &["message", "msg"]).unwrap_or_default();
-                    return ActionExecutionOutcome::error(format!(
-                        "CodeArts 领奖返回业务码 {biz}{}",
-                        if msg.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {msg}")
-                        }
-                    ));
+            let c_val: Value = match serde_json::from_str::<Value>(&c_text) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return ActionExecutionOutcome::error(
+                        "CodeArts 领奖接口返回非 JSON 响应（可能被网关/WAF 拦截）",
+                    );
                 }
+            };
+            if let Some(err) = check_biz_envelope_error(&c_val, "CodeArts 领奖") {
+                return err;
             }
 
             let c_data = c_val
@@ -5477,6 +5691,86 @@ fn value_as_f64(v: &Value) -> Option<f64> {
         Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
         _ => None,
     }
+}
+
+fn is_ok_json_envelope(v: &Value) -> bool {
+    if !v.is_object() {
+        return false;
+    }
+    if v.get("success").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    if let Some(c) = pick_i64_any(v, &["code", "errCode", "error_code"]) {
+        if c != 0 && c != 200 {
+            return false;
+        }
+    } else if let Some(code_str) = pick_str_any(v, &["code", "errCode", "error_code"]) {
+        if !matches!(code_str.to_ascii_lowercase().as_str(), "ok" | "success") {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_biz_envelope_error(v: &Value, context: &str) -> Option<ActionExecutionOutcome> {
+    if !v.is_object() {
+        return Some(ActionExecutionOutcome::error(format!(
+            "{context}返回非 JSON 响应（可能被网关/WAF 拦截）"
+        )));
+    }
+    let msg = pick_str_any(v, &["message", "msg", "error"]).unwrap_or_default();
+    if let Some(c) = pick_i64_any(v, &["code", "errCode", "error_code"]) {
+        if c != 0 && c != 200 {
+            let low = msg.to_ascii_lowercase();
+            if c == 401 || c == 403 || low.contains("unauth") || low.contains("expired") {
+                return Some(ActionExecutionOutcome::auth_expired(format!(
+                    "{context}鉴权失效（code {c}）"
+                )));
+            }
+            return Some(ActionExecutionOutcome::error(format!(
+                "{context}返回业务码 {c}{}",
+                if msg.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {msg}")
+                }
+            )));
+        }
+    } else if let Some(code_str) = pick_str_any(v, &["code", "errCode", "error_code"]) {
+        if !matches!(code_str.to_ascii_lowercase().as_str(), "ok" | "success") {
+            let low = msg.to_ascii_lowercase();
+            if low.contains("unauth") || low.contains("expired") {
+                return Some(ActionExecutionOutcome::auth_expired(format!(
+                    "{context}鉴权失效（{code_str}）"
+                )));
+            }
+            return Some(ActionExecutionOutcome::error(format!(
+                "{context}返回业务码 {code_str}{}",
+                if msg.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {msg}")
+                }
+            )));
+        }
+    }
+    if v.get("success").and_then(Value::as_bool) == Some(false) {
+        let low = msg.to_ascii_lowercase();
+        if low.contains("unauth") || low.contains("expired") {
+            return Some(ActionExecutionOutcome::auth_expired(format!(
+                "{context}鉴权失效"
+            )));
+        }
+        return Some(ActionExecutionOutcome::error(format!(
+            "{context}返回失败（success=false{}）",
+            if msg.is_empty() {
+                String::new()
+            } else {
+                format!(": {msg}")
+            }
+        )));
+    }
+    None
 }
 
 fn pick_f64_any(v: &Value, keys: &[&str]) -> Option<f64> {
@@ -5780,7 +6074,9 @@ mod tests {
 
     #[test]
     fn strict_proxy_isolation_blocks_unbound_accounts() {
-        let _guard = outbound::TEST_PROXY_MAP_LOCK.lock().unwrap();
+        let _guard = outbound::TEST_PROXY_MAP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = outbound::strict_proxy_isolation_enabled();
         outbound::set_strict_proxy_isolation(true);
         outbound::set_account_proxy_map(BTreeMap::from([(
@@ -6708,5 +7004,204 @@ mod tests {
             None,
         );
         assert_eq!(qw_success_false.status, "skipped");
+    }
+
+    #[tokio::test]
+    async fn waf_html_and_biz_errors_rejected_and_doubao_cookie_mutates_across_calls() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        // 1. Value::Null / success:false on WorkBuddy & Raccoon parsers must return error
+        assert_eq!(parse_workbuddy_checkin_claim(&Value::Null).status, "error");
+        assert_eq!(
+            parse_workbuddy_checkin_claim(&json!({"success": false, "message": "busy"})).status,
+            "error"
+        );
+        assert_eq!(parse_raccoon_login_points(&Value::Null).status, "error");
+        assert_eq!(
+            parse_raccoon_login_points(&json!({"success": false, "message": "denied"})).status,
+            "error"
+        );
+
+        // 2. Qoder HTTP 200 HTML/WAF returns error (not already_done)
+        let q_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let q_addr = q_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = q_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = "<html><body>WAF challenge</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let q_waf = execute_qoder_campaigns_at(&client, &format!("http://{q_addr}"), "tok_q").await;
+        assert_eq!(q_waf.status, "error");
+
+        // 3. WorkBuddy buddy_travel depart returning HTTP 200 HTML/WAF returns error (not done)
+        let wb_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let wb_addr = wb_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = wb_listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.contains("/travel/status") {
+                    r#"{"code":0,"data":{"status":"idle","locationId":1}}"#
+                } else {
+                    "<html><body>WAF blocked depart</body></html>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let wb_provider = KeyProvider {
+            id: "wb-waf-1".into(),
+            name: "WB-WAF".into(),
+            website: None,
+            base_url: format!("http://{wb_addr}"),
+            api_format: aetherhub_store::key_providers::ApiFormat::Workbuddy,
+            auth_field: aetherhub_store::key_providers::AuthField::AuthToken,
+            models: vec![],
+            enabled: true,
+            key_tail: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let wb_out = execute_workbuddy_action(&wb_provider, "tok_wb::uid_1", "buddy_travel").await;
+        assert_eq!(wb_out.status, "error");
+
+        // 4. build_channel_daily_views filters deleted/disabled accounts & caps today_done
+        let mut ledger = BTreeMap::new();
+        for id in ["acc_live", "acc_deleted", "acc_disabled"] {
+            ledger.insert(
+                ledger_key("workbuddy", id, "daily_checkin"),
+                DailyActionLedgerEntry {
+                    platform: "workbuddy".into(),
+                    account_id: id.into(),
+                    account_label: id.into(),
+                    action_id: "daily_checkin".into(),
+                    action_label: "每日签到".into(),
+                    last_date: "2026-12-25".into(),
+                    last_at: "2026-12-25T10:00:00Z".into(),
+                    status: "done".into(),
+                    summary: "ok".into(),
+                    reward_delta: None,
+                    balance_text: None,
+                },
+            );
+        }
+        let live_ids: HashSet<String> = ["acc_live".to_string()].into_iter().collect();
+        let (views, chan_done, chan_total) = build_channel_daily_views(
+            "workbuddy",
+            true,
+            &[],
+            1,
+            Some(&live_ids),
+            &ledger,
+            "2026-12-25",
+        );
+        let checkin_view = views.iter().find(|v| v.id == "daily_checkin").unwrap();
+        assert_eq!(checkin_view.today_done, 1);
+        assert_eq!(checkin_view.today_total, 1);
+        assert_eq!(chan_done, 1);
+        assert!(chan_total >= 1);
+
+        let (capped_views, _, _) =
+            build_channel_daily_views("workbuddy", true, &[], 1, None, &ledger, "2026-12-25");
+        let capped_view = capped_views
+            .iter()
+            .find(|v| v.id == "daily_checkin")
+            .unwrap();
+        assert_eq!(capped_view.today_done, 1);
+
+        // 5. Doubao propagates Set-Cookie + x-ms-token across sequential calls in one action
+        let db_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let db_addr = db_listener.local_addr().unwrap();
+        let seen_reqs = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen_bg = seen_reqs.clone();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = db_listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                seen_bg.lock().unwrap().push(req.clone());
+                let resp = if first_line.starts_with("GET /chat/") {
+                    let body = "<html>ok</html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: sessionid=s_refreshed_999; Path=/\r\nx-ms-token: ms_fresh_888\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first_line.contains("/samantha/user/preference/get") {
+                    let body = r#"{"code":0,"data":{}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first_line.contains("/alice/user/launch") {
+                    let body = r#"{"code":0,"data":{"ug_campaign_info":{"campaign_group_code":"pc_incentive_task_mvp_v3"}}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body =
+                        r#"{"code":0,"data":{"campaign_task_data":{"checked_in_today":false}}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let db_provider = KeyProvider {
+            id: "db-cookie-mut-1".into(),
+            name: "Doubao-Mut".into(),
+            website: None,
+            base_url: format!("http://{db_addr}"),
+            api_format: aetherhub_store::key_providers::ApiFormat::Doubao,
+            auth_field: aetherhub_store::key_providers::AuthField::AuthToken,
+            models: vec![],
+            enabled: true,
+            key_tail: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let db_out = execute_doubao_action(
+            &db_provider,
+            "sessionid=s_old_111; s_v_web_id=verify_1",
+            "daily_checkin",
+            None,
+        )
+        .await;
+        assert_eq!(db_out.status, "done");
+        let reqs = seen_reqs.lock().unwrap().clone();
+        assert!(reqs.len() >= 2);
+        assert!(
+            reqs[1].contains("sessionid=s_refreshed_999"),
+            "second request should carry updated sessionid cookie: {}",
+            reqs[1]
+        );
+        assert!(
+            reqs[1].contains("msToken=ms_fresh_888"),
+            "second request should carry refreshed msToken query/cookie: {}",
+            reqs[1]
+        );
     }
 }

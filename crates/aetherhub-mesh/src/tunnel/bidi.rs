@@ -16,9 +16,40 @@ use crate::protocol::{StreamId, TunnelFrame};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
+
+const BIDI_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const BIDI_IDLE_TIMEOUT: Duration = Duration::from_secs(240);
+const MAX_BIDI_WIRE_FRAME: usize = 4 * 1024 * 1024;
+
+async fn read_wire_payload_timed<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len.min(64 * 1024));
+    let mut scratch = [0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(scratch.len());
+        let n = tokio::time::timeout(BIDI_IDLE_TIMEOUT, reader.read(&mut scratch[..want]))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "bidi wire read timeout")
+            })??;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "bidi wire unexpected eof",
+            ));
+        }
+        out.extend_from_slice(&scratch[..n]);
+        remaining -= n;
+    }
+    Ok(out)
+}
 
 /// 出借方上层执行器返回的全双工上游响应句柄。
 pub struct BidiUpstreamResponse {
@@ -155,8 +186,19 @@ pub(crate) async fn serve_bidi(
     let mut initial_eof = false;
 
     while opened_meta.is_none() {
-        let Some((data, fin)) = wire_rx.recv().await else {
-            return;
+        let (data, fin) = match tokio::time::timeout(BIDI_HANDSHAKE_TIMEOUT, wire_rx.recv()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => return,
+            Err(_) => {
+                let _ = outbound
+                    .send(TunnelFrame::Error {
+                        stream_id,
+                        code: "TIMEOUT".to_string(),
+                        message: "全双工请求握手超时".to_string(),
+                    })
+                    .await;
+                return;
+            }
         };
         match up_opener.push(&data) {
             Ok(items) => {
@@ -294,7 +336,9 @@ pub(crate) async fn serve_bidi(
         if initial_eof {
             return;
         }
-        while let Some((data, fin)) = wire_rx.recv().await {
+        while let Ok(Some((data, fin))) =
+            tokio::time::timeout(BIDI_IDLE_TIMEOUT, wire_rx.recv()).await
+        {
             if !data.is_empty() {
                 match up_opener.push(&data) {
                     Ok(items) => {
@@ -459,20 +503,32 @@ where
             let mut opener = down_opener;
             let mut head = [0u8; 5];
             loop {
-                if reader.read_exact(&mut head).await.is_err() {
-                    if !opener.is_ended() {
+                match tokio::time::timeout(BIDI_IDLE_TIMEOUT, reader.read_exact(&mut head)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => {
+                        if !opener.is_ended() {
+                            let _ = resp_tx
+                                .send(ConsumerBidiEvent::Error {
+                                    code: "TRUNCATED".into(),
+                                    message: "远端连接在响应完整结束前断开".into(),
+                                })
+                                .await;
+                        }
+                        break;
+                    }
+                    Err(_) => {
                         let _ = resp_tx
                             .send(ConsumerBidiEvent::Error {
-                                code: "TRUNCATED".into(),
-                                message: "远端连接在响应完整结束前断开".into(),
+                                code: "TIMEOUT".into(),
+                                message: "等待远端响应超时".into(),
                             })
                             .await;
+                        break;
                     }
-                    break;
                 }
                 let kind = head[0];
                 let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-                if len > e2e::MAX_BODY + 4 * 1024 * 1024 {
+                if len > MAX_BIDI_WIRE_FRAME {
                     let _ = resp_tx
                         .send(ConsumerBidiEvent::Error {
                             code: "TOO_LARGE".into(),
@@ -481,16 +537,31 @@ where
                         .await;
                     break;
                 }
-                let mut payload = vec![0u8; len];
-                if len > 0 && reader.read_exact(&mut payload).await.is_err() {
-                    let _ = resp_tx
-                        .send(ConsumerBidiEvent::Error {
-                            code: "TRUNCATED".into(),
-                            message: "读取远端响应帧中断".into(),
-                        })
-                        .await;
-                    break;
-                }
+                let payload = if len > 0 {
+                    match read_wire_payload_timed(&mut reader, len).await {
+                        Ok(buf) => buf,
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                            let _ = resp_tx
+                                .send(ConsumerBidiEvent::Error {
+                                    code: "TIMEOUT".into(),
+                                    message: "读取远端响应帧超时".into(),
+                                })
+                                .await;
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = resp_tx
+                                .send(ConsumerBidiEvent::Error {
+                                    code: "TRUNCATED".into(),
+                                    message: "读取远端响应帧中断".into(),
+                                })
+                                .await;
+                            break;
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 match kind {
                     WIRE_CHUNK => match opener.push(&payload) {
                         Ok(items) => {

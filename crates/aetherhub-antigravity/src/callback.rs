@@ -184,13 +184,13 @@ fn parse_request_path(path: &str, expected_state: &str) -> Reply {
     }
 
     if let Some(code) = code {
-        if let Some(ref st) = state {
-            if st != expected_state {
-                tracing::warn!(got = %st, expected = %expected_state, "OAuth state 不匹配");
-                return Reply::Continue;
+        match state.as_deref() {
+            Some(st) if st == expected_state => Reply::Done(Received { code, state }),
+            got => {
+                tracing::warn!(got = ?got, expected = %expected_state, "OAuth state 缺失或不匹配");
+                Reply::Continue
             }
         }
-        Reply::Done(Received { code, state })
     } else {
         Reply::Continue
     }

@@ -951,6 +951,75 @@ impl GatewayService {
                 insert_keys(&mut snap, "kiro", &keys, info);
             }
         }
+        if let Ok(list) = self.qoder.list() {
+            for a in list {
+                let pat = self
+                    .secrets
+                    .get(&qoder_secret(&a.id, QoderSecret::Pat))
+                    .ok()
+                    .flatten();
+                let info = ExistingCredInfo {
+                    jwt_exp_unix: pat
+                        .as_ref()
+                        .and_then(|s| bundle_guard::extract_jwt_exp_unix(s.expose())),
+                    has_refresh: false,
+                    enabled: a.enabled,
+                };
+                let id_s = a.id.to_string();
+                let mut keys: Vec<&str> =
+                    vec![id_s.as_str(), a.label.as_str(), a.account_ref.as_str()];
+                if let Some(ref em) = a.email {
+                    keys.push(em.as_str());
+                }
+                if let Some(ref uid) = a.user_id {
+                    keys.push(uid.as_str());
+                }
+                insert_keys(&mut snap, "qoder", &keys, info);
+            }
+        }
+        if let Ok(list) = self.zcode.list() {
+            for a in list {
+                let jwt = self
+                    .secrets
+                    .get(&zcode_secret(&a.id, ZcodeSecret::Jwt))
+                    .ok()
+                    .flatten();
+                let api_key = self
+                    .secrets
+                    .get(&zcode_secret(&a.id, ZcodeSecret::ApiKey))
+                    .ok()
+                    .flatten();
+                let tok = jwt.as_ref().or(api_key.as_ref());
+                let info = ExistingCredInfo {
+                    jwt_exp_unix: tok.and_then(|s| bundle_guard::extract_jwt_exp_unix(s.expose())),
+                    has_refresh: false,
+                    enabled: a.enabled,
+                };
+                let id_s = a.id.to_string();
+                let mut keys: Vec<&str> =
+                    vec![id_s.as_str(), a.label.as_str(), a.account_ref.as_str()];
+                if let Some(ref em) = a.email {
+                    keys.push(em.as_str());
+                }
+                insert_keys(&mut snap, "zcode", &keys, info);
+            }
+        }
+        if let Ok(list) = self.gemini_web.list() {
+            for a in list {
+                let info = ExistingCredInfo {
+                    jwt_exp_unix: None,
+                    has_refresh: a.has_refresh,
+                    enabled: a.enabled,
+                };
+                let id_s = a.id.to_string();
+                let mut keys: Vec<&str> =
+                    vec![id_s.as_str(), a.label.as_str(), a.account_ref.as_str()];
+                if let Some(ref em) = a.email {
+                    keys.push(em.as_str());
+                }
+                insert_keys(&mut snap, "gemini-web", &keys, info);
+            }
+        }
         if let Ok(list) = self.accounts.repo.list() {
             for a in list {
                 let refresh = self
@@ -1010,7 +1079,26 @@ impl GatewayService {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let clean_proxy = opts
+            .proxy_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let import_proxy_url: Option<String> = match clean_proxy {
+            Some(node) if node != "__auto__" => {
+                let resolved = aetherhub_store::proxy_nodes::resolved_node_url(&self.db, node)
+                    .ok_or_else(|| {
+                        AppError::invalid(
+                            "所选代理节点不存在或已停用，请先在「线路与体检」中检查节点状态。",
+                        )
+                    })?;
+                Some(resolved)
+            }
+            _ => None,
+        };
+
         let existing = self.build_existing_cred_snapshot();
+        let pre_sub_ids = self.collect_subscription_account_ids();
         // 在导入落库前先快照已绑定代理的 `(platform, account_id)`，防止指定 `proxy_node_id` 时误覆盖老账号已有代理线路。
         let pre_bound_accounts: std::collections::HashSet<(String, String)> =
             aetherhub_store::proxy_nodes::list_bindings(&self.db)
@@ -1055,7 +1143,6 @@ impl GatewayService {
         for prepared in batch.ready {
             let plat = prepared.platform;
             let pre_existing = existing.lookup(plat, &[&prepared.identity_key, &prepared.label]);
-            let was_existing = pre_existing.is_some();
             let preserved_enabled = pre_existing.map(|e| e.enabled);
             let res = match &prepared.payload {
                 PreparedPayload::Json(item) => {
@@ -1068,6 +1155,7 @@ impl GatewayService {
                         item_note.as_deref(),
                         opts.safe_disabled,
                         preserved_enabled,
+                        import_proxy_url.as_deref(),
                     )
                     .await
                 }
@@ -1078,25 +1166,25 @@ impl GatewayService {
                         global_note,
                         opts.safe_disabled,
                         preserved_enabled,
+                        import_proxy_url.as_deref(),
                     )
                     .await
                 }
             };
             match res {
                 Ok(n) if n > 0 => {
-                    // 安全模式：新导入的订阅平台账号自动置为停用，等用户绑定代理后再开启
-                    if opts.safe_disabled && !was_existing {
-                        self.disable_newly_imported_subscription(
-                            plat,
-                            &prepared.identity_key,
-                            &prepared.label,
-                        );
-                    }
                     Self::record_import_ok(&mut result, plat, n);
                     touched_platforms.insert(plat.to_string());
                 }
                 Ok(_) => {}
                 Err(e) => Self::record_import_err(&mut result, plat, e.message),
+            }
+        }
+
+        // 安全模式：基于导入前后全平台账号 ID 差集，精准停用本次真正新增的订阅账号（兼容无邮箱/裸 token `hash:` 条目及 gemini-web）。
+        if opts.safe_disabled {
+            for plat in &touched_platforms {
+                self.disable_newly_imported_subscriptions(plat, &pre_sub_ids);
             }
         }
 
@@ -1112,11 +1200,6 @@ impl GatewayService {
         }
 
         // 为本次涉及平台自动应用预选代理线路（支持 "__auto__" 自动均衡分配）与 64 位独立固定机器码
-        let clean_proxy = opts
-            .proxy_node_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         if clean_proxy.is_some() || opts.auto_pin_machine_id {
             for plat in &touched_platforms {
                 if let Some(node) = clean_proxy {
@@ -1176,18 +1259,57 @@ impl GatewayService {
         Ok(result)
     }
 
-    fn disable_newly_imported_subscription(&self, plat: &str, identity: &str, label: &str) {
-        let matches = |a: &str, b: Option<&str>, c: &str| {
-            let eq = |x: &str| {
-                !x.is_empty() && (x.eq_ignore_ascii_case(identity) || x.eq_ignore_ascii_case(label))
-            };
-            eq(a) || b.is_some_and(eq) || eq(c)
-        };
+    fn collect_subscription_account_ids(&self) -> std::collections::HashSet<(String, String)> {
+        let mut ids = std::collections::HashSet::new();
+        if let Ok(list) = self.chatgpt.list() {
+            for a in list {
+                ids.insert(("chatgpt".to_string(), a.id.to_string()));
+            }
+        }
+        if let Ok(list) = self.claude.list() {
+            for a in list {
+                ids.insert(("claude".to_string(), a.id.to_string()));
+            }
+        }
+        if let Ok(list) = self.antigravity.list() {
+            for a in list {
+                ids.insert(("antigravity".to_string(), a.id.to_string()));
+            }
+        }
+        if let Ok(list) = self.kiro.list() {
+            for a in list {
+                ids.insert(("kiro".to_string(), a.id.to_string()));
+            }
+        }
+        if let Ok(list) = self.qoder.list() {
+            for a in list {
+                ids.insert(("qoder".to_string(), a.id.to_string()));
+            }
+        }
+        if let Ok(list) = self.zcode.list() {
+            for a in list {
+                ids.insert(("zcode".to_string(), a.id.to_string()));
+            }
+        }
+        if let Ok(list) = self.gemini_web.list() {
+            for a in list {
+                ids.insert(("gemini-web".to_string(), a.id.to_string()));
+            }
+        }
+        ids
+    }
+
+    fn disable_newly_imported_subscriptions(
+        &self,
+        plat: &str,
+        pre_ids: &std::collections::HashSet<(String, String)>,
+    ) {
+        let is_new = |id: &str| !pre_ids.contains(&(plat.to_string(), id.to_string()));
         match plat {
             "chatgpt" => {
                 if let Ok(list) = self.chatgpt.list() {
                     for a in list {
-                        if matches(&a.account_ref, a.email.as_deref(), a.id.as_str()) {
+                        if is_new(a.id.as_str()) {
                             let _ = self.chatgpt.set_enabled(&a.id, false);
                         }
                     }
@@ -1196,7 +1318,7 @@ impl GatewayService {
             "claude" => {
                 if let Ok(list) = self.claude.list() {
                     for a in list {
-                        if matches(&a.account_ref, a.email.as_deref(), &a.label) {
+                        if is_new(a.id.as_str()) {
                             let _ = self.claude.set_enabled(&a.id, false);
                         }
                     }
@@ -1205,7 +1327,7 @@ impl GatewayService {
             "antigravity" => {
                 if let Ok(list) = self.antigravity.list() {
                     for a in list {
-                        if matches(&a.account_ref, a.email.as_deref(), &a.label) {
+                        if is_new(a.id.as_str()) {
                             let _ = self.antigravity.set_enabled(a.id.as_str(), false);
                         }
                     }
@@ -1214,7 +1336,7 @@ impl GatewayService {
             "kiro" => {
                 if let Ok(list) = self.kiro.list() {
                     for a in list {
-                        if matches(&a.account_ref, a.email.as_deref(), &a.label) {
+                        if is_new(a.id.as_str()) {
                             let _ = self.kiro.set_enabled(&a.id, false);
                         }
                     }
@@ -1223,7 +1345,7 @@ impl GatewayService {
             "qoder" => {
                 if let Ok(list) = self.qoder.list() {
                     for a in list {
-                        if matches(&a.account_ref, a.email.as_deref(), &a.label) {
+                        if is_new(a.id.as_str()) {
                             let _ = self.qoder.set_enabled(&a.id, false);
                         }
                     }
@@ -1232,9 +1354,17 @@ impl GatewayService {
             "zcode" => {
                 if let Ok(list) = self.zcode.list() {
                     for a in list {
-                        let lbl = a.label();
-                        if matches(&a.account_ref, None, &lbl) {
+                        if is_new(a.id.as_str()) {
                             let _ = self.zcode.set_enabled(&a.id, false);
+                        }
+                    }
+                }
+            }
+            "gemini-web" => {
+                if let Ok(list) = self.gemini_web.list() {
+                    for a in list {
+                        if is_new(a.id.as_str()) {
+                            let _ = self.gemini_web.set_enabled(a.id.as_str(), false);
                         }
                     }
                 }
@@ -1270,6 +1400,7 @@ impl GatewayService {
         note: Option<&str>,
         safe_disabled: bool,
         preserved_enabled: Option<bool>,
+        proxy_url: Option<&str>,
     ) -> Result<usize> {
         let creds = item
             .get("credentials")
@@ -1280,22 +1411,39 @@ impl GatewayService {
 
         match plat {
             "chatgpt" => {
-                let outcome = self.chatgpt.import_dump(&serialized, note).await?;
+                let outcome = self
+                    .chatgpt
+                    .import_dump_with_proxy(&serialized, note, proxy_url)
+                    .await?;
                 Ok((outcome.created + outcome.updated) as usize)
             }
             "claude" => {
-                let report = self.claude.import_text(&serialized, note).await?;
+                let report = self
+                    .claude
+                    .import_text_with_proxy(&serialized, note, proxy_url)
+                    .await?;
                 Ok(report.accounts.len())
             }
             "antigravity" => {
-                let _acct = self
+                let imported = self
                     .antigravity
-                    .import_text(&serialized, note.map(str::to_string))
+                    .import_text_batch_with_proxy(
+                        &serialized,
+                        note.map(str::to_string),
+                        || Ok((None, proxy_url.map(str::to_string))),
+                        |_, _| {},
+                    )
                     .await?;
-                Ok(1)
+                if imported.is_empty() {
+                    return Err(AppError::invalid("未能导入有效的 Antigravity 凭证"));
+                }
+                Ok(imported.len())
             }
             "kiro" => {
-                let report = self.kiro.import_dump(&serialized, note).await?;
+                let report = self
+                    .kiro
+                    .import_dump_with_proxy(&serialized, note, proxy_url)
+                    .await?;
                 Ok(report.accepted as usize)
             }
             "qoder" => {
@@ -1306,7 +1454,7 @@ impl GatewayService {
                     .unwrap_or("global");
                 let report = self
                     .qoder
-                    .import_text(pat, QoderBackend::parse(backend_str), note)
+                    .import_text_with_proxy(pat, QoderBackend::parse(backend_str), note, proxy_url)
                     .await?;
                 Ok(report.accounts.len())
             }
@@ -1429,20 +1577,39 @@ impl GatewayService {
                 let website = str_field(creds, &["website"])
                     .or_else(|| str_field(item, &["website"]))
                     .map(str::to_string);
-                let existing_id = str_field(item, &["id"])
-                    .and_then(|id| key_providers::get(&self.db, id).ok().map(|p| p.id))
+                let existing_all = key_providers::list(&self.db).unwrap_or_default();
+                let name_trimmed = name.trim();
+                let existing_row = str_field(item, &["id"])
+                    .and_then(|id| {
+                        existing_all
+                            .iter()
+                            .find(|p| p.id == id && p.api_format == api_format)
+                    })
                     .or_else(|| {
-                        key_providers::find_by_name(&self.db, &name)
-                            .ok()
-                            .flatten()
-                            .map(|p| p.id)
+                        existing_all.iter().find(|p| {
+                            p.api_format == api_format && p.name.eq_ignore_ascii_case(name_trimmed)
+                        })
                     });
+                let existing_id = existing_row.map(|p| p.id.clone());
+                let name = if existing_id.is_none()
+                    && existing_all
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(name_trimmed))
+                {
+                    let existing_names: Vec<String> =
+                        existing_all.iter().map(|p| p.name.clone()).collect();
+                    crate::provider::common::next_unused_name(&existing_names, name_trimmed)
+                } else {
+                    name
+                };
+                let resolved_preserved_enabled =
+                    existing_row.map(|p| p.enabled).or(preserved_enabled);
                 let enabled = if safe_disabled {
-                    Some(preserved_enabled.unwrap_or(false))
+                    Some(resolved_preserved_enabled.unwrap_or(false))
                 } else {
                     item.get("enabled")
                         .and_then(Value::as_bool)
-                        .or(preserved_enabled)
+                        .or(resolved_preserved_enabled)
                 };
                 key_providers::save(
                     &self.db,
@@ -1771,20 +1938,36 @@ impl GatewayService {
             }
         }
 
-        let existing_id = str_field(item, &["id"])
-            .and_then(|id| key_providers::get(&self.db, id).ok().map(|p| p.id))
+        let name_trimmed = name.trim();
+        let existing_row = str_field(item, &["id"])
+            .and_then(|id| {
+                existing_all
+                    .iter()
+                    .find(|p| p.id == id && p.api_format == spec.format)
+            })
             .or_else(|| {
-                key_providers::find_by_name(&self.db, &name)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.id)
+                existing_all.iter().find(|p| {
+                    p.api_format == spec.format && p.name.eq_ignore_ascii_case(name_trimmed)
+                })
             });
+        let existing_id = existing_row.map(|p| p.id.clone());
+        let name = if existing_id.is_none()
+            && existing_all
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(name_trimmed))
+        {
+            let existing_names: Vec<String> = existing_all.iter().map(|p| p.name.clone()).collect();
+            crate::provider::common::next_unused_name(&existing_names, name_trimmed)
+        } else {
+            name
+        };
+        let resolved_preserved_enabled = existing_row.map(|p| p.enabled).or(preserved_enabled);
         let enabled = if safe_disabled {
-            Some(preserved_enabled.unwrap_or(false))
+            Some(resolved_preserved_enabled.unwrap_or(false))
         } else {
             item.get("enabled")
                 .and_then(Value::as_bool)
-                .or(preserved_enabled)
+                .or(resolved_preserved_enabled)
                 .or(Some(true))
         };
         key_providers::save(
@@ -1812,30 +1995,49 @@ impl GatewayService {
         note: Option<&str>,
         safe_disabled: bool,
         preserved_enabled: Option<bool>,
+        proxy_url: Option<&str>,
     ) -> Result<usize> {
         match plat {
             "chatgpt" => {
-                let out = self.chatgpt.import_dump(line, note).await?;
+                let out = self
+                    .chatgpt
+                    .import_dump_with_proxy(line, note, proxy_url)
+                    .await?;
                 Ok((out.created + out.updated) as usize)
             }
             "claude" => {
-                let rep = self.claude.import_text(line, note).await?;
+                let rep = self
+                    .claude
+                    .import_text_with_proxy(line, note, proxy_url)
+                    .await?;
                 Ok(rep.accounts.len())
             }
             "antigravity" => {
-                self.antigravity
-                    .import_text(line, note.map(str::to_string))
+                let imported = self
+                    .antigravity
+                    .import_text_batch_with_proxy(
+                        line,
+                        note.map(str::to_string),
+                        || Ok((None, proxy_url.map(str::to_string))),
+                        |_, _| {},
+                    )
                     .await?;
-                Ok(1)
+                if imported.is_empty() {
+                    return Err(AppError::invalid("未能导入有效的 Antigravity 凭证"));
+                }
+                Ok(imported.len())
             }
             "kiro" => {
-                let rep = self.kiro.import_dump(line, note).await?;
+                let rep = self
+                    .kiro
+                    .import_dump_with_proxy(line, note, proxy_url)
+                    .await?;
                 Ok(rep.accepted as usize)
             }
             "qoder" => {
                 let rep = self
                     .qoder
-                    .import_text(line, QoderBackend::Global, note)
+                    .import_text_with_proxy(line, QoderBackend::Global, note, proxy_url)
                     .await?;
                 Ok(rep.accounts.len())
             }
@@ -2537,5 +2739,124 @@ mod tests {
         let slot2 = all.iter().find(|p| p.name == "GitHub Copilot-2").unwrap();
         let slot2_secret = key_providers::load_key(gw.secrets.as_ref(), &slot2.id).unwrap();
         assert_eq!(slot2_secret.expose(), "ghu_existing_slot2");
+    }
+
+    #[tokio::test]
+    async fn cross_platform_same_name_or_id_does_not_overwrite_other_platform() {
+        let gw = test_gateway();
+        let copilot = key_providers::save(
+            &gw.db,
+            gw.secrets.as_ref(),
+            KeyProviderInput {
+                id: None,
+                name: "SharedAccount".into(),
+                website: Some("https://github.com/features/copilot".into()),
+                base_url: crate::provider::copilot::COPILOT_DEFAULT_API_BASE.into(),
+                api_format: ApiFormat::Copilot,
+                auth_field: AuthField::AuthToken,
+                models: vec!["gpt-4.1".into()],
+                enabled: Some(true),
+                api_key: Some("ghu_original_copilot_secret".into()),
+            },
+        )
+        .unwrap();
+
+        let future_exp = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64)
+            + 7200;
+        let wb_jwt = make_fake_jwt(json!({ "exp": future_exp, "sub": "wb_user_1" }));
+
+        let incoming = json!([
+            {
+                "id": copilot.id,
+                "name": "SharedAccount",
+                "platform": "workbuddy",
+                "credentials": {
+                    "accessToken": wb_jwt,
+                    "uid": "wb_uid_1"
+                }
+            },
+            {
+                "id": copilot.id,
+                "name": "SharedAccount",
+                "platform": "provider",
+                "credentials": {
+                    "api_key": "sk-generic-provider-key",
+                    "base_url": "https://api.example.com/v1",
+                    "api_format": "openai_chat"
+                }
+            }
+        ])
+        .to_string();
+
+        let res = gw
+            .import_bundle(BundleImportOptions {
+                text: incoming,
+                auto_channel: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.accepted, 2, "errors: {:?}", res.errors);
+
+        let all = key_providers::list(&gw.db).unwrap();
+        assert_eq!(all.len(), 3, "each platform must keep its own provider row");
+        let saved_copilot = key_providers::get(&gw.db, &copilot.id).unwrap();
+        assert_eq!(saved_copilot.api_format, ApiFormat::Copilot);
+        let copilot_secret = key_providers::load_key(gw.secrets.as_ref(), &copilot.id).unwrap();
+        assert_eq!(copilot_secret.expose(), "ghu_original_copilot_secret");
+        assert!(all.iter().any(|p| p.api_format == ApiFormat::Workbuddy));
+        assert!(all.iter().any(|p| p.api_format == ApiFormat::OpenaiChat));
+    }
+
+    #[tokio::test]
+    async fn safe_disabled_disables_new_gemini_web_bare_cookie_and_rejects_bad_proxy() {
+        let gw = test_gateway();
+        let existing = gw
+            .gemini_web
+            .import_cookie(
+                "__Secure-1PSID=existing_psid_val; __Secure-1PSIDTS=existing_ts",
+                Some("old@google.test".into()),
+                None,
+            )
+            .unwrap();
+        assert!(existing.enabled);
+
+        // Nonexistent explicit proxy_node_id must fail up front without leaking host IP
+        let bad_proxy_err = gw
+            .import_bundle(BundleImportOptions {
+                text: "__Secure-1PSID=new_psid_val; __Secure-1PSIDTS=new_ts".into(),
+                proxy_node_id: Some("missing-node-id".into()),
+                auto_channel: false,
+                ..Default::default()
+            })
+            .await;
+        assert!(bad_proxy_err.is_err());
+
+        let res = gw
+            .import_bundle(BundleImportOptions {
+                text: "__Secure-1PSID=new_psid_val; __Secure-1PSIDTS=new_ts".into(),
+                safe_disabled: true,
+                auto_channel: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.accepted, 1, "errors: {:?}", res.errors);
+
+        let all = gw.gemini_web.list().unwrap();
+        assert_eq!(all.len(), 2);
+        let old_after = all.iter().find(|a| a.id == existing.id).unwrap();
+        let new_after = all.iter().find(|a| a.id != existing.id).unwrap();
+        assert!(
+            old_after.enabled,
+            "pre-existing gemini-web account must stay enabled"
+        );
+        assert!(
+            !new_after.enabled,
+            "newly imported bare-cookie gemini-web account must be disabled under safe_disabled"
+        );
     }
 }

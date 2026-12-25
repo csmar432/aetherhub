@@ -166,10 +166,12 @@ pub fn tier_display_name(tier: &str) -> String {
 }
 
 fn tail(s: &str, n: usize) -> &str {
-    if s.len() <= n {
-        s
-    } else {
-        &s[s.len() - n..]
+    if n == 0 {
+        return "";
+    }
+    match s.char_indices().rev().nth(n - 1) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
     }
 }
 

@@ -687,7 +687,7 @@ pub async fn complete_oauth_callback(
             if is_intl {
                 DEFAULT_INTL_OAUTH_HOST.to_string()
             } else {
-                DEFAULT_CN_OAUTH_HOST.to_string()
+                DEFAULT_CN_DESKTOP_OAUTH_HOST.to_string()
             }
         });
 
@@ -1604,10 +1604,15 @@ impl TraeCredentials {
     }
 
     pub fn is_solo(&self) -> bool {
-        self.client_surface
+        if let Some(surface) = self
+            .client_surface
             .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains("solo"))
-            || self.edition.to_ascii_lowercase().contains("solo")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return surface.to_ascii_lowercase().contains("solo");
+        }
+        self.edition.to_ascii_lowercase().contains("solo")
     }
 
     pub fn client_id(&self) -> &str {
@@ -2237,6 +2242,7 @@ async fn refresh_token_inner(
     secrets: Option<&dyn SecretStore>,
 ) -> std::result::Result<(TraeCredentials, bool), UpstreamError> {
     let key = cache_key_for(provider_id, &creds);
+    let initial_token = creds.token.clone();
     let now = now_unix_secs();
 
     if !force_refresh {
@@ -2266,11 +2272,21 @@ async fn refresh_token_inner(
         }
     }
 
+    let has_store_lookup = provider_id.is_some_and(|s| !s.trim().is_empty()) && secrets.is_some();
     if creds
         .refresh_token
         .as_deref()
         .is_none_or(|s| s.trim().is_empty())
+        && !has_store_lookup
     {
+        if force_refresh {
+            evict_cached_token(provider_id, &creds);
+            return Err(UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                format!("Trae「{provider_name}」缺少 refresh_token，无法刷新失效令牌"),
+            ));
+        }
         return Ok((creds, false));
     }
 
@@ -2278,16 +2294,17 @@ async fn refresh_token_inner(
     let _guard = lock.lock().await;
 
     let now2 = now_unix_secs();
-    // 拿到锁后二次检查内存缓存，避免并发重复刷票
-    if !force_refresh {
+    // 拿到锁后二次检查内存缓存，避免并发重复刷票（force_refresh 时仅采纳已轮换的新令牌）
+    {
         let cached = {
             let map = token_cache().lock().unwrap_or_else(|e| e.into_inner());
             map.get(&key).cloned()
         };
         if let Some(hit) = cached {
-            if !hit.token.trim().is_empty()
-                && !is_expiring_soon_within(hit.exp_unix, now2, margin_secs)
-            {
+            let cache_fresh = !hit.token.trim().is_empty()
+                && !is_expiring_soon_within(hit.exp_unix, now2, margin_secs);
+            let cache_rotated = force_refresh && cache_fresh && hit.token != initial_token;
+            if (!force_refresh && cache_fresh) || cache_rotated {
                 creds.token = hit.token;
                 if let Some(rt) = hit.refresh_token {
                     creds.refresh_token = Some(rt);
@@ -2313,7 +2330,10 @@ async fn refresh_token_inner(
             ) {
                 stored_creds = Some(latest_raw.clone());
                 let latest = latest_raw.with_pinned_machine_id(&format!("trae:{pid}"));
-                if !force_refresh && !needs_token_refresh(&latest.token, now2, margin_secs) {
+                let latest_fresh = !latest.token.trim().is_empty()
+                    && !needs_token_refresh(&latest.token, now2, margin_secs);
+                let latest_rotated = force_refresh && latest_fresh && latest.token != initial_token;
+                if (!force_refresh && latest_fresh) || latest_rotated {
                     let exp_unix = jwt_exp_unix(&latest.token);
                     let mut map = token_cache().lock().unwrap_or_else(|e| e.into_inner());
                     map.insert(
@@ -2342,8 +2362,14 @@ async fn refresh_token_inner(
                 if latest.host.is_some() {
                     creds.host = latest.host;
                 }
-                if latest.client_surface.is_some() {
+                if latest
+                    .client_surface
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
                     creds.client_surface = latest.client_surface;
+                } else if !latest.edition.trim().is_empty() && creds.client_surface.is_none() {
+                    creds.edition = latest.edition;
                 }
                 if latest.oauth_client_id.is_some() {
                     creds.oauth_client_id = latest.oauth_client_id;
@@ -2373,6 +2399,14 @@ async fn refresh_token_inner(
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
     else {
+        if force_refresh && creds.token == initial_token {
+            evict_cached_token(provider_id, &creds);
+            return Err(UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                format!("Trae「{provider_name}」令牌已失效且缺少 refresh_token，无法自动刷新"),
+            ));
+        }
         return Ok((creds, false));
     };
 
@@ -2652,6 +2686,13 @@ async fn refresh_token_inner(
             }
             if !orig.machine_id.trim().is_empty() {
                 to_persist.machine_id = orig.machine_id;
+            }
+            if orig
+                .client_surface
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                to_persist.client_surface = orig.client_surface;
             }
             if orig.oauth_client_id.is_some() {
                 to_persist.oauth_client_id = orig.oauth_client_id;
@@ -3532,6 +3573,18 @@ impl TraeStreamAcc {
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return;
         }
+        if event.trim().eq_ignore_ascii_case("error") {
+            self.events += 1;
+            let err = classify_trae_error(provider_name, 502, trimmed).unwrap_or_else(|| {
+                UpstreamError::new(
+                    UpstreamKind::Upstream,
+                    502,
+                    format!("Trae「{provider_name}」流式错误：{trimmed}"),
+                )
+            });
+            self.error = Some(err);
+            return;
+        }
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
             return;
         };
@@ -3550,16 +3603,6 @@ impl TraeStreamAcc {
         }
 
         match event.trim().to_ascii_lowercase().as_str() {
-            "error" => {
-                let err = classify_trae_error(provider_name, 502, trimmed).unwrap_or_else(|| {
-                    UpstreamError::new(
-                        UpstreamKind::Upstream,
-                        502,
-                        format!("Trae「{provider_name}」流式错误：{trimmed}"),
-                    )
-                });
-                self.error = Some(err);
-            }
             "token_usage" | "usage" => {
                 self.apply_usage(&v);
             }
@@ -3811,13 +3854,17 @@ pub async fn execute(
             });
             if err.kind == UpstreamKind::Auth
                 && !retried_auth
-                && creds
+                && (creds
                     .refresh_token
                     .as_deref()
                     .is_some_and(|s| !s.is_empty())
+                    || (target
+                        .provider_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        && target.secrets.is_some()))
             {
                 retried_auth = true;
-                evict_cached_token(target.provider_id.as_deref(), &creds);
                 creds = refresh_token_if_needed(
                     &client,
                     &target.name,
@@ -3913,13 +3960,17 @@ pub async fn execute(
             if !acc.emitted() {
                 if err.kind == UpstreamKind::Auth
                     && !retried_auth
-                    && creds
+                    && (creds
                         .refresh_token
                         .as_deref()
                         .is_some_and(|s| !s.is_empty())
+                        || (target
+                            .provider_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                            && target.secrets.is_some()))
                 {
                     retried_auth = true;
-                    evict_cached_token(target.provider_id.as_deref(), &creds);
                     creds = refresh_token_if_needed(
                         &client,
                         &target.name,
@@ -5037,5 +5088,25 @@ mod tests {
         assert_eq!(err.cursor_code.as_deref(), Some("3004"));
         assert_eq!(hits2.load(Ordering::SeqCst), 3);
         server2.await.unwrap();
+    }
+
+    #[test]
+    fn trae_client_surface_precedence_and_non_json_sse_error() {
+        let mut creds =
+            TraeCredentials::parse(r#"{"token":"t1","edition":"solo","client_surface":"ide"}"#)
+                .unwrap();
+        assert!(
+            !creds.is_solo(),
+            "explicit client_surface='ide' must override edition='solo'"
+        );
+        creds.client_surface = Some("solo".into());
+        creds.edition = "cn".into();
+        assert!(creds.is_solo());
+
+        let mut acc = TraeStreamAcc::new(Instant::now());
+        let mut noop = |_: Delta| {};
+        acc.apply_event("trae-1", "error", "plain text gateway failure", &mut noop);
+        assert!(acc.error.is_some());
+        assert_eq!(acc.events, 1);
     }
 }

@@ -607,12 +607,12 @@ impl EmbeddedBroker {
                         } => {
                             let tx = reader_txs.read().await.get(&stream_id).cloned();
                             let Some(tx) = tx else { continue };
-                            let mut alive = tx
+                            let alive = tx
                                 .send_timeout(SealedOut::Data(data), CONSUMER_STALL)
                                 .await
                                 .is_ok();
                             if alive && fin {
-                                alive = tx.send(SealedOut::End).await.is_ok();
+                                let _ = tx.send_timeout(SealedOut::End, CONSUMER_STALL).await;
                                 reader_txs.write().await.remove(&stream_id);
                             } else if !alive {
                                 // 使用方读不动或已经走了：放弃这一路，别拖住整条隧道。
@@ -633,7 +633,12 @@ impl EmbeddedBroker {
                             // 出借方在密文通道建立之前就拒绝了请求（比如解不开、时间戳不对）。
                             let tx = reader_txs.write().await.remove(&stream_id);
                             if let Some(tx) = tx {
-                                let _ = tx.send(SealedOut::Error { code, message }).await;
+                                let _ = tx
+                                    .send_timeout(
+                                        SealedOut::Error { code, message },
+                                        CONSUMER_STALL,
+                                    )
+                                    .await;
                             }
                         }
                         TunnelFrame::Close { stream_id, .. } => {

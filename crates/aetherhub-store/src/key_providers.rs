@@ -10,7 +10,7 @@
 use crate::db::Db;
 use crate::keys::key_provider_secret;
 use crate::secrets::SecretStore;
-use aetherhub_core::{now_iso, AppError, Result, Secret};
+use aetherhub_core::{now_iso, AppError, ErrorCode, Result, Secret};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -480,14 +480,38 @@ pub fn save(db: &Db, secrets: &dyn SecretStore, input: KeyProviderInput) -> Resu
         .map(|p| p.created_at.clone())
         .unwrap_or_else(|| now.clone());
 
+    let prev_secret = if existing.is_some() && !api_key.is_empty() {
+        secrets.get(&key_provider_secret(&id))?
+    } else {
+        None
+    };
     if !api_key.is_empty() {
         secrets.set(&key_provider_secret(&id), &Secret::new(api_key.to_string()))?;
     }
 
     let models_json = StoredModels::encode(&models, enabled)?;
-    let wrote = db.with(|c| {
-        if existing.is_some() {
-            c.execute(
+    let is_update = existing.is_some();
+    let wrote = db.tx(|tx| {
+        let mut stmt = tx
+            .prepare("SELECT id, name FROM key_providers")
+            .map_err(|e| AppError::new(ErrorCode::Database, e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| AppError::new(ErrorCode::Database, e.to_string()))?;
+        for row in rows {
+            let (row_id, row_name) =
+                row.map_err(|e| AppError::new(ErrorCode::Database, e.to_string()))?;
+            if row_name.eq_ignore_ascii_case(&name) && (!is_update || row_id != id) {
+                return Err(
+                    AppError::invalid(format!("已经有一家叫「{name}」的供应商了。"))
+                        .with_hint("网关和请求记录按名字认供应商，换个名字区分开。"),
+                );
+            }
+        }
+        drop(stmt);
+
+        if is_update {
+            tx.execute(
                 "UPDATE key_providers
                  SET name = ?2, website = ?3, base_url = ?4, api_format = ?5, auth_field = ?6,
                      models_json = ?7, key_tail = ?8, updated_at = ?9
@@ -504,8 +528,9 @@ pub fn save(db: &Db, secrets: &dyn SecretStore, input: KeyProviderInput) -> Resu
                     now,
                 ],
             )
+            .map_err(|e| AppError::new(ErrorCode::Database, e.to_string()))?;
         } else {
-            c.execute(
+            tx.execute(
                 "INSERT INTO key_providers
                    (id, name, website, base_url, api_format, auth_field, models_json, key_tail, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -522,11 +547,17 @@ pub fn save(db: &Db, secrets: &dyn SecretStore, input: KeyProviderInput) -> Resu
                     now,
                 ],
             )
+            .map_err(|e| AppError::new(ErrorCode::Database, e.to_string()))?;
         }
+        Ok(())
     });
     if let Err(err) = wrote {
-        if existing.is_none() {
-            let _ = secrets.delete(&key_provider_secret(&id));
+        if !api_key.is_empty() {
+            if let Some(old) = prev_secret {
+                let _ = secrets.set(&key_provider_secret(&id), &old);
+            } else if !is_update {
+                let _ = secrets.delete(&key_provider_secret(&id));
+            }
         }
         return Err(err);
     }

@@ -22,7 +22,8 @@ pub struct Upserted {
 /// API key 的前 8 位。给人在列表里认哪张是哪张，不足以复原这把 key。
 fn hint_of(api_key: &str) -> Option<String> {
     let id = api_key.split('.').next().unwrap_or_default();
-    (id.len() >= 8).then(|| format!("{}…", &id[..8]))
+    let prefix: String = id.chars().take(8).collect();
+    (prefix.chars().count() >= 8).then(|| format!("{prefix}…"))
 }
 
 impl ZcodeAccounts {
@@ -31,11 +32,13 @@ impl ZcodeAccounts {
     }
 
     pub fn list(&self) -> Result<Vec<ZcodeAccount>> {
-        self.db.with(|c| {
+        let mut rows: Vec<ZcodeAccount> = self.db.with(|c| {
             let mut stmt = c.prepare(&format!("{SELECT} ORDER BY created_at ASC, id ASC"))?;
             let rows = stmt.query_map([], row_to_account)?;
             rows.collect()
-        })
+        })?;
+        crate::model::assign_labels(&mut rows);
+        Ok(rows)
     }
 
     pub fn get(&self, id: &ZcodeAccountId) -> Result<ZcodeAccount> {
@@ -255,11 +258,18 @@ fn row_to_account(row: &Row<'_>) -> rusqlite::Result<ZcodeAccount> {
     let account_ref: String = row.get(1)?;
     let family: Option<String> = row.get(4)?;
     let email: Option<String> = row.get(5)?;
+    let provider = ZcodeProvider::parse(&provider);
     Ok(ZcodeAccount {
         id: ZcodeAccountId::from_raw(row.get::<_, String>(0)?),
-        label: crate::model::compute_label(email.as_deref(), family.as_deref(), plan, &account_ref),
+        label: crate::model::compute_label_for_provider(
+            provider,
+            email.as_deref(),
+            family.as_deref(),
+            plan,
+            &account_ref,
+        ),
         account_ref,
-        provider: ZcodeProvider::parse(&provider),
+        provider,
         plan,
         family,
         email,

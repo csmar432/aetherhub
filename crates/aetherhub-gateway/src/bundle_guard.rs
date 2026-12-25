@@ -409,7 +409,7 @@ fn looks_like_credential_line(line: &str) -> bool {
         || t.contains("sessionid=")
         || t.contains("sid_guard=")
         || t.contains("__Secure-1PSID=")
-        || t.contains("QURIVS_LLM_API_KEY")
+        || contains_ignore_ascii_case(t, "QURIVS_LLM_API_KEY")
         || t.starts_with("eyJ")
         || t.starts_with("sk-ant-")
         || t.starts_with("xai-")
@@ -1010,6 +1010,7 @@ fn extract_raw_entries(raw_text: &str, global_repairs: &mut Vec<String>) -> Vec<
         let mut parsed_any = false;
         let mut last_good_offset = 0usize;
         let mut stream_err = false;
+        let mut first_err: Option<String> = None;
 
         while let Some(res) = stream.next() {
             match res {
@@ -1018,8 +1019,9 @@ fn extract_raw_entries(raw_text: &str, global_repairs: &mut Vec<String>) -> Vec<
                     last_good_offset = stream.byte_offset();
                     flatten_json_entries(val, None, false, &[], &mut entries, global_repairs, 0);
                 }
-                Err(_) => {
+                Err(e) => {
                     stream_err = true;
+                    first_err = Some(e.to_string());
                     break;
                 }
             }
@@ -1031,6 +1033,18 @@ fn extract_raw_entries(raw_text: &str, global_repairs: &mut Vec<String>) -> Vec<
         if parsed_any && stream_err && last_good_offset < trimmed.len() {
             // 对流式解析中断后的剩余尾部按行兜底解析
             parse_mixed_lines(&trimmed[last_good_offset..], &mut entries, global_repairs);
+            return entries;
+        }
+        if !parsed_any {
+            let reason = match first_err {
+                Some(err) => format!("JSON 格式损坏或被截断，无法解析（{err}），已拦截"),
+                None => "JSON 格式损坏或被截断，无法解析，已拦截".to_string(),
+            };
+            entries.push(RawEntry::BlockedError {
+                platform: "unknown".to_string(),
+                label: "json".to_string(),
+                reason,
+            });
             return entries;
         }
     }
@@ -1740,16 +1754,57 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
     None
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn looks_like_json_property_line(line: &str) -> bool {
+    let t = line.trim();
+    let Some(rest) = t.strip_prefix('"') else {
+        return false;
+    };
+    let mut escaped = false;
+    for (i, ch) in rest.char_indices() {
+        if ch == '\n' || ch == '\r' {
+            return false;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            return rest[i + 1..].trim_start().starts_with(':');
+        }
+    }
+    false
+}
+
 /// 自动识别纯文本单行凭证所属平台。
 pub fn classify_plain_line(line: &str, explicit_hint: Option<&str>) -> Option<&'static str> {
+    let t = line.trim();
+    if t.is_empty()
+        || t.starts_with('#')
+        || t.starts_with("//")
+        || looks_like_json_property_line(t)
+        || t.starts_with('{')
+        || t.starts_with('[')
+    {
+        return None;
+    }
     if let Some(h) = explicit_hint.and_then(canonical_platform_name) {
         if h != "openai_ambiguous" && h != "anthropic_ambiguous" {
             return Some(h);
         }
-    }
-    let t = line.trim();
-    if t.is_empty() || t.starts_with('#') || t.starts_with("//") {
-        return None;
     }
 
     if t.contains("__Secure-1PSID=") {
@@ -1762,7 +1817,7 @@ pub fn classify_plain_line(line: &str, explicit_hint: Option<&str>) -> Option<&'
     {
         return Some("doubao");
     }
-    if t.contains("QURIVS_LLM_API_KEY") {
+    if contains_ignore_ascii_case(t, "QURIVS_LLM_API_KEY") {
         return Some("quwork");
     }
 
@@ -1859,7 +1914,6 @@ pub fn audit_and_sanitize(
         );
     }
 
-    let mut seen_fingerprints: HashSet<String> = HashSet::new();
     let mut dedup_candidates: Vec<EvaluatedCandidate> = Vec::new();
     let mut dedup_index: HashMap<(&'static str, String), usize> = HashMap::new();
     let mut blocked_previews: Vec<AuditedEntryPreview> = Vec::new();
@@ -2013,19 +2067,6 @@ pub fn audit_and_sanitize(
                     continue;
                 }
 
-                // Step G: 共用或占位设备指纹自动重生成
-                if sanitize_hardware_fingerprints(
-                    &mut value,
-                    platform,
-                    &identity_key,
-                    idx,
-                    &mut seen_fingerprints,
-                    &mut item_notes,
-                    &mut inspect.repairs,
-                ) {
-                    repaired = true;
-                }
-
                 let candidate = EvaluatedCandidate {
                     platform,
                     label,
@@ -2163,6 +2204,24 @@ pub fn audit_and_sanitize(
                     &mut dedup_index,
                     &mut inspect,
                 );
+            }
+        }
+    }
+
+    // Step G: 去重合并后再对最终候选执行共用或占位设备指纹重生成，避免同账号新旧重复条目的胜出者被误替换真实指纹
+    let mut seen_fingerprints: HashSet<String> = HashSet::new();
+    for (cand_idx, cand) in dedup_candidates.iter_mut().enumerate() {
+        if let PreparedPayload::Json(ref mut value) = cand.payload {
+            if sanitize_hardware_fingerprints(
+                value,
+                cand.platform,
+                &cand.identity_key,
+                cand_idx,
+                &mut seen_fingerprints,
+                &mut cand.notes,
+                &mut inspect.repairs,
+            ) {
+                cand.repaired = true;
             }
         }
     }
@@ -2375,7 +2434,7 @@ fn sanitize_plain_line(
 
     let cleaned = if is_cookie {
         clean_cookie_string(line)
-    } else if line.contains("QURIVS_LLM_API_KEY:") {
+    } else if contains_ignore_ascii_case(line, "QURIVS_LLM_API_KEY:") {
         line.trim().to_string()
     } else {
         let stripped = strip_bearer_prefix(line.trim());
@@ -2402,7 +2461,7 @@ fn clean_token_string(raw: &str) -> String {
     let trimmed = raw.trim();
     if (trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.contains(';') && trimmed.contains('='))
-        || trimmed.contains("QURIVS_LLM_API_KEY:")
+        || contains_ignore_ascii_case(trimmed, "QURIVS_LLM_API_KEY:")
     {
         return trimmed.to_string();
     }
@@ -3906,5 +3965,82 @@ mod tests {
             "valid llmToken should not be blocked by expired web accessToken: {:?}",
             qw_mixed_batch.inspect.items
         );
+    }
+
+    #[test]
+    fn corrupt_json_emits_single_blocked_error_and_rejects_property_lines() {
+        let broken = "{\n  \"cookie\": \"sessionid=abc123; sid_tt=xyz\",\n  \"refresh_token\": \"1//0g_fake_token\"\n";
+        let batch = audit_and_sanitize(
+            broken,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert!(
+            batch.ready.is_empty(),
+            "corrupt JSON must not fall through to plain line parsing"
+        );
+        assert_eq!(batch.inspect.blocked_count, 1);
+        assert_eq!(
+            classify_plain_line("\"cookie\": \"sessionid=abc123\",", None),
+            None
+        );
+        assert_eq!(
+            classify_plain_line("\"cookie\": \"sessionid=abc123\",", Some("doubao")),
+            None
+        );
+    }
+
+    #[test]
+    fn duplicate_same_account_preserves_winner_real_fingerprint() {
+        let now = current_unix_secs();
+        let older_jwt = make_jwt(json!({ "sub": "same_user", "exp": now + 1800 }));
+        let newer_jwt = make_jwt(json!({ "sub": "same_user", "exp": now + 7200 }));
+        let real_mid = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let bundle = json!([
+            {
+                "platform": "workbuddy",
+                "name": "Alice",
+                "uid": "uid_same",
+                "accessToken": older_jwt,
+                "deviceId": real_mid
+            },
+            {
+                "platform": "workbuddy",
+                "name": "Alice",
+                "uid": "uid_same",
+                "accessToken": newer_jwt,
+                "deviceId": real_mid
+            }
+        ])
+        .to_string();
+        let batch = audit_and_sanitize(
+            &bundle,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(batch.ready.len(), 1);
+        assert_eq!(batch.inspect.duplicates_merged, 1);
+        let PreparedPayload::Json(val) = &batch.ready[0].payload else {
+            panic!("expected Json payload");
+        };
+        assert_eq!(
+            val.get("deviceId").and_then(Value::as_str),
+            Some(real_mid),
+            "winning duplicate must retain its original hardware fingerprint"
+        );
+    }
+
+    #[test]
+    fn quwork_lowercase_yaml_is_classified_and_preserved() {
+        let yaml = "qurivs_env: prod\nqurivs_llm_api_key: qw_lower_abc123\n";
+        let batch =
+            audit_and_sanitize(yaml, &GuardOptions::default(), &ExistingCredSnapshot::new());
+        assert_eq!(batch.ready.len(), 1, "{:?}", batch.inspect.items);
+        assert_eq!(batch.ready[0].platform, "quwork");
+        let PreparedPayload::PlainLine(kept) = &batch.ready[0].payload else {
+            panic!("expected PlainLine");
+        };
+        assert!(kept.contains('\n'), "lowercase YAML newlines must be kept");
+        assert!(kept.contains("qurivs_llm_api_key: qw_lower_abc123"));
     }
 }

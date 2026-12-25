@@ -68,15 +68,15 @@ if [ -d /Volumes/AetherHub ]; then
   echo "· 卸载残留的 /Volumes/AetherHub"
   hdiutil detach /Volumes/AetherHub -force >/dev/null 2>&1 || true
 fi
-rm -f "$desktop"/target/release/bundle/macos/rw.*.dmg
+rm -f "$target_dir"/release/bundle/macos/rw.*.dmg
 
 # 要 app 和 dmg 两种：只要 dmg 的话 Tauri 打完会把中间的 AetherHub.app 清掉，
 # 后面的签名校验和 --install 都要用它。
 echo "▶ tauri build --bundles app,dmg（$(date '+%H:%M:%S')）"
 (cd "$app" && npm run build -- --bundles app,dmg)
 
-dmg=$(ls -t "$desktop"/target/release/bundle/dmg/*.dmg 2>/dev/null | head -1 || true)
-bundle="$desktop/target/release/bundle/macos/AetherHub.app"
+dmg=$(ls -t "$target_dir"/release/bundle/dmg/*.dmg 2>/dev/null | head -1 || true)
+bundle="$target_dir/release/bundle/macos/AetherHub.app"
 if [ -z "$dmg" ] || [ ! -d "$bundle" ]; then
   echo "没找到 dmg / app 产物，看上面的构建输出。" >&2
   exit 1

@@ -83,6 +83,13 @@ impl LoomyCredentials {
                 if let Some(parsed) = Self::from_json_value(&v) {
                     return parsed;
                 }
+                if v.is_object() {
+                    return Self {
+                        session: String::new(),
+                        userid: None,
+                        phone: None,
+                    };
+                }
             }
         }
         Self {
@@ -1996,9 +2003,11 @@ pub async fn keepalive_loomy_with_models(
     let resp_headers = resp.headers().clone();
     let body = resp.text().await.unwrap_or_default();
 
+    let classified_err = classify_loomy_error(&provider.name, status, &body);
     let is_auth_expired = status == 401
         || status == 403
-        || classify_loomy_error(&provider.name, status, &body)
+        || classified_err
+            .as_ref()
             .is_some_and(|e| e.kind == UpstreamKind::Auth);
 
     if is_auth_expired {
@@ -2030,6 +2039,16 @@ pub async fn keepalive_loomy_with_models(
             super::PoolKeepaliveOutcome::Skipped(format!(
                 "Loomy「{}」登录态已失效（HTTP {status}）",
                 provider.name
+            )),
+            None,
+        );
+    }
+
+    if let Some(err) = classified_err {
+        return (
+            super::PoolKeepaliveOutcome::Skipped(format!(
+                "Loomy「{}」保活接口返回异常：{}",
+                provider.name, err.message
             )),
             None,
         );
@@ -2690,5 +2709,52 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn loomy_tokenless_json_yields_empty_session_and_keepalive_skips_200_biz_error() {
+        let empty_obj = LoomyCredentials::parse(r#"{"userid":"u_1"}"#);
+        assert!(empty_obj.session.is_empty());
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"code":"402","msg":"积分不足"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db.clone());
+        let prov = key_providers::save(
+            &db,
+            &secrets,
+            aetherhub_store::key_providers::KeyProviderInput {
+                id: None,
+                name: "loomy-err-200".into(),
+                website: None,
+                base_url: format!("http://{addr}/v1"),
+                api_format: ApiFormat::Loomy,
+                auth_field: aetherhub_store::key_providers::AuthField::AuthToken,
+                models: vec!["auto".into()],
+                enabled: Some(true),
+                api_key: Some("sess_valid_1".into()),
+            },
+        )
+        .unwrap();
+        let outcome = keepalive_loomy(&db, &secrets, &prov, false).await;
+        assert!(matches!(
+            outcome,
+            super::super::PoolKeepaliveOutcome::Skipped(_)
+        ));
+        srv.await.unwrap();
     }
 }

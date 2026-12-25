@@ -261,11 +261,15 @@ export function WebviewLoginPanel({
     };
   }, [session, isActive, handleUpdate]);
 
+  const generationRef = useRef(0);
+
   // 组件卸载或切换平台时释放活跃窗口会话并重置视图态
   useEffect(() => {
+    setStarting(false);
     setSession(null);
     setLaunchError(null);
     return () => {
+      generationRef.current += 1;
       const sid = sessionIdRef.current;
       const st = sessionStatusRef.current;
       if (sid && isActiveWebviewStatus(st)) {
@@ -277,10 +281,12 @@ export function WebviewLoginPanel({
   const start = useCallback(
     async (overrideAccountName?: string) => {
       if (starting) return;
+      const gen = ++generationRef.current;
       if (sessionIdRef.current && isActiveWebviewStatus(sessionStatusRef.current)) {
         const prevId = sessionIdRef.current;
         sessionIdRef.current = null;
         await gateway.webviewLoginCancel(prevId).catch(() => {});
+        if (generationRef.current !== gen) return;
       }
       setStarting(true);
       setLaunchError(null);
@@ -299,6 +305,12 @@ export function WebviewLoginPanel({
           authorizeUrl: authorizeUrl ?? null,
           oauthSessionId: oauthSessionId ?? null,
         });
+        if (generationRef.current !== gen) {
+          if (isActiveWebviewStatus(view.status)) {
+            void gateway.webviewLoginCancel(view.sessionId).catch(() => {});
+          }
+          return;
+        }
         sessionIdRef.current = view.sessionId;
         setSession(view);
         if (view.status === "completed" && notifiedSessionRef.current !== view.sessionId) {
@@ -307,11 +319,14 @@ export function WebviewLoginPanel({
           void onSuccessRef.current?.(view);
         }
       } catch (err) {
+        if (generationRef.current !== gen) return;
         const msg = errorText(err);
         setLaunchError(msg);
         toast.error(`打开 ${label} 隔离登录窗口失败`, { detail: msg });
       } finally {
-        setStarting(false);
+        if (generationRef.current === gen) {
+          setStarting(false);
+        }
       }
     },
     [
@@ -336,6 +351,10 @@ export function WebviewLoginPanel({
   const lastAutoNonceRef = useRef(0);
 
   useEffect(() => {
+    if (autoLaunchNonce === 0) {
+      lastAutoNonceRef.current = 0;
+      return;
+    }
     if (autoLaunchNonce > 0 && autoLaunchNonce !== lastAutoNonceRef.current) {
       lastAutoNonceRef.current = autoLaunchNonce;
       void startRef.current();

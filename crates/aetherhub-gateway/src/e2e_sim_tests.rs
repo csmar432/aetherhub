@@ -51,10 +51,18 @@ fn sim_lock() -> &'static tokio::sync::Mutex<()> {
 
 async fn enter_sim_env() -> tokio::sync::MutexGuard<'static, ()> {
     let guard = sim_lock().lock().await;
-    outbound::set_strict_proxy_isolation(false);
-    outbound::set_outbound_proxy(None);
-    outbound::set_account_proxy_map(BTreeMap::new());
-    outbound::set_account_machine_pins(HashMap::new());
+    {
+        let _pm = outbound::TEST_PROXY_MAP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mp = outbound::TEST_MACHINE_PIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        outbound::set_strict_proxy_isolation(false);
+        outbound::set_outbound_proxy(None);
+        outbound::set_account_proxy_map(BTreeMap::new());
+        outbound::set_account_machine_pins(HashMap::new());
+    }
     guard
 }
 
@@ -2344,24 +2352,35 @@ async fn sim_doubao_10082_no_hang_sse_ack_reuse_cot_isolation_and_commerce_quota
                             .body(Body::from_stream(stream))
                             .unwrap()
                     } else if turn == 2 {
-                        if body
+                        // Stateless isolation invariant (FIX-3): encode_doubao carries full
+                        // multi-turn history in the prompt and MUST keep conversation_id empty
+                        // with need_create_conversation == true so concurrent clients sharing a
+                        // Doubao pool account never leak server-side context across sessions.
+                        if !body
                             .pointer("/client_meta/conversation_id")
                             .and_then(Value::as_str)
-                            != Some("conv_reuse_99")
+                            .unwrap_or("")
+                            .is_empty()
                         {
                             st.fail(format!(
-                                "Turn 2 expected client_meta.conversation_id == conv_reuse_99, got {:?}",
+                                "Turn 2 expected stateless client_meta.conversation_id == \"\", got {:?}",
                                 body.pointer("/client_meta/conversation_id")
                             ));
                         }
                         if body
                             .pointer("/option/need_create_conversation")
                             .and_then(Value::as_bool)
-                            != Some(false)
+                            != Some(true)
                         {
                             st.fail(format!(
-                                "Turn 2 expected option.need_create_conversation == false, got {:?}",
+                                "Turn 2 expected stateless option.need_create_conversation == true, got {:?}",
                                 body.pointer("/option/need_create_conversation")
+                            ));
+                        }
+                        let raw_prompt = body.to_string();
+                        if !raw_prompt.contains("Hello world") || !raw_prompt.contains("Option A") {
+                            st.fail(format!(
+                                "Turn 2 expected multi-turn history carried in prompt, got {raw_prompt}"
                             ));
                         }
                         let sse = concat!(
@@ -2482,10 +2501,14 @@ async fn sim_doubao_10082_no_hang_sse_ack_reuse_cot_isolation_and_commerce_quota
         "SSE_ACK conversation_id must be cached for reuse"
     );
 
-    // Turn 2: reuses conv_reuse_99 with need_create_conversation: false
+    // Turn 2: multi-turn continuation stays stateless (empty conversation_id + full prompt context)
     let req2 = ChatRequest {
         model: "doubao-2.1-pro".to_string(),
-        messages: vec![Message::text(Role::User, "Option A")],
+        messages: vec![
+            Message::text(Role::User, "Hello?"),
+            Message::text(Role::Assistant, "Hello world"),
+            Message::text(Role::User, "Option A"),
+        ],
         ..Default::default()
     };
     let mut turn2_text = String::new();
@@ -2501,7 +2524,13 @@ async fn sim_doubao_10082_no_hang_sse_ack_reuse_cot_isolation_and_commerce_quota
     // Turn 3: 710020202 -> BadRequest (400, NOT RateLimit) AND clears cached_conversation_id!
     let req3 = ChatRequest {
         model: "doubao-2.1-pro".to_string(),
-        messages: vec![Message::text(Role::User, "Trigger stale conv")],
+        messages: vec![
+            Message::text(Role::User, "Hello?"),
+            Message::text(Role::Assistant, "Hello world"),
+            Message::text(Role::User, "Option A"),
+            Message::text(Role::Assistant, "Followup ok"),
+            Message::text(Role::User, "Trigger stale conv"),
+        ],
         ..Default::default()
     };
     let err3 = wire::execute(&target, &req3, &mut |_| {})

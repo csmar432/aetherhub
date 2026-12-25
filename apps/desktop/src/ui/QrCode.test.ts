@@ -172,4 +172,11 @@ describe("QrCode ISO/IEC 18004 compliance", () => {
     }
     expect(cell(mat, size - 8, 8)).toBe(true);
   });
+
+  it("rejects payloads exceeding 271 UTF-8 bytes instead of silently truncating", () => {
+    const ok271 = "a".repeat(271);
+    expect(generateQrMatrix(ok271).length).toBe(57);
+    const over272 = "a".repeat(272);
+    expect(() => generateQrMatrix(over272)).toThrow(/271/);
+  });
 });

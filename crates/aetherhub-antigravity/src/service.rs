@@ -584,15 +584,7 @@ impl AntigravityService {
                 .probe_metadata_with_client(&probe_client, &tokens.access_token)
                 .await
             {
-                if let Some(u) = usage.as_ref() {
-                    let _ = self.accounts.set_usage(&account.id, u, tier.as_deref());
-                } else {
-                    let _ = self.accounts.update_metadata(
-                        &account.id,
-                        tier.as_deref(),
-                        project_id.as_deref(),
-                    );
-                }
+                let _ = self.apply_quota_probe_outcome(&account.id, Ok((project_id, tier, usage)));
                 if let Ok(Some(updated)) = self.accounts.get(&account.id) {
                     return Ok(updated);
                 }
@@ -919,15 +911,10 @@ impl AntigravityService {
                         Err(err) => Err(err),
                     };
                     if let Ok((pid, tier, usage)) = probe_res {
-                        if let Some(u) = usage.as_ref() {
-                            let _ = self.accounts.set_usage(&account.id, u, tier.as_deref());
-                        } else {
-                            let _ = self.accounts.update_metadata(
-                                &account.id,
-                                tier.as_deref().or(tier_hint.as_deref()),
-                                pid.as_deref().or(project_id_hint.as_deref()),
-                            );
-                        }
+                        let _ = self.apply_quota_probe_outcome(
+                            &account.id,
+                            Ok((pid.or(project_id_hint), tier.or(tier_hint), usage)),
+                        );
                     } else if tier_hint.is_some() || project_id_hint.is_some() {
                         let _ = self.accounts.update_metadata(
                             &account.id,
@@ -1035,15 +1022,7 @@ impl AntigravityService {
                         .probe_metadata_with_client(&probe_client, &tokens.access_token)
                         .await
                     {
-                        if let Some(u) = usage.as_ref() {
-                            let _ = self.accounts.set_usage(&account.id, u, tier.as_deref());
-                        } else {
-                            let _ = self.accounts.update_metadata(
-                                &account.id,
-                                tier.as_deref(),
-                                pid.as_deref(),
-                            );
-                        }
+                        let _ = self.apply_quota_probe_outcome(&account.id, Ok((pid, tier, usage)));
                     }
                 }
                 self.accounts
@@ -1294,15 +1273,10 @@ impl AntigravityService {
         Ok(())
     }
 
-    /// 强制单飞刷新 access token（并发 401 等锁后若已有别的任务刷出新票直接复用）。
+    /// 强制单飞刷新 access token（强制走真实刷新；若已知被拒旧票请调用 `refresh_rejected_token`）。
     pub async fn force_refresh(&self, id: &str) -> Result<String> {
         let account_id = AntigravityAccountId::from_raw(id);
-        let before = self
-            .accounts
-            .get_access_token(&account_id)?
-            .map(|s| s.expose().to_string());
-        self.force_refresh_after(&account_id, before.as_deref())
-            .await
+        self.force_refresh_after(&account_id, None).await
     }
 
     /// 上游 401 后按被拒的旧 token 触发单飞刷新（若库里已经换成更新且未过期的票直接返回）。
@@ -1759,7 +1733,7 @@ impl AntigravityService {
                 || err.message.contains("invalid_grant")
                 || err.message.contains("401");
             if is_auth_error {
-                match self.force_refresh(id).await {
+                match self.refresh_rejected_token(id, Some(&active_token)).await {
                     Ok(fresh_token) => {
                         active_token = fresh_token;
                         probe_result = self

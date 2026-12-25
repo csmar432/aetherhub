@@ -82,20 +82,41 @@ fn user_name() -> Option<String> {
 
 #[cfg(unix)]
 fn passwd_field(pick: impl Fn(&libc::passwd) -> *mut libc::c_char) -> Option<String> {
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if pw.is_null() {
+    let uid = unsafe { libc::getuid() };
+    let mut buf_size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    if buf_size <= 0 {
+        buf_size = 16 * 1024;
+    }
+    let mut buf = vec![0u8; buf_size as usize];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    loop {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
             return None;
         }
-        let ptr = pick(&*pw);
+        let pw = unsafe { &*result };
+        let ptr = pick(pw);
         if ptr.is_null() {
             return None;
         }
-        std::ffi::CStr::from_ptr(ptr)
+        return unsafe { std::ffi::CStr::from_ptr(ptr) }
             .to_str()
             .ok()
             .map(str::to_string)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
     }
 }
 
@@ -360,15 +381,13 @@ pub fn parse_credentials(raw: &str, secret: Option<&str>) -> Result<Vec<Imported
         .map(|p| ZcodeProvider::parse(&p))
         .unwrap_or(ZcodeProvider::Zai);
 
-    // 邮箱在 `oauth:{provider}:user_info` 里，形如 {user_id,email,avatar,name}。
-    let mut email = None;
-    let mut user_id = None;
-    for p in [ZcodeProvider::Zai, ZcodeProvider::Bigmodel] {
+    // 邮箱在 `oauth:{provider}:user_info` 里，按 provider 独立解析，防止 Z.AI 与 BigModel 互相串号。
+    let read_prov_info = |p: ZcodeProvider| -> (Option<String>, Option<String>) {
         let Some(raw) = field(&format!("oauth:{}:user_info", p.as_str())) else {
-            continue;
+            return (None, None);
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
+            return (None, None);
         };
         let pick = |k: &str| {
             v.get(k)
@@ -377,16 +396,23 @@ pub fn parse_credentials(raw: &str, secret: Option<&str>) -> Result<Vec<Imported
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         };
-        email = email.or_else(|| pick("email").map(|e| e.to_ascii_lowercase()));
-        user_id = user_id.or_else(|| pick("user_id").or_else(|| pick("userId")));
-        if email.is_some() && p == active {
-            break;
+        (
+            pick("email").map(|e| e.to_ascii_lowercase()),
+            pick("user_id").or_else(|| pick("userId")),
+        )
+    };
+    let zai_info = read_prov_info(ZcodeProvider::Zai);
+    let bigmodel_info = read_prov_info(ZcodeProvider::Bigmodel);
+    let info_for = |p: ZcodeProvider| -> &(Option<String>, Option<String>) {
+        match p {
+            ZcodeProvider::Zai => &zai_info,
+            ZcodeProvider::Bigmodel => &bigmodel_info,
         }
-    }
+    };
 
     let mut out = Vec::new();
 
-    // coding-plan：每把 key 一个号。个人版和团队版若 API key 相同，只保留第一个。
+    // coding-plan：每把 key 一个号。同服务商的个人版和团队版若 API key 相同，只保留第一个。
     let mut names: Vec<&String> = doc.keys().filter(|k| k.contains(":api-key")).collect();
     names.sort(); // 稳定顺序，导入两次的账号顺序才一致
     let mut seen_keys = std::collections::HashSet::new();
@@ -399,16 +425,17 @@ pub fn parse_credentials(raw: &str, secret: Option<&str>) -> Result<Vec<Imported
             tracing::debug!(family, "这把 key 不是 {{id}}.{{secret}} 的形状，跳过");
             continue;
         }
-        if !seen_keys.insert(key.clone()) {
+        let provider = provider_of_family(&family, active);
+        if !seen_keys.insert((provider, key.clone())) {
             tracing::debug!(family, "相同 API Key 已存在，跳过重复套餐");
             continue;
         }
         out.push(ImportedAccount {
-            provider: provider_of_family(&family, active),
+            provider,
             plan,
             family: Some(family),
             account_uuid: Some(uuid),
-            email: email.clone(),
+            email: info_for(provider).0.clone(),
             api_key: Some(key),
             jwt: None,
         });
@@ -419,12 +446,13 @@ pub fn parse_credentials(raw: &str, secret: Option<&str>) -> Result<Vec<Imported
     // 只有在没有 coding-plan 时才导入 start-plan。
     if out.is_empty() {
         if let Some(jwt) = field("zcodejwttoken").filter(|j| j.split('.').count() == 3) {
+            let (start_email, start_uid) = info_for(active);
             out.push(ImportedAccount {
                 provider: active,
                 plan: ZcodePlan::StartPlan,
                 family: None,
-                account_uuid: user_id.clone(),
-                email: email.clone(),
+                account_uuid: start_uid.clone(),
+                email: start_email.clone(),
                 api_key: None,
                 jwt: Some(jwt),
             });

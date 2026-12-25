@@ -17,6 +17,7 @@
 //! - 严格合规：绝不在日志打印任何原始 Cookie / Token，绝不绕过人机校验（由用户在可见窗口内亲自交互）。
 
 use crate::state::AppState;
+use aetherhub_core::AppError;
 use aetherhub_gateway::provider::{
     self, catpaw, codearts, doubao, kimicode, loomy, quwork, raccoon, trae, workbuddy,
     WORKBUDDY_DEFAULT_BASE_URL_CN, WORKBUDDY_DEFAULT_BASE_URL_INTL,
@@ -28,7 +29,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -51,7 +52,15 @@ const DOUBAO_ANTIBOT_SETTLE_WINDOW: Duration = Duration::from_millis(1500);
 const DOUBAO_COOKIE_SETTLE_WINDOW: Duration = Duration::from_millis(3500);
 const MAX_CONSECUTIVE_SAVE_ERRORS: u32 = 6;
 const SESSION_RETENTION: Duration = Duration::from_secs(30 * 60);
-const WINDOWS_TEMP_DIR_CLEANUP_DELAY: Duration = Duration::from_millis(200);
+const TEMP_DIR_PREFIX: &str = "aetherhub-wvlogin-";
+const TEMP_DIR_CLEANUP_BACKOFF: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(2000),
+    Duration::from_millis(4000),
+];
+const RELAY_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 const LOOPBACK_SUCCESS_HTML: &str = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>授权成功</title></head><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f8fafc;color:#0f172a;"><div style="text-align:center;"><h2>授权成功，正在自动入池…</h2><p style="color:#64748b;">窗口将在入池完成后自动关闭，您无需手动操作。</p></div></body></html>"#;
 
@@ -140,7 +149,7 @@ impl WebviewLoginSession {
         )
     }
 
-    fn cleanup_resources(&mut self) -> Option<PathBuf> {
+    fn cleanup_resources(&mut self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Some(h) = self.relay_task.take() {
             h.abort();
@@ -151,21 +160,99 @@ impl WebviewLoginSession {
         if let Some(h) = self.loopback_task.take() {
             h.abort();
         }
+    }
+
+    fn take_temp_data_dir(&mut self) -> Option<PathBuf> {
         self.temp_data_dir.take()
     }
+}
+
+fn remove_temp_dir_with_backoff_sync(dir: &Path, delays: &[Duration]) -> bool {
+    if !dir.exists() {
+        return true;
+    }
+    for &delay in delays {
+        std::thread::sleep(delay);
+        if !dir.exists() || std::fs::remove_dir_all(dir).is_ok() {
+            return true;
+        }
+    }
+    if !dir.exists() {
+        return true;
+    }
+    tracing::debug!(dir = %dir.display(), "临时 WebView 数据目录多次重试后仍被占用，留待下次启动清扫");
+    false
 }
 
 fn schedule_temp_dir_cleanup(dir: PathBuf) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
-            tokio::time::sleep(WINDOWS_TEMP_DIR_CLEANUP_DELAY).await;
-            let _ = std::fs::remove_dir_all(dir);
+            if !dir.exists() {
+                return;
+            }
+            for &delay in TEMP_DIR_CLEANUP_BACKOFF {
+                tokio::time::sleep(delay).await;
+                let target = dir.clone();
+                let removed = tokio::task::spawn_blocking(move || {
+                    !target.exists() || std::fs::remove_dir_all(&target).is_ok()
+                })
+                .await
+                .unwrap_or(false);
+                if removed {
+                    return;
+                }
+            }
+            tracing::debug!(dir = %dir.display(), "临时 WebView 数据目录退避清理未完成，留待下次启动清扫");
         });
     } else {
         std::thread::spawn(move || {
-            std::thread::sleep(WINDOWS_TEMP_DIR_CLEANUP_DELAY);
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = remove_temp_dir_with_backoff_sync(&dir, TEMP_DIR_CLEANUP_BACKOFF);
         });
+    }
+}
+
+fn take_and_cleanup_session_temp_dir(session_id: &str) {
+    let dir = {
+        let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+        map.get_mut(session_id)
+            .and_then(WebviewLoginSession::take_temp_data_dir)
+    };
+    if let Some(dir) = dir {
+        schedule_temp_dir_cleanup(dir);
+    }
+}
+
+fn sweep_stale_temp_dirs_in(root: &Path, active_dirs: &HashSet<PathBuf>) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(TEMP_DIR_PREFIX) || active_dirs.contains(&path) {
+            continue;
+        }
+        if path.is_dir() && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 应用启动时清扫历史遗留的 `aetherhub-wvlogin-*` 临时目录（避免 Windows WebView2 锁文件残留堆积）。
+pub(crate) fn sweep_stale_temp_dirs() {
+    let active: HashSet<PathBuf> = {
+        let map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .filter_map(|s| s.temp_data_dir.clone())
+            .collect()
+    };
+    let removed = sweep_stale_temp_dirs_in(&std::env::temp_dir(), &active);
+    if removed > 0 {
+        tracing::info!(removed, "启动清扫了残留的 WebView 登录临时目录");
     }
 }
 
@@ -174,11 +261,20 @@ fn sessions() -> &'static Mutex<HashMap<String, WebviewLoginSession>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn prune_stale_sessions(map: &mut HashMap<String, WebviewLoginSession>) {
+fn prune_stale_sessions(map: &mut HashMap<String, WebviewLoginSession>) -> Vec<PathBuf> {
     let now = Instant::now();
+    let mut leftover_dirs = Vec::new();
     map.retain(|_, s| {
-        !(s.is_terminal() && now.saturating_duration_since(s.updated_at) > SESSION_RETENTION)
+        let stale =
+            s.is_terminal() && now.saturating_duration_since(s.updated_at) > SESSION_RETENTION;
+        if stale {
+            if let Some(dir) = s.take_temp_data_dir() {
+                leftover_dirs.push(dir);
+            }
+        }
+        !stale
     });
+    leftover_dirs
 }
 
 fn update_and_emit(
@@ -211,7 +307,6 @@ fn finalize_session(
     close_window: bool,
 ) {
     let mut window_label: Option<String> = None;
-    let mut temp_dir_to_clean: Option<PathBuf> = None;
     let snapshot = update_and_emit(app, session_id, |s| {
         if s.is_terminal() {
             return false;
@@ -228,18 +323,18 @@ fn finalize_session(
             s.view.callback_url = callback_url;
         }
         window_label = Some(s.view.window_label.clone());
-        temp_dir_to_clean = s.cleanup_resources();
+        s.cleanup_resources();
         true
     });
     if snapshot.is_some() && close_window {
         if let Some(label) = window_label {
             if let Some(win) = app.get_webview_window(&label) {
                 let _ = win.close();
+            } else {
+                // 窗口已不存在时不会再触发 Destroyed，直接回收临时目录
+                take_and_cleanup_session_temp_dir(session_id);
             }
         }
-    }
-    if let Some(dir) = temp_dir_to_clean {
-        schedule_temp_dir_cleanup(dir);
     }
 }
 
@@ -443,16 +538,24 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
   if (window.__aetherhubCaptureInstalled) return;
   window.__aetherhubCaptureInstalled = true;
   var lastPayload = '';
+  var lastSentAt = 0;
+  var PAYLOAD_COOLDOWN_MS = 5000;
+  window.__aetherhubResetCapture = function() {
+    lastPayload = '';
+    lastSentAt = 0;
+  };
   var exactTokenKeys = [
     'access_token','accessToken','refresh_token','refreshToken',
     'llmToken','llm_token','QURIVS_LLM_API_KEY','X-Passport-Token',
-    'passportToken','passport_token','sessionToken','session_token',
+    'passportToken','passport_token','sessionToken','session_token','session',
+    'apiKey','api_key',
     'xhx_token','cloudide_token','CloudIdeToken','x-cloudide-token','iCubeAuthInfo'
   ];
   var nestedAuthKeys = [
     'access_token','accessToken','refresh_token','refreshToken',
     'llmToken','llm_token','QURIVS_LLM_API_KEY','X-Passport-Token',
     'passportToken','passport_token','sessionToken','session_token','session',
+    'apiKey','api_key',
     'xhx_token','cloudide_token','CloudIdeToken','x-cloudide-token',
     'token','Token','jwt','cookie'
   ];
@@ -496,7 +599,7 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
         var kl = k.toLowerCase();
         if (kl === 'cookie') {
           if (looksUsefulCookie(v)) return true;
-        } else if (nestedAuthKeys.indexOf(k) !== -1 || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1) {
+        } else if (nestedAuthKeys.indexOf(k) !== -1 || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1) {
           if (looksUseful(v)) return true;
         }
       } else if (v && typeof v === 'object') {
@@ -512,6 +615,7 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
     var found = {};
     var companions = {};
     var hit = false;
+    if (!storage) return { found: found, companions: companions, hit: hit };
     try {
       for (var i = 0; i < storage.length; i++) {
         var k = storage.key(i);
@@ -521,7 +625,7 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
         var kl = k.toLowerCase();
         var isExact = exactTokenKeys.indexOf(k) !== -1;
         var isCompanion = !!companionIdentityKeys[kl];
-        var isAuthishKey = isExact || isCompanion || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('auth') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('session') !== -1 || kl.indexOf('user') !== -1;
+        var isAuthishKey = isExact || isCompanion || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('auth') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('session') !== -1 || kl.indexOf('user') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1;
         if (!isAuthishKey) continue;
         var trimmed = v.trim();
         var matchedAuth = false;
@@ -539,7 +643,7 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
             }
           } catch (_) {}
         } else {
-          var isStrictTokenKey = isExact || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('icube') !== -1;
+          var isStrictTokenKey = isExact || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1;
           if ((isStrictTokenKey && looksUseful(trimmed)) || isJwt(trimmed)) {
             found[k] = trimmed;
             hit = true;
@@ -556,33 +660,48 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
     return { found: found, companions: companions, hit: hit };
   }
   function tick() {
-    var ls = scanStorage(window.localStorage);
-    var ss = scanStorage(window.sessionStorage);
+    var empty = { found: {}, companions: {}, hit: false };
+    var ls = empty;
+    var ss = empty;
+    try { ls = scanStorage(window.localStorage); } catch (_) {}
+    try { ss = scanStorage(window.sessionStorage); } catch (_) {}
     if (!ls.hit && !ss.hit) return;
-    var data = {};
-    var mergeInto = function(src, suffix) {
-      if (!src) return;
-      var ks = Object.keys(src);
-      for (var i = 0; i < ks.length; i++) {
-        var k = ks[i];
-        if (!(k in data)) {
-          data[k] = src[k];
-        } else if (suffix && !((k + suffix) in data)) {
-          data[k + suffix] = src[k];
+    var buildData = function(includeCompanions) {
+      var data = {};
+      var mergeInto = function(src, suffix) {
+        if (!src) return;
+        var ks = Object.keys(src);
+        for (var i = 0; i < ks.length; i++) {
+          var k = ks[i];
+          if (!(k in data)) {
+            data[k] = src[k];
+          } else if (suffix && !((k + suffix) in data)) {
+            data[k + suffix] = src[k];
+          }
         }
+      };
+      mergeInto(ls.found, '');
+      mergeInto(ss.found, '__session');
+      if (includeCompanions) {
+        mergeInto(ls.companions, '');
+        mergeInto(ss.companions, '__session');
       }
+      return data;
     };
-    mergeInto(ls.found, '');
-    mergeInto(ss.found, '__session');
-    mergeInto(ls.companions, '');
-    mergeInto(ss.companions, '__session');
     try {
-      var payload = JSON.stringify({ href: location.href, storage: data });
-      if (payload.length > 60000 || payload === lastPayload) return;
+      var payload = JSON.stringify({ href: location.href, storage: buildData(true) });
+      if (payload.length > 60000) {
+        payload = JSON.stringify({ href: location.href, storage: buildData(false) });
+      }
+      if (payload.length > 60000) return;
+      var now = Date.now();
+      if (payload === lastPayload && (now - lastSentAt) < PAYLOAD_COOLDOWN_MS) return;
       lastPayload = payload;
+      lastSentAt = now;
       window.location.href = 'https://aetherhub.local/__capture__#' + encodeURIComponent(payload);
     } catch (_) {
       lastPayload = '';
+      lastSentAt = 0;
     }
   }
   setInterval(tick, 1500);
@@ -595,7 +714,10 @@ struct PreparedWebviewProxy {
     relay_task: Option<JoinHandle<()>>,
 }
 
-async fn prepare_webview_proxy(raw_proxy_url: &str) -> Result<PreparedWebviewProxy, String> {
+async fn prepare_webview_proxy(
+    raw_proxy_url: &str,
+    cancelled: Arc<AtomicBool>,
+) -> Result<PreparedWebviewProxy, String> {
     let trimmed = raw_proxy_url.trim();
     let normalized = if let Some(rest) = trimmed.strip_prefix("socks5h://") {
         format!("socks5://{rest}")
@@ -633,7 +755,7 @@ async fn prepare_webview_proxy(raw_proxy_url: &str) -> Result<PreparedWebviewPro
                 .ok_or_else(|| "代理地址缺少主机名".to_string())?
                 .to_string();
             let (local_url, relay_task) =
-                spawn_http_auth_connect_relay(upstream_host, 80, String::new()).await?;
+                spawn_http_auth_connect_relay(upstream_host, 80, String::new(), cancelled).await?;
             return Ok(PreparedWebviewProxy {
                 proxy_url: local_url,
                 relay_task: Some(relay_task),
@@ -664,7 +786,7 @@ async fn prepare_webview_proxy(raw_proxy_url: &str) -> Result<PreparedWebviewPro
     let auth_header = format!("Basic {basic_token}");
 
     let (local_url, relay_task) =
-        spawn_http_auth_connect_relay(upstream_host, upstream_port, auth_header).await?;
+        spawn_http_auth_connect_relay(upstream_host, upstream_port, auth_header, cancelled).await?;
     Ok(PreparedWebviewProxy {
         proxy_url: local_url,
         relay_task: Some(relay_task),
@@ -675,6 +797,7 @@ async fn spawn_http_auth_connect_relay(
     upstream_host: String,
     upstream_port: u16,
     proxy_auth_value: String,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<(Url, JoinHandle<()>), String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -691,13 +814,26 @@ async fn spawn_http_auth_connect_relay(
 
     let handle = tokio::spawn(async move {
         loop {
-            let Ok((client, _)) = listener.accept().await else {
+            if cancelled.load(Ordering::SeqCst) {
                 break;
+            }
+            let accept_res = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+            let Ok(accepted) = accept_res else {
+                continue;
+            };
+            let (client, _) = match accepted {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::debug!(error = %err, "本机代理认证中继 accept 遇到瞬态错误，继续监听");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
             };
             let upstream = upstream_arc.clone();
             let auth = auth_arc.clone();
+            let conn_cancelled = cancelled.clone();
             tokio::spawn(async move {
-                let _ = handle_relay_connection(client, &upstream, &auth).await;
+                let _ = handle_relay_connection(client, &upstream, &auth, conn_cancelled).await;
             });
         }
     });
@@ -705,53 +841,38 @@ async fn spawn_http_auth_connect_relay(
     Ok((local_url, handle))
 }
 
-async fn handle_relay_connection(
-    mut client: TcpStream,
-    upstream_addr: &str,
-    proxy_auth_value: &str,
-) -> std::io::Result<()> {
-    let mut header_buf = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 1024];
-    let header_end = loop {
-        let n = client.read(&mut chunk).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        header_buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = find_crlf_crlf(&header_buf) {
-            break pos;
-        }
-        if header_buf.len() > 32 * 1024 {
-            let _ = client
-                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
-                .await;
-            return Ok(());
-        }
-    };
-
-    let head_str = String::from_utf8_lossy(&header_buf[..header_end]);
-    let trailing = &header_buf[header_end + 4..];
-
+fn rewrite_relay_request_head(head_str: &str, proxy_auth_value: &str) -> Option<String> {
     let mut lines = head_str.split("\r\n");
-    let Some(request_line) = lines.next() else {
-        return Ok(());
-    };
+    let request_line = lines.next()?;
+    let is_connect = request_line
+        .split_whitespace()
+        .next()
+        .is_some_and(|m| m.eq_ignore_ascii_case("CONNECT"));
 
-    let mut rewritten = String::with_capacity(head_str.len() + proxy_auth_value.len() + 64);
+    let mut rewritten = String::with_capacity(head_str.len() + proxy_auth_value.len() + 96);
     rewritten.push_str(request_line);
     rewritten.push_str("\r\n");
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        if line
-            .split_once(':')
-            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("proxy-authorization"))
-        {
-            continue;
+        if let Some((k, _)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("proxy-authorization") {
+                continue;
+            }
+            if !is_connect
+                && (key.eq_ignore_ascii_case("connection")
+                    || key.eq_ignore_ascii_case("proxy-connection"))
+            {
+                continue;
+            }
         }
         rewritten.push_str(line);
         rewritten.push_str("\r\n");
+    }
+    if !is_connect {
+        rewritten.push_str("Connection: close\r\nProxy-Connection: close\r\n");
     }
     if !proxy_auth_value.is_empty() {
         rewritten.push_str("Proxy-Authorization: ");
@@ -759,23 +880,88 @@ async fn handle_relay_connection(
         rewritten.push_str("\r\n");
     }
     rewritten.push_str("\r\n");
+    Some(rewritten)
+}
 
-    let mut upstream = match TcpStream::connect(upstream_addr).await {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                .await;
-            return Ok(());
+async fn handle_relay_connection(
+    mut client: TcpStream,
+    upstream_addr: &str,
+    proxy_auth_value: &str,
+    cancelled: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let mut header_buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    let header_end = match tokio::time::timeout(RELAY_IO_TIMEOUT, async {
+        loop {
+            if cancelled.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let n = client.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            header_buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = find_crlf_crlf(&header_buf) {
+                return Ok::<Option<usize>, std::io::Error>(Some(pos));
+            }
+            if header_buf.len() > 32 * 1024 {
+                let _ = client
+                    .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")
+                    .await;
+                return Ok(None);
+            }
         }
+    })
+    .await
+    {
+        Ok(Ok(Some(pos))) => pos,
+        _ => return Ok(()),
     };
 
-    upstream.write_all(rewritten.as_bytes()).await?;
-    if !trailing.is_empty() {
-        upstream.write_all(trailing).await?;
+    let head_str = String::from_utf8_lossy(&header_buf[..header_end]);
+    let trailing = &header_buf[header_end + 4..];
+
+    let Some(rewritten) = rewrite_relay_request_head(&head_str, proxy_auth_value) else {
+        return Ok(());
+    };
+
+    let mut upstream =
+        match tokio::time::timeout(RELAY_IO_TIMEOUT, TcpStream::connect(upstream_addr)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    .await;
+                return Ok(());
+            }
+        };
+
+    if tokio::time::timeout(RELAY_IO_TIMEOUT, async {
+        upstream.write_all(rewritten.as_bytes()).await?;
+        if !trailing.is_empty() {
+            upstream.write_all(trailing).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .is_err()
+    {
+        return Ok(());
     }
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let cancel_watch = async {
+        let deadline = tokio::time::Instant::now() + OAUTH_LOGIN_TIMEOUT;
+        loop {
+            if cancelled.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+        _ = cancel_watch => {}
+    }
     Ok(())
 }
 
@@ -1520,13 +1706,7 @@ async fn verify_captured_credential_liveness(
         _ => {}
     }
 
-    let client = match build_liveness_client(proxy_url) {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(platform = %platform, reason = %err, "构建探活客户端失败，优雅降级放行");
-            return Ok(());
-        }
-    };
+    let client = build_liveness_client(proxy_url)?;
 
     let req = match platform {
         "catpaw" => {
@@ -1607,48 +1787,7 @@ async fn verify_captured_credential_liveness(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let body = resp.text().await.unwrap_or_default();
-            if status == 401 || status == 403 {
-                return Err(format!(
-                    "尚未完成登录校验（{platform} 上游返回 HTTP {status}），等待页面完成登录"
-                ));
-            }
-            let auth_err = match platform {
-                "catpaw" => catpaw::classify_catpaw_error(platform, status, &body),
-                "raccoon" => raccoon::classify_raccoon_error(platform, status, &body),
-                "loomy" => loomy::classify_loomy_error(platform, status, &body),
-                "quwork" => quwork::classify_quwork_error(platform, status, &body),
-                "workbuddy" => workbuddy::classify_workbuddy_error(platform, status, &body),
-                _ => None,
-            };
-            if let Some(err) = auth_err.filter(|e| e.kind == UpstreamKind::Auth) {
-                return Err(format!(
-                    "尚未完成登录校验（{}），等待页面完成登录",
-                    err.message
-                ));
-            }
-            if (200..300).contains(&status) {
-                if is_html_liveness_response(&content_type, &body) {
-                    return Err(format!(
-                        "尚未完成登录校验（{platform} 上游返回 HTML 登录页而非 JSON 响应），等待页面完成登录"
-                    ));
-                }
-                if let Some((code, msg)) = detect_json_nonzero_error_code(&body) {
-                    let detail = msg
-                        .map(|m| format!("code={code}, {m}"))
-                        .unwrap_or_else(|| format!("code={code}"));
-                    return Err(format!(
-                        "尚未完成登录校验（{platform} 上游返回非零业务码 {detail}），等待页面完成登录"
-                    ));
-                }
-            }
-            if !(200..300).contains(&status) {
-                tracing::warn!(
-                    platform = %platform,
-                    status,
-                    "WebView 轻量探活返回非 2xx（非 401/403），优雅降级放行入库"
-                );
-            }
-            Ok(())
+            evaluate_liveness_http_response(platform, status, &content_type, &body)
         }
         Err(err) => {
             tracing::warn!(
@@ -1659,6 +1798,56 @@ async fn verify_captured_credential_liveness(
             Ok(())
         }
     }
+}
+
+fn evaluate_liveness_http_response(
+    platform: &str,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) -> Result<(), String> {
+    if status == 401 || status == 403 {
+        return Err(format!(
+            "尚未完成登录校验（{platform} 上游返回 HTTP {status}），等待页面完成登录"
+        ));
+    }
+    let auth_err = match platform {
+        "catpaw" => catpaw::classify_catpaw_error(platform, status, body),
+        "raccoon" => raccoon::classify_raccoon_error(platform, status, body),
+        "loomy" => loomy::classify_loomy_error(platform, status, body),
+        "quwork" => quwork::classify_quwork_error(platform, status, body),
+        "workbuddy" => workbuddy::classify_workbuddy_error(platform, status, body),
+        _ => None,
+    };
+    if let Some(err) = auth_err.filter(|e| e.kind == UpstreamKind::Auth) {
+        return Err(format!(
+            "尚未完成登录校验（{}），等待页面完成登录",
+            err.message
+        ));
+    }
+    if (200..500).contains(&status) {
+        if is_html_liveness_response(content_type, body) {
+            return Err(format!(
+                "尚未完成登录校验（{platform} 上游返回 HTTP {status} HTML 登录页而非 JSON 响应），等待页面完成登录"
+            ));
+        }
+        if let Some((code, msg)) = detect_json_nonzero_error_code(body) {
+            let detail = msg
+                .map(|m| format!("code={code}, {m}"))
+                .unwrap_or_else(|| format!("code={code}"));
+            return Err(format!(
+                "尚未完成登录校验（{platform} 上游返回 HTTP {status} 非零业务码 {detail}），等待页面完成登录"
+            ));
+        }
+    }
+    if !(200..300).contains(&status) {
+        tracing::warn!(
+            platform = %platform,
+            status,
+            "WebView 轻量探活返回非 2xx（非鉴权错误），优雅降级放行入库"
+        );
+    }
+    Ok(())
 }
 
 fn extract_jwt_sub(raw_token: &str) -> Option<String> {
@@ -2200,6 +2389,20 @@ fn parse_http_request_line(raw_head: &str) -> Option<(String, String)> {
     Some((method, target))
 }
 
+fn extract_request_target_path(target: &str) -> String {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        if let Ok(parsed) = Url::parse(target) {
+            return parsed.path().trim_end_matches('/').to_string();
+        }
+    }
+    target
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(target)
+        .trim_end_matches('/')
+        .to_string()
+}
+
 /// 在已绑定的本地回环 TCP 监听器上等待单次匹配 `expected_path` 的 OAuth 回调请求：
 /// - `OPTIONS` 预检返回 `204` + CORS 允许头并继续等待；
 /// - 其他路径（如 `/favicon.ico`）返回 `404` 并继续等待；
@@ -2232,8 +2435,13 @@ async fn wait_loopback_callback(
         let Ok(accepted) = accept_res else {
             continue;
         };
-        let Ok((mut stream, _)) = accepted else {
-            return None;
+        let (mut stream, _) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::debug!(error = %err, "本机回环回调监听器 accept 遇到瞬态错误，继续等待");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
         };
 
         let mut buf = Vec::with_capacity(4096);
@@ -2280,11 +2488,7 @@ async fn wait_loopback_callback(
             continue;
         }
 
-        let target_path = target
-            .split('?')
-            .next()
-            .unwrap_or(&target)
-            .trim_end_matches('/');
+        let target_path = extract_request_target_path(&target);
 
         if target_path == normalized_expected {
             let body = LOOPBACK_SUCCESS_HTML.as_bytes();
@@ -2531,13 +2735,15 @@ pub async fn webview_login_start(
     app: AppHandle,
     state: State<'_, AppState>,
     req: WebviewLoginStartRequest,
-) -> Result<WebviewLoginStatusView, String> {
+) -> aetherhub_core::Result<WebviewLoginStatusView> {
     let platform = normalize_platform(&req.platform);
-    let mut spec = resolve_platform_spec(&req, &platform)?;
+    let mut spec = resolve_platform_spec(&req, &platform).map_err(AppError::invalid)?;
 
-    let (resolved_node_id, resolved_proxy_url) =
-        super::accounts::resolve_login_proxy(&state, req.proxy_node_id.clone(), "打开隔离登录窗口")
-            .map_err(|e| e.message)?;
+    let (resolved_node_id, resolved_proxy_url) = super::accounts::resolve_login_proxy(
+        &state,
+        req.proxy_node_id.clone(),
+        "打开隔离登录窗口",
+    )?;
 
     let realm = req
         .realm
@@ -2565,8 +2771,7 @@ pub async fn webview_login_start(
                 resolved_proxy_url.as_deref(),
                 None,
             )
-            .await
-            .map_err(|e| e.message)?;
+            .await?;
             spec.start_url = wb_start.auth_url.clone();
             PreparedOAuth::Workbuddy {
                 start: wb_start,
@@ -2574,13 +2779,14 @@ pub async fn webview_login_start(
             }
         }
         "trae" => {
-            let (listener, port) = bind_trae_loopback_listener().await?;
+            let (listener, port) = bind_trae_loopback_listener()
+                .await
+                .map_err(AppError::internal)?;
             let trae_start = trae::prepare_oauth_login(
                 realm.as_deref().unwrap_or(realm_str),
                 client_surface.as_deref(),
                 port,
-            )
-            .map_err(|e| e.message)?;
+            )?;
             spec.start_url = trae_start.authorize_url.clone();
             PreparedOAuth::Loopback {
                 listener,
@@ -2590,8 +2796,10 @@ pub async fn webview_login_start(
             }
         }
         "codearts" => {
-            let (listener, port) = bind_codearts_loopback_listener().await?;
-            let ca_start = codearts::prepare_oauth_login(port).map_err(|e| e.message)?;
+            let (listener, port) = bind_codearts_loopback_listener()
+                .await
+                .map_err(AppError::internal)?;
+            let ca_start = codearts::prepare_oauth_login(port)?;
             spec.start_url = ca_start.authorize_url.clone();
             PreparedOAuth::Loopback {
                 listener,
@@ -2601,7 +2809,9 @@ pub async fn webview_login_start(
             }
         }
         "raccoon" => {
-            let (listener, port) = bind_ephemeral_loopback_listener().await?;
+            let (listener, port) = bind_ephemeral_loopback_listener()
+                .await
+                .map_err(AppError::internal)?;
             let rac_start = raccoon::prepare_loopback_oauth(port);
             spec.start_url = rac_start.auth_url.clone();
             PreparedOAuth::Loopback {
@@ -2614,10 +2824,19 @@ pub async fn webview_login_start(
         _ => PreparedOAuth::None,
     };
 
-    let start_url = Url::parse(&spec.start_url).map_err(|e| format!("登录目标地址无效：{e}"))?;
+    let start_url = Url::parse(&spec.start_url)
+        .map_err(|e| AppError::invalid(format!("登录目标地址无效：{e}")))?;
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let capturing = Arc::new(AtomicBool::new(false));
+    let window_destroyed = Arc::new(AtomicBool::new(false));
 
     let prepared_proxy = match resolved_proxy_url.as_deref() {
-        Some(url) => Some(prepare_webview_proxy(url).await?),
+        Some(url) => Some(
+            prepare_webview_proxy(url, cancelled.clone())
+                .await
+                .map_err(AppError::invalid)?,
+        ),
         None => None,
     };
 
@@ -2631,12 +2850,9 @@ pub async fn webview_login_start(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let capturing = Arc::new(AtomicBool::new(false));
-
     #[cfg(target_os = "windows")]
     let temp_data_dir: Option<PathBuf> = {
-        let dir = std::env::temp_dir().join(format!("aetherhub-wvlogin-{short_id}"));
+        let dir = std::env::temp_dir().join(format!("{TEMP_DIR_PREFIX}{short_id}"));
         let _ = std::fs::create_dir_all(&dir);
         Some(dir)
     };
@@ -2705,9 +2921,9 @@ pub async fn webview_login_start(
         None => (None, None),
     };
 
-    {
+    let stale_temp_dirs = {
         let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
-        prune_stale_sessions(&mut map);
+        let leftover = prune_stale_sessions(&mut map);
         map.insert(
             session_id.clone(),
             WebviewLoginSession {
@@ -2722,6 +2938,10 @@ pub async fn webview_login_start(
                 updated_at: Instant::now(),
             },
         );
+        leftover
+    };
+    for dir in stale_temp_dirs {
+        schedule_temp_dir_cleanup(dir);
     }
 
     let mut builder =
@@ -2758,6 +2978,7 @@ pub async fn webview_login_start(
     {
         let nav_app = app.clone();
         let nav_sid = session_id.clone();
+        let nav_label = window_label.clone();
         let nav_platform = platform.clone();
         let nav_mode = spec.mode;
         let nav_realm = realm.clone();
@@ -2765,6 +2986,7 @@ pub async fn webview_login_start(
         let nav_node_id = resolved_node_id.clone();
         let nav_proxy_url = resolved_proxy_url.clone();
         let nav_capturing = capturing.clone();
+        let nav_destroyed = window_destroyed.clone();
 
         builder = builder.on_navigation(move |url| {
             let raw = url.as_str();
@@ -2822,12 +3044,14 @@ pub async fn webview_login_start(
                     if !nav_capturing.swap(true, Ordering::SeqCst) {
                         let app_c = nav_app.clone();
                         let sid_c = nav_sid.clone();
+                        let label_c = nav_label.clone();
                         let plat_c = nav_platform.clone();
                         let realm_c = nav_realm.clone();
                         let name_c = nav_account_name.clone();
                         let node_c = nav_node_id.clone();
                         let proxy_c = nav_proxy_url.clone();
                         let cap_flag = nav_capturing.clone();
+                        let destroyed_flag = nav_destroyed.clone();
 
                         tauri::async_runtime::spawn(async move {
                             let _ = update_and_emit(&app_c, &sid_c, |s| {
@@ -2864,13 +3088,38 @@ pub async fn webview_login_start(
                                     );
                                 }
                                 Err(err_msg) => {
-                                    let _ = handle_save_credential_error(
+                                    let failed = handle_save_credential_error(
                                         &app_c, &sid_c, &plat_c, &err_msg,
                                     );
                                     cap_flag.store(false, Ordering::SeqCst);
+                                    if !failed {
+                                        if destroyed_flag.load(Ordering::SeqCst) {
+                                            finalize_session(
+                                                &app_c,
+                                                &sid_c,
+                                                "cancelled",
+                                                "登录窗口已关闭".into(),
+                                                None,
+                                                None,
+                                                None,
+                                                false,
+                                            );
+                                        } else if let Some(win) =
+                                            app_c.get_webview_window(&label_c)
+                                        {
+                                            let _ = win.eval(
+                                                "window.__aetherhubResetCapture && window.__aetherhubResetCapture();",
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         });
+                    } else if let Some(win) = nav_app.get_webview_window(&nav_label) {
+                        // 本次哨兵因正在捕获而被丢弃，立即重置页面缓存以免阻塞后续重试
+                        let _ = win.eval(
+                            "window.__aetherhubResetCapture && window.__aetherhubResetCapture();",
+                        );
                     }
                 }
                 return false;
@@ -2893,16 +3142,25 @@ pub async fn webview_login_start(
                 None,
                 false,
             );
-            return Err(format!("创建隔离登录窗口失败：{err}"));
+            take_and_cleanup_session_temp_dir(&session_id);
+            return Err(AppError::internal(format!("创建隔离登录窗口失败：{err}")));
         }
     };
 
-    // 监听窗口关闭，自动回收代理中继、回环监听器与临时目录
+    // 监听窗口销毁：始终在 Destroyed 后按退避重试清理临时目录；
+    // 若正处于 `capturing` 换票/写库阶段则忽略取消，由捕获任务自行完成收尾，防止竞态中断。
     {
         let close_app = app.clone();
         let close_sid = session_id.clone();
+        let close_capturing = capturing.clone();
+        let close_destroyed = window_destroyed.clone();
         window.on_window_event(move |event| {
             if matches!(event, WindowEvent::Destroyed) {
+                close_destroyed.store(true, Ordering::SeqCst);
+                take_and_cleanup_session_temp_dir(&close_sid);
+                if close_capturing.load(Ordering::SeqCst) {
+                    return;
+                }
                 finalize_session(
                     &close_app,
                     &close_sid,
@@ -3192,6 +3450,7 @@ pub async fn webview_login_start(
                 let poll_proxy_url = resolved_proxy_url;
                 let poll_cancelled = cancelled;
                 let poll_capturing = capturing;
+                let poll_destroyed = window_destroyed;
 
                 let poll_handle = tokio::spawn(async move {
                     let mut first_primary_cookie_seen_at: Option<Instant> = None;
@@ -3266,6 +3525,19 @@ pub async fn webview_login_start(
                                 if failed {
                                     break;
                                 }
+                                if poll_destroyed.load(Ordering::SeqCst) {
+                                    finalize_session(
+                                        &poll_app,
+                                        &poll_sid,
+                                        "cancelled",
+                                        "登录窗口已关闭".into(),
+                                        None,
+                                        None,
+                                        None,
+                                        false,
+                                    );
+                                    break;
+                                }
                             }
                         }
                     }
@@ -3288,19 +3560,25 @@ pub async fn webview_login_start(
 
 /// 查询指定隔离登录会话的当前状态。
 #[tauri::command]
-pub async fn webview_login_status(session_id: String) -> Result<WebviewLoginStatusView, String> {
+pub async fn webview_login_status(
+    session_id: String,
+) -> aetherhub_core::Result<WebviewLoginStatusView> {
     let map = sessions().lock().unwrap_or_else(|e| e.into_inner());
     map.get(session_id.trim())
         .map(|s| s.view.clone())
-        .ok_or_else(|| "隔离登录会话不存在或已过期".to_string())
+        .ok_or_else(|| AppError::invalid("隔离登录会话不存在或已过期"))
 }
 
 /// 取消并关闭指定的隔离登录窗口，同时释放代理中继与临时数据目录。
 #[tauri::command]
-pub async fn webview_login_cancel(app: AppHandle, session_id: String) -> Result<(), String> {
+pub async fn webview_login_cancel(
+    app: AppHandle,
+    session_id: String,
+) -> aetherhub_core::Result<()> {
+    let sid = session_id.trim();
     finalize_session(
         &app,
-        session_id.trim(),
+        sid,
         "cancelled",
         "已取消隔离窗口登录".into(),
         None,
@@ -3308,6 +3586,18 @@ pub async fn webview_login_cancel(app: AppHandle, session_id: String) -> Result<
         None,
         true,
     );
+    // 即便会话已进入终态（如连续入库失败后保留窗口），仍允许用户通过取消命令关闭残留窗口。
+    let window_label = {
+        let map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(sid).map(|s| s.view.window_label.clone())
+    };
+    if let Some(label) = window_label {
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.close();
+        } else {
+            take_and_cleanup_session_temp_dir(sid);
+        }
+    }
     Ok(())
 }
 
@@ -3318,11 +3608,12 @@ pub async fn kimicode_oauth_start(
     state: State<'_, AppState>,
     realm: Option<String>,
     proxy_node_id: Option<String>,
-) -> Result<kimicode::KimiCodeDeviceStart, String> {
+) -> aetherhub_core::Result<kimicode::KimiCodeDeviceStart> {
     let (_node_id, proxy_url) =
-        super::accounts::resolve_login_proxy(&state, proxy_node_id, "发起 Kimi Code 设备授权")
-            .map_err(|e| e.message)?;
-    kimicode::start_device_oauth(realm.as_deref().unwrap_or("cn"), proxy_url.as_deref()).await
+        super::accounts::resolve_login_proxy(&state, proxy_node_id, "发起 Kimi Code 设备授权")?;
+    kimicode::start_device_oauth(realm.as_deref().unwrap_or("cn"), proxy_url.as_deref())
+        .await
+        .map_err(AppError::upstream)
 }
 
 #[tauri::command]
@@ -3332,14 +3623,15 @@ pub async fn kimicode_oauth_poll(
     account_name: Option<String>,
     proxy_node_id: Option<String>,
     auto_pin_machine_id: Option<bool>,
-) -> Result<kimicode::KimiCodeDevicePoll, String> {
+) -> aetherhub_core::Result<kimicode::KimiCodeDevicePoll> {
     let res = kimicode::poll_device_oauth(
         &state.db,
         state.secrets.as_ref(),
         &session_id,
         account_name.as_deref(),
     )
-    .await?;
+    .await
+    .map_err(AppError::upstream)?;
     if res.status == "completed" {
         if let (Some(pid), Some(name)) = (res.provider_id.as_deref(), res.name.as_deref()) {
             let resolved_node = proxy_node_id
@@ -3909,5 +4201,135 @@ mod tests {
         assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("scanStorage(window.localStorage)"));
         assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("scanStorage(window.sessionStorage)"));
         assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("companionIdentityKeys"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("'apiKey'"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("'api_key'"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("__aetherhubResetCapture"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("PAYLOAD_COOLDOWN_MS"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("buildData(false)"));
+    }
+
+    #[test]
+    fn extract_request_target_path_supports_absolute_form_uris() {
+        assert_eq!(
+            extract_request_target_path("/auth/callback?code=123#frag"),
+            "/auth/callback"
+        );
+        assert_eq!(
+            extract_request_target_path("http://127.0.0.1:18234/auth/callback?code=123"),
+            "/auth/callback"
+        );
+        assert_eq!(
+            extract_request_target_path("http://localhost:18234/oauth/callback/?state=ok"),
+            "/oauth/callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_accepts_absolute_form_request_uri() {
+        let (listener, port) = bind_ephemeral_loopback_listener().await.unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_c = cancelled.clone();
+        let server = tokio::spawn(async move {
+            wait_loopback_callback(
+                listener,
+                port,
+                "/auth/callback",
+                &cancelled_c,
+                Duration::from_secs(5),
+            )
+            .await
+        });
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{port}/auth/callback?code=abs_ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+
+        let captured = server.await.unwrap().expect("absolute-form callback");
+        assert_eq!(
+            captured,
+            format!("http://127.0.0.1:{port}/auth/callback?code=abs_ok")
+        );
+    }
+
+    #[test]
+    fn relay_request_rewrite_forces_close_on_non_connect_and_injects_auth() {
+        let http_head = "GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic old";
+        let rewritten = rewrite_relay_request_head(http_head, "Basic new").unwrap();
+        assert!(rewritten.contains("Connection: close\r\nProxy-Connection: close\r\n"));
+        assert!(!rewritten.contains("keep-alive"));
+        assert!(rewritten.contains("Proxy-Authorization: Basic new\r\n"));
+        assert!(!rewritten.contains("Basic old"));
+
+        let connect_head = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443";
+        let connect_rewritten = rewrite_relay_request_head(connect_head, "Basic new").unwrap();
+        assert!(!connect_rewritten.contains("Connection: close"));
+        assert!(connect_rewritten.contains("Proxy-Authorization: Basic new\r\n"));
+    }
+
+    #[tokio::test]
+    async fn liveness_fails_closed_on_invalid_proxy_and_4xx_html_or_nonzero_json() {
+        let valid_loomy = r#"{"session":"loomy_session_token_abcdef1234567890"}"#;
+        let err = verify_captured_credential_liveness(
+            "loomy",
+            None,
+            valid_loomy,
+            Some("http://[::1:bad"),
+        )
+        .await
+        .expect_err("invalid proxy must fail closed");
+        assert!(err.contains("代理配置无效"));
+
+        assert!(evaluate_liveness_http_response(
+            "loomy",
+            400,
+            "text/html; charset=utf-8",
+            "<html><body>Login</body></html>"
+        )
+        .is_err());
+        assert!(evaluate_liveness_http_response(
+            "catpaw",
+            400,
+            "application/json",
+            r#"{"code": 10002, "msg": "token expired"}"#
+        )
+        .is_err());
+        assert!(evaluate_liveness_http_response(
+            "loomy",
+            503,
+            "text/html",
+            "<html>503 Service Unavailable</html>"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn sweep_stale_temp_dirs_removes_only_inactive_prefixed_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let stale = root.path().join(format!("{TEMP_DIR_PREFIX}stale001"));
+        let active = root.path().join(format!("{TEMP_DIR_PREFIX}active02"));
+        let other = root.path().join("unrelated-dir");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let mut active_set = HashSet::new();
+        active_set.insert(active.clone());
+
+        let removed = sweep_stale_temp_dirs_in(root.path(), &active_set);
+        assert_eq!(removed, 1);
+        assert!(!stale.exists());
+        assert!(active.exists());
+        assert!(other.exists());
+
+        assert!(remove_temp_dir_with_backoff_sync(
+            &active,
+            &[Duration::from_millis(1)]
+        ));
+        assert!(!active.exists());
     }
 }

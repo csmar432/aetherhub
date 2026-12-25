@@ -65,9 +65,14 @@ impl CallbackServer {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Received> {
         let started = Instant::now();
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Received>(1);
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
         loop {
             if cancelled() {
                 return Err(AppError::new(ErrorCode::Cancelled, "已取消这次授权。"));
+            }
+            if let Ok(r) = done_rx.try_recv() {
+                return Ok(r);
             }
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -78,19 +83,35 @@ impl CallbackServer {
                 );
             }
             let tick = remaining.min(Duration::from_secs(1));
-            let accepted = match tokio::time::timeout(tick, self.listener.accept()).await {
-                Ok(Ok((stream, _))) => stream,
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, "回调监听 accept 失败");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
+            tokio::select! {
+                Some(r) = done_rx.recv() => return Ok(r),
+                res = tokio::time::timeout(tick, self.listener.accept()) => {
+                    match res {
+                        Ok(Ok((stream, _))) => {
+                            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
+                            let expected = expected_state.to_string();
+                            let tx = done_tx.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                match handle(stream, &expected).await {
+                                    Ok(Reply::Done(r)) => {
+                                        let _ = tx.send(r).await;
+                                    }
+                                    Ok(Reply::Continue) => {}
+                                    Err(err) => tracing::debug!(%err, "回调连接处理失败，继续等"),
+                                }
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(%err, "回调监听 accept 失败");
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        Err(_) => {}
+                    }
                 }
-                Err(_) => continue,
-            };
-            match handle(accepted, expected_state).await {
-                Ok(Reply::Done(r)) => return Ok(r),
-                Ok(Reply::Continue) => {}
-                Err(err) => tracing::debug!(%err, "回调连接处理失败，继续等"),
             }
         }
     }

@@ -1059,8 +1059,9 @@ impl ChatGptService {
     }
 
     pub fn cancel_login(&self, session_id: &str) {
-        if let Some(s) = self.logins.lock().expect("logins").get(session_id) {
+        if let Some(s) = self.logins.lock().expect("logins").remove(session_id) {
             s.cancelled.store(true, Ordering::SeqCst);
+            drop(s.server);
         }
     }
 
@@ -1089,19 +1090,7 @@ impl ChatGptService {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or(session.proxy_url);
-        let token_client = match effective_proxy {
-            Some(url) => {
-                let http = self.http_client_for_proxy_url(&url);
-                let token_url = self
-                    .tokens
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .token_url()
-                    .to_string();
-                TokenClient::new(http).with_token_url(token_url)
-            }
-            None => self.token_client(),
-        };
+        let token_client = self.token_client_for_proxy_override(effective_proxy.as_deref())?;
         let tokens = token_client
             .exchange_code(code, &session.pkce.verifier)
             .await
@@ -1127,7 +1116,7 @@ impl ChatGptService {
         self.repo.upsert(&identity, &tokens, note)
     }
 
-    fn token_client_for_proxy_override(&self, proxy_override: Option<&str>) -> TokenClient {
+    fn token_client_for_proxy_override(&self, proxy_override: Option<&str>) -> Result<TokenClient> {
         match proxy_override.map(str::trim).filter(|s| !s.is_empty()) {
             Some(url) => {
                 let http = self.http_client_for_proxy_url(url);
@@ -1137,9 +1126,16 @@ impl ChatGptService {
                     .unwrap_or_else(|e| e.into_inner())
                     .token_url()
                     .to_string();
-                TokenClient::new(http).with_token_url(token_url)
+                Ok(TokenClient::new(http).with_token_url(token_url))
             }
-            None => self.token_client(),
+            None => {
+                if aetherhub_store::proxy_nodes::strict_isolation_enabled(&self.db) {
+                    return Err(AppError::invalid(
+                        "已开启强代理隔离：ChatGPT 登录与导入必须显式指定启用中的代理节点，已阻断直连/全局出口。",
+                    ));
+                }
+                Ok(self.token_client())
+            }
         }
     }
 
@@ -1220,7 +1216,7 @@ impl ChatGptService {
             },
             (None, Some(refresh)) => {
                 let mut fresh = self
-                    .token_client_for_proxy_override(proxy_override)
+                    .token_client_for_proxy_override(proxy_override)?
                     .refresh(&Secret::new(refresh.clone()))
                     .await
                     .map_err(|e| e.into_app_error())?;
@@ -1394,22 +1390,37 @@ impl ChatGptService {
         else {
             return Ok(false);
         };
-        let (merged_access, merged_exp) = match local.access_token {
-            Some(at) => {
-                let exp = jwt_expiry(&at)
-                    .unwrap_or_else(|| OffsetDateTime::from_unix_timestamp(0).unwrap());
-                (Secret::new(at), exp)
+        let local_rt = Secret::new(local_rt_str.to_string());
+        let valid_local_access = local.access_token.and_then(|at| {
+            let trimmed = at.trim();
+            if trimmed.is_empty() {
+                return None;
             }
-            None => (
-                Secret::new(String::new()),
-                OffsetDateTime::from_unix_timestamp(0).unwrap(),
-            ),
-        };
-        let tokens = TokenSet {
-            access_token: merged_access,
-            refresh_token: Some(Secret::new(local_rt_str.to_string())),
-            id_token: local.id_token.map(Secret::new),
-            expires_at: merged_exp,
+            let exp = jwt_expiry(trimmed)?;
+            (exp > OffsetDateTime::now_utc()).then_some((Secret::new(at), exp))
+        });
+        let tokens = if let Some((merged_access, merged_exp)) = valid_local_access {
+            TokenSet {
+                access_token: merged_access,
+                refresh_token: Some(local_rt),
+                id_token: local.id_token.map(Secret::new),
+                expires_at: merged_exp,
+            }
+        } else {
+            // 本地未携带有效且未过期的 access_token 时，必须先实际刷新验证 RT 有效，
+            // 严禁把未经校验/已失效的 RT 落库并把 NeedsLogin 误恢复成 Active。
+            let token_client = self.token_client_for_account(&account_id)?;
+            let mut fresh = token_client
+                .refresh(&local_rt)
+                .await
+                .map_err(|e| e.into_app_error())?;
+            if fresh.refresh_token.is_none() {
+                fresh.refresh_token = Some(local_rt);
+            }
+            if fresh.id_token.is_none() {
+                fresh.id_token = local.id_token.map(Secret::new);
+            }
+            fresh
         };
         self.repo.store_tokens(&account_id, &tokens)?;
         let identity = identity_from_tokens(
@@ -1589,31 +1600,18 @@ impl ChatGptService {
                 if let Some(local) = self.inspect_local_codex_auth(id, refresh.expose()) {
                     if let Some(local_rt_str) = local.refresh_token {
                         let local_rt = Secret::new(local_rt_str);
-                        let merged_access = local
-                            .access_token
-                            .map(Secret::new)
-                            .or_else(|| self.repo.secret(id, ChatGptSecret::Access).ok().flatten())
-                            .unwrap_or_else(|| Secret::new(String::new()));
-                        let merged_exp = jwt_expiry(merged_access.expose())
-                            .unwrap_or_else(|| OffsetDateTime::from_unix_timestamp(0).unwrap());
-                        let _ = self.repo.store_tokens(
-                            id,
-                            &TokenSet {
-                                access_token: merged_access,
-                                refresh_token: Some(local_rt.clone()),
-                                id_token: local.id_token.map(Secret::new),
-                                expires_at: merged_exp,
-                            },
-                        );
                         tracing::info!(
                             account = %id,
                             code = ?err.code,
-                            "ChatGPT 刷新被拒，检测到 ~/.codex/auth.json 存在同账号的新 refresh_token，热合并入库并重试 1 次"
+                            "ChatGPT 刷新被拒，检测到 ~/.codex/auth.json 存在同账号的新 refresh_token，先验证刷新再落库"
                         );
                         match token_client.refresh(&local_rt).await {
                             Ok(mut fresh) => {
                                 if fresh.refresh_token.is_none() {
                                     fresh.refresh_token = Some(local_rt);
+                                }
+                                if fresh.id_token.is_none() {
+                                    fresh.id_token = local.id_token.map(Secret::new);
                                 }
                                 self.repo.store_tokens(id, &fresh)?;
                                 let identity = identity_from_tokens(
@@ -1784,8 +1782,19 @@ impl ChatGptService {
             }
         };
         if status == 401 {
-            self.repo
-                .record_failure(id, "额度接口 401", Some(ChatGptStatus::NeedsLogin))?;
+            let next_status =
+                if text.contains("account_deactivated") || text.contains("deactivated_workspace") {
+                    Some(ChatGptStatus::Dead)
+                } else if self
+                    .repo
+                    .get(id)
+                    .is_ok_and(|a| a.status == ChatGptStatus::Dead)
+                {
+                    None
+                } else {
+                    Some(ChatGptStatus::NeedsLogin)
+                };
+            self.repo.record_failure(id, "额度接口 401", next_status)?;
             return Err(AppError::unauthorized("chatgpt.com 拒绝了这个号的凭证。"));
         }
         if !(200..300).contains(&status) {

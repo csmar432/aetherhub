@@ -39,12 +39,14 @@ const MODALITIES: Modality[] = ["chat", "image", "video"];
 const NO_FILTER: CardFilter = { query: "", vendor: "all", modality: "all" };
 
 /**
- * 进不进第一行：就绪的通道和 Mesh 设备。Cursor 的对话中转被上游关掉时它不算就绪，可号还在、
- * 出图那条链路也还在——有号就照摆，`sourceRail` 会把它挪到分隔线后面、不计入「全部」。
+ * 模型广场只展示当前真正可联通的通道与 Mesh 节点；
+ * 不可用、停用或无可用账号的通道一律不摆，避免点进去调不通。
  */
 function listed(c: LocalChannel): boolean {
-  if (c.kind === "mesh" || c.ready) return true;
-  return c.lane.candidates.length > 0 && (c.chatModels.length > 0 || Boolean(c.unavailableReason));
+  if (c.kind === "mesh") return c.ready;
+  if (c.id === "cursor" && c.mediaReady) return true;
+  if (routeBlockReason(c)) return false;
+  return c.ready || c.mediaReady;
 }
 
 let cachedModelsMesh: MeshStatus | null = null;
@@ -88,6 +90,11 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
     [relay.gateway, relay.local, peers],
   );
 
+  const cursorChatBlocked = useMemo(() => {
+    const cursorCh = channels.find((c) => c.id.toLowerCase() === "cursor");
+    return Boolean(cursorCh && routeBlockReason(cursorCh));
+  }, [channels]);
+
   // 「不可用」和接入页给路由挑通道是同一个判断（routeBlockReason）：网关报了停用原因的，
   // 以及标准对话中转停着的 Cursor。这里数进「全部」的模型，客户端照着去调就该调得通。
   const sources = useMemo<SourceInput[]>(
@@ -96,7 +103,7 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
         id: c.id.toLowerCase(),
         label: c.label,
         mesh: c.kind === "mesh",
-        unavailable: routeBlockReason(c),
+        unavailable: c.id === "cursor" && c.mediaReady && routeBlockReason(c) ? null : routeBlockReason(c),
       })),
     [channels],
   );
@@ -105,7 +112,13 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
   const bySource = useMemo(() => {
     const map = new Map<string, LocalModel[]>();
     for (const m of relay.local ?? []) {
+      if (peers.length === 0 && (m.vendor === "aetherhub-mesh" || m.id.toLowerCase() === "auto/smart")) {
+        continue;
+      }
       const key = channelOfModel(channels, m.id).toLowerCase();
+      if (key === "cursor" && cursorChatBlocked && (m.modality ?? "chat") === "chat") {
+        continue;
+      }
       const list = map.get(key);
       if (list) list.push(m);
       else map.set(key, [m]);
@@ -114,23 +127,40 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
     // 系列名带上设备前缀：两台设备借出同一个模型，是两张卡，不是一张卡的两个档位。
     for (const p of peers) {
       const key = p.device_name.toLowerCase();
+      const pidSlug = peerPrefix(p.device_name);
+      const slugLower = pidSlug.toLowerCase();
       if (map.get(key)?.length) continue;
-      map.set(
-        key,
-        p.remote_models.map((m) => ({
-          id: `${key}/${m}`,
+      const seen = new Set<string>();
+      const entries: LocalModel[] = [];
+      for (const raw of p.remote_models) {
+        const lower = raw.toLowerCase();
+        const modelId =
+          lower.startsWith(`${key}/`) || lower.startsWith(`${slugLower}/`)
+            ? raw
+            : `${pidSlug}/${raw}`;
+        const normId = modelId.toLowerCase();
+        if (seen.has(normId)) continue;
+        seen.add(normId);
+        const bare = lower.startsWith(`${key}/`)
+          ? raw.slice(key.length + 1)
+          : lower.startsWith(`${slugLower}/`)
+            ? raw.slice(pidSlug.length + 1)
+            : raw;
+        entries.push({
+          id: modelId,
           vendor: "aetherhub-mesh",
           vendorLabel: p.device_name,
           modality: "chat" as const,
-          series: `${key}/${m}`,
+          series: modelId,
           variant: "standard",
-          aliases: [`mesh/${key}/${m}`],
+          aliases: [`mesh/${pidSlug}/${bare}`],
           note: null,
-        })),
-      );
+        });
+      }
+      map.set(key, entries);
     }
     return map;
-  }, [relay.local, channels, peers]);
+  }, [relay.local, channels, peers, cursorChatBlocked]);
 
   const rail = useMemo(() => sourceRail(sources, bySource), [sources, bySource]);
 

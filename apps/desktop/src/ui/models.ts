@@ -33,6 +33,7 @@ export const VENDOR_ORDER: ModelVendor[] = [
   "doubao",
   "provider",
   "other",
+  "grokbot",
   "cursor",
 ];
 
@@ -44,6 +45,7 @@ export const VENDOR_LABEL: Record<string, string> = {
   aws: "Amazon",
   kiro: "Amazon",
   qoder: "Qoder",
+  grokbot: "Cursor (Grok Bot)",
   cursor: "Cursor",
   moonshot: "Moonshot",
   zhipu: "智谱",
@@ -239,9 +241,86 @@ function vendorRank(v: ModelVendor): number {
   return i === -1 ? VENDOR_ORDER.length : i;
 }
 
-/** 档位排序：standard 最前，其余按名字长度——短的一般是「少一个修饰」的那档。 */
+const VARIANT_ORDER: Record<string, number> = {
+  standard: -100,
+  minimal: -80,
+  low: -70,
+  medium: -60,
+  high: -50,
+  xhigh: -40,
+  max: -30,
+  "max-fast": -25,
+  thinking: -20,
+  thought: -19,
+  "thinking-minimal": -18,
+  "thinking-low": -17,
+  "thinking-medium": -16,
+  "thinking-high": -15,
+  "thinking-xhigh": -14,
+  "thinking-max": -13,
+  "thinking-max-fast": -12,
+  tiered: -10,
+  "tiered-low": -9,
+  "tiered-medium": -8,
+  "tiered-high": -7,
+  "tiered-xhigh": -6,
+};
+
+/** 档位排序：standard 最前，其后按思考强度从低到高排列。 */
 function variantRank(v: string): number {
-  return v === "standard" ? -1 : v.length;
+  const known = VARIANT_ORDER[v.toLowerCase()];
+  return known !== undefined ? known : v.length;
+}
+
+const REASONING_SUFFIXES = [
+  "-thinking-max-fast",
+  "-thinking-xhigh",
+  "-thinking-high",
+  "-thinking-medium",
+  "-thinking-low",
+  "-thinking-max",
+  "-thinking-minimal",
+  "-tiered-xhigh",
+  "-tiered-high",
+  "-tiered-medium",
+  "-tiered-low",
+  "-tiered",
+  "-max-fast",
+  "-thinking",
+  "-thought",
+  "-xhigh",
+  "-minimal",
+  "-medium",
+  "-high",
+  "-low",
+] as const;
+
+/** 把带前缀或裸名的对话模型拆成 `{前缀/}主模型` 与思考档位，避免同主模型不同档位拆成多张卡。 */
+export function splitReasoningVariant(rawId: string): { series: string; variant: string } {
+  const trimmed = rawId.trim();
+  const slash = trimmed.indexOf("/");
+  const prefix = slash >= 0 ? trimmed.slice(0, slash + 1) : "";
+  const body = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  const lower = body.toLowerCase();
+
+  for (const suf of REASONING_SUFFIXES) {
+    if (lower.endsWith(suf) && body.length > suf.length + 2) {
+      return {
+        series: `${prefix}${body.slice(0, body.length - suf.length)}`,
+        variant: suf.slice(1),
+      };
+    }
+  }
+  if (lower.endsWith("-max") && body.length > 6) {
+    const baseLower = lower.slice(0, -4);
+    if (/^(claude-|gpt-|gemini-|grok-|o1|o3)/.test(baseLower)) {
+      return {
+        series: `${prefix}${body.slice(0, -4)}`,
+        variant: "max",
+      };
+    }
+  }
+  return { series: trimmed, variant: "standard" };
 }
 
 // ── 广场卡片 ──────────────────────────────────────────────────────────────────
@@ -282,13 +361,22 @@ export function groupLocal(models: LocalModel[]): ModelCardGroup[] {
   const map = new Map<string, ModelCardGroup>();
   for (const m of models) {
     const modality: Modality = m.modality ?? "chat";
-    const key = modality === "chat" ? `${m.vendor}|${m.series}` : `${modality}|${m.id}`;
-    const v: CardVariant = { id: m.id, variant: m.variant || "standard", aliases: [...m.aliases], note: m.note ?? undefined };
+    let series = m.series;
+    let variant = m.variant || "standard";
+    if (modality === "chat" && (variant === "standard" || series === m.id)) {
+      const split = splitReasoningVariant(m.id);
+      if (split.variant !== "standard") {
+        series = split.series;
+        variant = split.variant;
+      }
+    }
+    const key = modality === "chat" ? `${m.vendor}|${series}` : `${modality}|${m.id}`;
+    const v: CardVariant = { id: m.id, variant, aliases: [...m.aliases], note: m.note ?? undefined };
     const g = map.get(key);
     if (!g) {
       map.set(key, {
         key,
-        series: m.series,
+        series,
         title: m.id,
         vendor: m.vendor,
         vendorLabel: vendorLabel(m.vendor, m.vendorLabel),
@@ -299,7 +387,9 @@ export function groupLocal(models: LocalModel[]): ModelCardGroup[] {
       });
       continue;
     }
-    g.variants.push(v);
+    if (!g.variants.some((x) => x.id === v.id)) {
+      g.variants.push(v);
+    }
     g.note = g.note || m.note || undefined;
   }
   for (const g of map.values()) {

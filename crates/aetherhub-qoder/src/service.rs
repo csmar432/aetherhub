@@ -333,7 +333,14 @@ impl QoderService {
     ) -> Result<Upserted> {
         let http = match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
             Some(url) => build_http_client(Some(url)),
-            None => self.http_client(),
+            None => {
+                if aetherhub_store::proxy_nodes::strict_isolation_enabled(&self.db) {
+                    return Err(AppError::invalid(
+                        "已开启强代理隔离：导入 Qoder 账号必须显式指定启用中的代理节点，已阻断直连/全局出口。",
+                    ));
+                }
+                self.http_client()
+            }
         };
         let exchanged = auth::exchange_pat(&http, backend, pat)
             .await

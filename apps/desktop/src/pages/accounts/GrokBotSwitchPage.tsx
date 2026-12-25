@@ -337,7 +337,10 @@ export function GrokBotSwitchPage({ onGo }: { onGo: (r: Route) => void }) {
           })}
           inCursor={inCursor != null && openAccount.email.toLowerCase() === inCursor}
           onClose={() => setOpenId(null)}
-          onChanged={reload}
+          onChanged={async () => {
+            setIdentity(null);
+            await reload();
+          }}
         />
       ) : null}
     </div>

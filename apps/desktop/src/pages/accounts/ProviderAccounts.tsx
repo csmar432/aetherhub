@@ -159,7 +159,7 @@ function QrVisual({ url, alt }: { url: string; alt: string }) {
   if (url.trim().startsWith("data:")) {
     return <img src={url} alt={alt} className="prov-doubao-qr-img" />;
   }
-  return <QrCodeSvg text={url} size={136} className="prov-doubao-qr-img" />;
+  return <QrCodeSvg text={url} size={136} className="prov-doubao-qr-img" label={alt} />;
 }
 
 function entryBalanceOf(entry: DailyActionLedgerEntry): string | null {
@@ -514,6 +514,7 @@ export function ProviderAccounts({
     resetLoomyQrState();
     resetRaccoonQrState();
     setQrOpen(false);
+    setDoubaoAutoLaunchNonce(0);
     setDoubaoTab("webview");
     setQrMessage("");
     setKimiOpen(false);
@@ -911,59 +912,71 @@ export function ProviderAccounts({
   useEffect(() => {
     if (!qrOpen || doubaoTab !== "qr" || !qrSession || (qrStatus !== "new" && qrStatus !== "scanned")) return;
     let alive = true;
+    let timerId: number | null = null;
     const sid = qrSession.sessionId;
-    const timer = window.setInterval(() => {
-      void gateway
-        .pollDoubaoQrLogin(sid)
-        .then(async (res) => {
-          if (!alive) return;
-          setQrStatus(res.status);
-          setQrMessage(res.message);
-          if (res.status === "confirmed") {
-            qrSessionRef.current = null;
-            setQrSession(null);
-            setQrName("");
-            if (res.provider && (poolRisk.proxyNodeId || poolRisk.autoPinMachineId)) {
-              await applyIsolationBatch(
-                "doubao",
-                [{ id: res.provider.id, label: res.provider.name }],
-                poolRisk,
-              ).catch(() => {});
-            }
-            await load();
-            accountsChanged();
-            gatewayChanged();
-            if (res.provider?.id) {
-              triggerProviderModelSync(res.provider.id);
-              triggerSilentQuotaSync("doubao", res.provider.id);
-            } else {
-              triggerCatalogRefresh();
-              triggerSilentQuotaSync("doubao");
-            }
-            toast.ok(res.message || "扫码登录成功，已导入豆包账号");
-          } else if (res.status === "risk_blocked" || res.message.includes("2046")) {
-            qrSessionRef.current = null;
-            setQrSession(null);
-            setQrStatus("risk_blocked");
-          } else if (res.status === "expired" || res.status === "error") {
-            qrSessionRef.current = null;
-            setQrSession(null);
-          }
-        })
-        .catch((err) => {
-          if (!alive) return;
-          const detail = errorText(err);
-          setQrStatus(detail.includes("2046") ? "risk_blocked" : "error");
-          setQrMessage(detail);
+
+    const pollOnce = async () => {
+      try {
+        const res = await gateway.pollDoubaoQrLogin(sid);
+        if (!alive) return;
+        setQrStatus(res.status);
+        setQrMessage(res.message);
+        if (res.status === "confirmed") {
           qrSessionRef.current = null;
           setQrSession(null);
-        });
-    }, 2000);
+          setQrName("");
+          const risk = poolRiskRef.current;
+          if (res.provider && (risk.proxyNodeId || risk.autoPinMachineId)) {
+            await applyIsolationBatch(
+              "doubao",
+              [{ id: res.provider.id, label: res.provider.name }],
+              risk,
+            ).catch(() => {});
+          }
+          await load();
+          accountsChanged();
+          gatewayChanged();
+          if (res.provider?.id) {
+            triggerProviderModelSync(res.provider.id);
+            triggerSilentQuotaSync("doubao", res.provider.id);
+          } else {
+            triggerCatalogRefresh();
+            triggerSilentQuotaSync("doubao");
+          }
+          toast.ok(res.message || "扫码登录成功，已导入豆包账号");
+          return;
+        }
+        if (res.status === "risk_blocked" || res.message.includes("2046")) {
+          qrSessionRef.current = null;
+          setQrSession(null);
+          setQrStatus("risk_blocked");
+          return;
+        }
+        if (res.status === "expired" || res.status === "error") {
+          qrSessionRef.current = null;
+          setQrSession(null);
+          return;
+        }
+      } catch (err) {
+        if (!alive) return;
+        const detail = errorText(err);
+        setQrStatus(detail.includes("2046") ? "risk_blocked" : "error");
+        setQrMessage(detail);
+        qrSessionRef.current = null;
+        setQrSession(null);
+        return;
+      }
+      if (alive) {
+        timerId = window.setTimeout(() => void pollOnce(), 2000);
+      }
+    };
+
+    timerId = window.setTimeout(() => void pollOnce(), 2000);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [qrOpen, doubaoTab, qrSession, qrStatus, load, poolRisk, triggerProviderModelSync, triggerCatalogRefresh, triggerSilentQuotaSync]);
+  }, [qrOpen, doubaoTab, qrSession, qrStatus, load, triggerProviderModelSync, triggerCatalogRefresh, triggerSilentQuotaSync]);
 
   // Kimi Code 设备码发起与自动轮询（串行 setTimeout + Ref，输入备注不重置定时器、慢代理不叠发）
   async function startKimiDeviceOauth() {
@@ -1547,6 +1560,7 @@ export function ProviderAccounts({
           ? `已通过隔离窗口导入豆包账号「${st.accountName}」`
           : st.message || "豆包隔离窗口登录成功，已入池",
       );
+      setDoubaoAutoLaunchNonce(0);
       setQrOpen(false);
     },
     [load, refreshDoubaoProbe, triggerProviderModelSync, triggerCatalogRefresh],
@@ -1975,6 +1989,7 @@ export function ProviderAccounts({
                 onClick={() => {
                   if (qrOpen) {
                     cancelActiveQr();
+                    setDoubaoAutoLaunchNonce(0);
                     setQrOpen(false);
                   } else {
                     setQuickOpen(false);
@@ -2041,19 +2056,18 @@ export function ProviderAccounts({
               className={`ti-key is-sm${!canLocalHarvest ? " is-ink" : ""}`}
               aria-expanded={quickOpen}
               onClick={() => {
-                setQuickOpen((v) => {
-                  const next = !v;
-                  if (next) {
-                    cancelActiveQr();
-                    cancelActiveKimi();
-                    resetLoomyQrState();
-                    resetRaccoonQrState();
-                    setQrOpen(false);
-                    setKimiOpen(false);
-                    setWebviewOpen(false);
-                  }
-                  return next;
-                });
+                const next = !quickOpen;
+                if (next) {
+                  cancelActiveQr();
+                  cancelActiveKimi();
+                  resetLoomyQrState();
+                  resetRaccoonQrState();
+                  setDoubaoAutoLaunchNonce(0);
+                  setQrOpen(false);
+                  setKimiOpen(false);
+                  setWebviewOpen(false);
+                }
+                setQuickOpen(next);
               }}
             >
               <Icon name="plus" size={13} />
@@ -2120,6 +2134,7 @@ export function ProviderAccounts({
                 value={doubaoTab}
                 onChange={(next) => {
                   if (next !== "qr") cancelActiveQr();
+                  setDoubaoAutoLaunchNonce(0);
                   setDoubaoTab(next);
                 }}
                 items={[
@@ -2143,6 +2158,7 @@ export function ProviderAccounts({
                 title="关闭"
                 onClick={() => {
                   cancelActiveQr();
+                  setDoubaoAutoLaunchNonce(0);
                   setQrOpen(false);
                 }}
               >

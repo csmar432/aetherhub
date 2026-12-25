@@ -2,32 +2,32 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
         xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
-    <loc>https://roviix.github.io/nexus/</loc>
-    <lastmod>2026-11-30</lastmod>
+    <loc>https://csmar432.github.io/aetherhub/</loc>
+    <lastmod>2026-12-25</lastmod>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
-    <xhtml:link rel="alternate" hreflang="en" href="https://roviix.github.io/nexus/" />
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://roviix.github.io/nexus/zh/" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://roviix.github.io/nexus/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://csmar432.github.io/aetherhub/" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://csmar432.github.io/aetherhub/zh/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://csmar432.github.io/aetherhub/" />
   </url>
   <url>
-    <loc>https://roviix.github.io/nexus/zh/</loc>
-    <lastmod>2026-11-30</lastmod>
+    <loc>https://csmar432.github.io/aetherhub/zh/</loc>
+    <lastmod>2026-12-25</lastmod>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
-    <xhtml:link rel="alternate" hreflang="en" href="https://roviix.github.io/nexus/" />
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://roviix.github.io/nexus/zh/" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://roviix.github.io/nexus/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://csmar432.github.io/aetherhub/" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://csmar432.github.io/aetherhub/zh/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://csmar432.github.io/aetherhub/" />
   </url>
   <url>
-    <loc>https://roviix.github.io/nexus/llms.txt</loc>
-    <lastmod>2026-11-30</lastmod>
+    <loc>https://csmar432.github.io/aetherhub/llms.txt</loc>
+    <lastmod>2026-12-25</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://roviix.github.io/nexus/llms-full.txt</loc>
-    <lastmod>2026-11-30</lastmod>
+    <loc>https://csmar432.github.io/aetherhub/llms-full.txt</loc>
+    <lastmod>2026-12-25</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>

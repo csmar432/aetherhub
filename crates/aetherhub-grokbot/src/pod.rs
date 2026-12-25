@@ -172,10 +172,7 @@ fn split_envelopes(mut buf: &[u8]) -> Vec<(u8, &[u8])> {
 }
 
 fn http() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(|e| AppError::internal(format!("建 HTTP 客户端失败：{e}")))
+    crate::credential::build_outbound_http_client(TIMEOUT)
 }
 
 /// 在 pod 里跑一条 shell，返回 stdout。

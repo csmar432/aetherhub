@@ -18,8 +18,8 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { app, switcher } from "../ipc/api";
-import type { ActivityEntry, AppStatus } from "../ipc/types";
+import { app, errorText, gateway, switcher } from "../ipc/api";
+import type { ActivityEntry, AppStatus, LatestReleaseInfo } from "../ipc/types";
 import { go, SETTINGS_TABS, type Route, type SettingsTab } from "../shell/nav";
 import { confirm } from "../ui/confirm";
 import { timeAgo } from "../ui/format";
@@ -734,6 +734,7 @@ type UpdateState =
   | { kind: "checking" }
   | { kind: "latest" }
   | { kind: "found"; version: string }
+  | { kind: "release"; release: LatestReleaseInfo }
   | { kind: "installing" }
   | { kind: "failed"; during: "check" | "install"; message: string };
 
@@ -742,7 +743,7 @@ const REPO_URL = "https://github.com/csmar432/aetherhub";
 const WECHAT_ID = "ouyzam";
 
 function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return errorText(err);
 }
 
 function AboutTab({ status, writable, isServer }: { status: AppStatus; writable: boolean; isServer: boolean }) {
@@ -752,18 +753,37 @@ function AboutTab({ status, writable, isServer }: { status: AppStatus; writable:
 
   async function lookForUpdate() {
     setUpd({ kind: "checking" });
+    found.current = null;
+    const proxy = await gateway
+      .status()
+      .then((s) => s.settings.proxyUrl?.trim() || undefined)
+      .catch(() => undefined);
+    let checkErr: unknown = null;
     try {
-      const u = await checkUpdate({ timeout: 15_000 });
+      const u = await checkUpdate({ timeout: 15_000, ...(proxy ? { proxy } : {}) });
       found.current = u;
       if (u) {
         setUpd({ kind: "found", version: u.version });
         toast.info(`有新版本 v${u.version}`);
-      } else {
-        setUpd({ kind: "latest" });
-        toast.ok("已是最新版本");
+        return;
       }
     } catch (err) {
-      const message = messageOf(err);
+      checkErr = err;
+    }
+
+    // 签名更新器清单不可用或无更新时，回退查询 GitHub Release：
+    // 社区版 / ad-hoc 构建同样能拿到可下载的新版，避免把 updater 报错甩给用户。
+    try {
+      const release = await app.checkLatestRelease();
+      if (release) {
+        setUpd({ kind: "release", release });
+        toast.info(`有新版本 v${release.version}`);
+        return;
+      }
+      setUpd({ kind: "latest" });
+      toast.ok("已是最新版本");
+    } catch (releaseErr) {
+      const message = messageOf(releaseErr ?? checkErr);
       setUpd({ kind: "failed", during: "check", message });
       toast.error("检查更新失败", { detail: message, action: { label: "重试", onClick: () => void lookForUpdate() } });
     }
@@ -808,13 +828,15 @@ function AboutTab({ status, writable, isServer }: { status: AppStatus; writable:
         ? "已是最新"
         : upd.kind === "found"
           ? `有新版本 v${upd.version}`
-          : upd.kind === "installing"
-            ? "正在下载更新"
-            : upd.kind === "failed"
-              ? upd.during === "check"
-                ? "检查失败"
-                : "更新失败"
-              : null;
+          : upd.kind === "release"
+            ? `有新版本 v${upd.release.version}`
+            : upd.kind === "installing"
+              ? "正在下载更新"
+              : upd.kind === "failed"
+                ? upd.during === "check"
+                  ? "检查失败"
+                  : "更新失败"
+                : null;
 
   return (
     <>
@@ -825,7 +847,13 @@ function AboutTab({ status, writable, isServer }: { status: AppStatus; writable:
             icon={<Mark size={17} tight />}
             title="AetherHub"
             desc={note ? `v${status.version} · ${note}` : `v${status.version}`}
-            hint={upd.kind === "failed" ? upd.message : undefined}
+            hint={
+              upd.kind === "failed"
+                ? upd.message
+                : upd.kind === "release"
+                  ? upd.release.notes?.trim() || undefined
+                  : undefined
+            }
           >
             {!isServer ? (
               upd.kind === "found" || upd.kind === "installing" ? (
@@ -833,17 +861,30 @@ function AboutTab({ status, writable, isServer }: { status: AppStatus; writable:
                   {upd.kind === "installing" ? <Spinner /> : <Icon name="download" size={13} />}
                   {upd.kind === "installing" ? "安装中…" : "立即更新"}
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-icon btn-soft tip-end"
-                  data-tip={upd.kind === "checking" ? "检查中…" : "检查更新"}
-                  aria-label="检查更新"
-                  disabled={upd.kind === "checking"}
-                  onClick={() => void lookForUpdate()}
-                >
-                  {upd.kind === "checking" ? <Spinner /> : <Icon name="download" size={13} />}
+              ) : upd.kind === "release" ? (
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void openUrl(upd.release.url)}>
+                  <Icon name="download" size={13} />
+                  前往下载
                 </button>
+              ) : (
+                <>
+                  {upd.kind === "failed" && upd.during === "install" ? (
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => void openUrl(`${REPO_URL}/releases/latest`)}>
+                      <Icon name="download" size={13} />
+                      前往下载
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-icon btn-soft tip-end"
+                    data-tip={upd.kind === "checking" ? "检查中…" : "检查更新"}
+                    aria-label="检查更新"
+                    disabled={upd.kind === "checking"}
+                    onClick={() => void lookForUpdate()}
+                  >
+                    {upd.kind === "checking" ? <Spinner /> : <Icon name="download" size={13} />}
+                  </button>
+                </>
               )
             ) : null}
             <button

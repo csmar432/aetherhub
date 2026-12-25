@@ -3,6 +3,7 @@
 //! 保持与桌面端 Tauri `invoke(cmd, args)` 100% 相同的命令名、入参字段（camelCase）与返回结构，
 //! 让同一套 React 管理界面无需分叉即可在无头服务端完成加号、查额度、建通道、配路由、Mesh 与游乐场验证。
 
+use crate::admin::AuthIdentity;
 use crate::connect_ops;
 use crate::providers::{self, ModelsQuery, PingQuery};
 use crate::state::{write_private_file, ServerState};
@@ -94,14 +95,125 @@ fn ok<T: Serialize>(v: T) -> Result<Value> {
     serde_json::to_value(v).map_err(|e| AppError::internal(format!("序列化响应失败：{e}")))
 }
 
-fn local_endpoint(state: &ServerState) -> Result<Endpoint> {
+fn owner_tag(identity: &AuthIdentity) -> Option<String> {
+    match identity {
+        AuthIdentity::Admin => None,
+        AuthIdentity::SubKey { id, .. } => Some(format!("subkey:{id}")),
+    }
+}
+
+fn playground_request_owners() -> &'static std::sync::Mutex<HashMap<String, Option<String>>> {
+    static OWNERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
+        std::sync::OnceLock::new();
+    OWNERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+struct PlaygroundRequestGuard {
+    request_id: String,
+}
+
+impl PlaygroundRequestGuard {
+    fn acquire(request_id: &str, identity: &AuthIdentity) -> Result<Self> {
+        let mut map = playground_request_owners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(request_id) {
+            return Err(AppError::invalid(
+                "相同 request_id 的游乐场请求正在进行中。",
+            ));
+        }
+        map.insert(request_id.to_string(), owner_tag(identity));
+        Ok(Self {
+            request_id: request_id.to_string(),
+        })
+    }
+}
+
+impl Drop for PlaygroundRequestGuard {
+    fn drop(&mut self) {
+        playground_request_owners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
+}
+
+fn ensure_thread_owner(
+    state: &ServerState,
+    identity: &AuthIdentity,
+    thread_id: &str,
+) -> Result<aetherhub_playground::ThreadDetail> {
+    let detail = state.playground.thread(thread_id)?;
+    if let Some(expected) = owner_tag(identity) {
+        if detail.thread.token_id.as_deref() != Some(expected.as_str()) {
+            return Err(AppError::unauthorized("无权访问其他用户的游乐场会话。"));
+        }
+    }
+    Ok(detail)
+}
+
+fn ensure_message_owner(
+    state: &ServerState,
+    identity: &AuthIdentity,
+    message_id: &str,
+) -> Result<()> {
+    let Some(expected) = owner_tag(identity) else {
+        return Ok(());
+    };
+    let owner = state.db.read(|c| {
+        let mut stmt = c.prepare(
+            "SELECT t.token_id
+             FROM playground_messages m
+             JOIN playground_threads t ON t.id = m.thread_id
+             WHERE m.id = ?1",
+        )?;
+        let mut rows = stmt.query_map([message_id], |r| r.get::<_, Option<String>>(0))?;
+        match rows.next() {
+            Some(res) => res,
+            None => Ok(None),
+        }
+    })?;
+    if owner.as_deref() != Some(expected.as_str()) {
+        return Err(AppError::unauthorized("无权操作其他用户的游乐场消息。"));
+    }
+    Ok(())
+}
+
+fn ensure_image_owner(state: &ServerState, identity: &AuthIdentity, image_id: &str) -> Result<()> {
+    let Some(expected) = owner_tag(identity) else {
+        return Ok(());
+    };
+    let owner = state.db.read(|c| {
+        let mut stmt = c.prepare(
+            "SELECT t.token_id
+             FROM playground_images i
+             JOIN playground_threads t ON t.id = i.thread_id
+             WHERE i.id = ?1",
+        )?;
+        let mut rows = stmt.query_map([image_id], |r| r.get::<_, Option<String>>(0))?;
+        match rows.next() {
+            Some(res) => res,
+            None => Ok(None),
+        }
+    })?;
+    if owner.as_deref() != Some(expected.as_str()) {
+        return Err(AppError::unauthorized("无权操作其他用户的图片资产。"));
+    }
+    Ok(())
+}
+
+fn local_endpoint_for(state: &ServerState, identity: &AuthIdentity) -> Result<Endpoint> {
     let status = state.gateway.status()?;
     let Some(running) = status.running else {
         return Err(AppError::invalid("本地网关没开。").with_hint("先在左下角开启网关。"));
     };
+    let api_key = match identity {
+        AuthIdentity::Admin => state.gateway.api_key()?,
+        AuthIdentity::SubKey { id, .. } => state.gateway.sub_key_reveal(id)?,
+    };
     Ok(Endpoint {
         base_url: running.base_url,
-        api_key: state.gateway.api_key()?,
+        api_key,
     })
 }
 
@@ -122,6 +234,15 @@ fn app_status_json(state: &ServerState) -> Result<Value> {
 }
 
 pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result<Value> {
+    dispatch_with_identity(state, &AuthIdentity::Admin, cmd, args).await
+}
+
+pub async fn dispatch_with_identity(
+    state: Arc<ServerState>,
+    identity: &AuthIdentity,
+    cmd: &str,
+    args: Value,
+) -> Result<Value> {
     match cmd {
         // ── 应用与系统状态 ──────────────────────────────────────────────────
         "app_status" => app_status_json(&state),
@@ -192,7 +313,30 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             let limit: usize = arg(&args, "limit")?;
             ok(state.gateway.recent_usage(limit)?)
         }
-        "gateway_models" => ok(state.gateway.catalog()),
+        "gateway_models" => {
+            let mut catalog = state.gateway.catalog();
+            if let AuthIdentity::SubKey { id, .. } = identity {
+                let keyring = state.gateway.keyring();
+                let sub = keyring
+                    .read()
+                    .ok()
+                    .and_then(|kr| kr.sub_key_by_id(id))
+                    .ok_or_else(|| AppError::unauthorized("子密钥不存在或已失效。"))?;
+                catalog.retain(|entry| {
+                    let ch = if entry.vendor == "aetherhub-mesh" {
+                        "mesh"
+                    } else {
+                        entry
+                            .id
+                            .split_once('/')
+                            .map(|(head, _)| head)
+                            .unwrap_or("cursor")
+                    };
+                    sub.allows_channel(ch)
+                });
+            }
+            ok(catalog)
+        }
         "gateway_refresh_all_catalogs" => {
             let out = state.gateway.refresh_all_catalogs().await;
             activity::info(
@@ -504,7 +648,7 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             let request_id: String = arg(&args, "requestId")?;
             let model: String = arg(&args, "model")?;
             let prompt: String = arg(&args, "prompt")?;
-            let ep = local_endpoint(&state)?;
+            let ep = local_endpoint_for(&state, identity)?;
             let prompt = prompt.trim().to_string();
             if prompt.is_empty() {
                 return Err(AppError::invalid("说点什么再试。"));
@@ -570,7 +714,10 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             ok(view)
         }
         "gateway_sub_key_statement" => {
-            let id: String = arg(&args, "id")?;
+            let id: String = match identity {
+                AuthIdentity::SubKey { id, .. } => id.clone(),
+                AuthIdentity::Admin => arg(&args, "id")?,
+            };
             let cny_rate: Option<f64> = opt_arg(&args, "cnyRate")?;
             ok(state.gateway.sub_key_statement(&id, cny_rate)?)
         }
@@ -1928,51 +2075,67 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
         // ── 游乐场（体验工作台）────────────────────────────────────────────
         "playground_threads" => {
             let kind: Option<Kind> = opt_arg(&args, "kind")?;
-            ok(state.playground.threads(kind)?)
+            let mut threads = state.playground.threads(kind)?;
+            if let Some(expected) = owner_tag(identity) {
+                threads.retain(|t| t.thread.token_id.as_deref() == Some(expected.as_str()));
+            }
+            ok(threads)
         }
         "playground_thread" => {
             let id: String = arg(&args, "id")?;
-            ok(state.playground.thread(&id)?)
+            ok(ensure_thread_owner(&state, identity, &id)?)
         }
         "playground_thread_create" => {
             let kind: Kind = arg(&args, "kind")?;
             let model: String = arg(&args, "model")?;
+            let owner = owner_tag(identity);
             ok(state
                 .playground
-                .create_thread(kind, Source::Local, &model, None)?)
+                .create_thread(kind, Source::Local, &model, owner.as_deref())?)
         }
         "playground_thread_seed" => {
             let model: String = arg(&args, "model")?;
             let prompt: String = arg(&args, "prompt")?;
             let reply: String = arg(&args, "reply")?;
-            ok(state
-                .playground
-                .seed_thread(Source::Local, &model, &prompt, &reply, None)?)
+            let owner = owner_tag(identity);
+            ok(state.playground.seed_thread(
+                Source::Local,
+                &model,
+                &prompt,
+                &reply,
+                owner.as_deref(),
+            )?)
         }
         "playground_thread_rename" => {
             let id: String = arg(&args, "id")?;
             let title: String = arg(&args, "title")?;
+            ensure_thread_owner(&state, identity, &id)?;
             ok(state.playground.rename_thread(&id, &title)?)
         }
         "playground_thread_set_target" => {
             let id: String = arg(&args, "id")?;
             let model: String = arg(&args, "model")?;
+            ensure_thread_owner(&state, identity, &id)?;
+            let owner = owner_tag(identity);
             ok(state
                 .playground
-                .set_target(&id, Source::Local, &model, None)?)
+                .set_target(&id, Source::Local, &model, owner.as_deref())?)
         }
         "playground_thread_delete" => {
             let id: String = arg(&args, "id")?;
+            ensure_thread_owner(&state, identity, &id)?;
             state.playground.delete_thread(&id)?;
             Ok(Value::Null)
         }
         "playground_message_delete" => {
             let id: String = arg(&args, "id")?;
+            ensure_message_owner(&state, identity, &id)?;
             state.playground.delete_message(&id)?;
             Ok(Value::Null)
         }
         "playground_active" => {
             let thread_id: String = arg(&args, "threadId")?;
+            ensure_thread_owner(&state, identity, &thread_id)?;
             ok(state.playground.active(&thread_id))
         }
         "playground_chat_send" => {
@@ -1983,11 +2146,12 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             if request_id.trim().is_empty() {
                 return Err(AppError::invalid("缺少 request_id。"));
             }
-            state.playground.thread(&thread_id)?;
-            let ep = local_endpoint(&state)?;
+            ensure_thread_owner(&state, identity, &thread_id)?;
+            let ep = local_endpoint_for(&state, identity)?;
             let hub = state.events.clone();
             let id = request_id.clone();
-            let msg = state
+            let _req_guard = PlaygroundRequestGuard::acquire(&request_id, identity)?;
+            let res = state
                 .playground
                 .chat(
                     &request_id,
@@ -2005,11 +2169,22 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
                         );
                     },
                 )
-                .await?;
-            ok(msg)
+                .await;
+            ok(res?)
         }
         "playground_stop" => {
             let request_id: String = arg(&args, "requestId")?;
+            if let Some(expected) = owner_tag(identity) {
+                let allowed = playground_request_owners()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&request_id)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(|o| o == expected);
+                if !allowed {
+                    return Err(AppError::unauthorized("无权停止其他用户的游乐场请求。"));
+                }
+            }
             ok(state.playground.stop(&request_id))
         }
         "playground_image_generate" => {
@@ -2019,8 +2194,9 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             if request_id.trim().is_empty() {
                 return Err(AppError::invalid("缺少 request_id。"));
             }
-            state.playground.thread(&thread_id)?;
-            let ep = local_endpoint(&state)?;
+            ensure_thread_owner(&state, identity, &thread_id)?;
+            let ep = local_endpoint_for(&state, identity)?;
+            let _req_guard = PlaygroundRequestGuard::acquire(&request_id, identity)?;
             ok(state
                 .playground
                 .generate_image(&request_id, &thread_id, request, &ep)
@@ -2033,16 +2209,31 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             if request_id.trim().is_empty() {
                 return Err(AppError::invalid("缺少 request_id。"));
             }
-            state.playground.thread(&thread_id)?;
-            let ep = local_endpoint(&state)?;
+            ensure_thread_owner(&state, identity, &thread_id)?;
+            let ep = local_endpoint_for(&state, identity)?;
+            let _req_guard = PlaygroundRequestGuard::acquire(&request_id, identity)?;
             ok(state
                 .playground
                 .generate_video(&request_id, &thread_id, request, &ep)
                 .await?)
         }
-        "playground_assets" => ok(state.playground.assets()?),
+        "playground_assets" => {
+            let mut assets = state.playground.assets()?;
+            if let Some(expected) = owner_tag(identity) {
+                let owned_threads: std::collections::HashSet<String> = state
+                    .playground
+                    .threads(None)?
+                    .into_iter()
+                    .filter(|t| t.thread.token_id.as_deref() == Some(expected.as_str()))
+                    .map(|t| t.thread.id)
+                    .collect();
+                assets.retain(|a| owned_threads.contains(&a.thread_id));
+            }
+            ok(assets)
+        }
         "playground_image_delete" => {
             let id: String = arg(&args, "id")?;
+            ensure_image_owner(&state, identity, &id)?;
             state.playground.delete_image(&id)?;
             Ok(Value::Null)
         }

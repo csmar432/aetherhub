@@ -322,6 +322,41 @@ pub fn inspect_direct_takeover(paths: &CursorPaths, gateway_port: u16) -> Direct
     inspect_backend_url_takeover(paths, &format!("http://localhost:{gateway_port}"))
 }
 
+fn is_valid_backend_url(url: &str) -> bool {
+    let rest = match url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    {
+        Some(r) if !r.is_empty() => r,
+        _ => return false,
+    };
+    let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host_part.is_empty() {
+        return false;
+    }
+    !url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '$'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '\\'
+                    | '%'
+                    | '^'
+                    | '!'
+            )
+    })
+}
+
 /// 通用零补丁接管入口：支持本机网关（`http://localhost:<port>`）与云端直连池（`https://pool.example.com`），
 /// 可选注入签发的 Nexus Cursor JWT 并生成持久化冷启动垫片 `~/.nexus/bin/cursor`。
 pub fn launch_with_backend_url(
@@ -330,11 +365,7 @@ pub fn launch_with_backend_url(
     access_jwt: Option<&str>,
 ) -> Result<DirectTakeoverStatus> {
     let clean_url = backend_url.trim().trim_end_matches('/');
-    if clean_url.is_empty()
-        || clean_url
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '"' | '\'' | '`'))
-    {
+    if !is_valid_backend_url(clean_url) {
         return Err(AppError::new(
             ErrorCode::CursorControl,
             "无效的 Cursor 后端接管地址。",
@@ -943,10 +974,11 @@ fn write_macos_launcher_app_in(
     std::fs::write(contents_dir.join("Info.plist"), info_plist)?;
 
     let exec_path = macos_dir.join("cursor-nexus-launcher");
+    let flag = format!("--test-backend-url={backend_url}");
     let launcher_script = format!(
-        "#!/bin/sh\nexec open -a {} --args \"--test-backend-url={}\" \"$@\"\n",
+        "#!/bin/sh\nexec open -a {} --args {} \"$@\"\n",
         posix_quote(&app_bundle.to_string_lossy()),
-        backend_url.replace('"', "")
+        posix_quote(&flag),
     );
     std::fs::write(&exec_path, launcher_script)?;
     set_executable_mode(&exec_path)?;

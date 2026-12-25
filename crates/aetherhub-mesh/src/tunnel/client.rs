@@ -77,8 +77,9 @@ pub(crate) fn wall_clock_jumped(
     curr.duration_since(prev).is_ok_and(|d| d > threshold)
 }
 
+const INBOUND_TTL: Duration = Duration::from_secs(60);
 type PendingRegister = Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>>;
-type Inbound = Arc<Mutex<HashMap<StreamId, Vec<u8>>>>;
+type Inbound = Arc<Mutex<HashMap<StreamId, (Vec<u8>, std::time::Instant)>>>;
 type BidiInbound = Arc<Mutex<HashMap<StreamId, mpsc::Sender<(bytes::Bytes, bool)>>>>;
 type Tasks = Arc<Mutex<HashMap<StreamId, tokio::task::AbortHandle>>>;
 
@@ -175,6 +176,13 @@ impl TunnelClient {
 
     pub fn stop(&self) {
         self.is_running.store(false, Ordering::Relaxed);
+    }
+
+    /// 彻底复位运行态标记（供共享开关关闭并中止后台任务后调用，防止残留 registered=true）。
+    pub fn reset(&self) {
+        self.is_running.store(false, Ordering::SeqCst);
+        self.registered.store(false, Ordering::SeqCst);
+        *lock(&self.last_error) = None;
     }
 
     /// 隧道此刻是否已经握手成功。
@@ -542,17 +550,26 @@ impl TunnelClient {
                 }
                 let collected = {
                     let mut inbound = lock(&ctx.inbound);
+                    let now = std::time::Instant::now();
+                    inbound.retain(|_, (_, updated)| now.duration_since(*updated) <= INBOUND_TTL);
                     if !inbound.contains_key(&stream_id) && inbound.len() >= MAX_INBOUND_STREAMS {
                         Collected::Busy
                     } else {
-                        let buf = inbound.entry(stream_id).or_default();
+                        let (buf, updated) = inbound
+                            .entry(stream_id)
+                            .or_insert_with(|| (Vec::new(), now));
+                        *updated = now;
                         if buf.len() + data.len() > MAX_INBOUND_BYTES {
                             inbound.remove(&stream_id);
                             Collected::TooLarge
                         } else {
                             buf.extend_from_slice(&data);
                             if fin {
-                                Collected::Complete(inbound.remove(&stream_id).unwrap_or_default())
+                                let finished = inbound
+                                    .remove(&stream_id)
+                                    .map(|(b, _)| b)
+                                    .unwrap_or_default();
+                                Collected::Complete(finished)
                             } else {
                                 Collected::Partial
                             }
@@ -585,6 +602,23 @@ impl TunnelClient {
                     }
                 };
 
+                let at_capacity = {
+                    let mut t = lock(&ctx.tasks);
+                    t.retain(|_, h| !h.is_finished());
+                    !t.contains_key(&stream_id) && t.len() >= MAX_INBOUND_STREAMS
+                };
+                if at_capacity {
+                    warn!(stream_id, "同时执行的密文任务已达上限，拒绝新的一路");
+                    let _ = outbound_tx
+                        .send(TunnelFrame::Error {
+                            stream_id,
+                            code: "BUSY".to_string(),
+                            message: "出借方正忙，请稍后再试".to_string(),
+                        })
+                        .await;
+                    return;
+                }
+
                 let serve_ctx = ServeCtx {
                     host: Arc::clone(&ctx.host),
                     limiter: Arc::clone(&ctx.limiter),
@@ -598,7 +632,9 @@ impl TunnelClient {
                 });
                 let mut t = lock(&tasks);
                 t.retain(|_, h| !h.is_finished());
-                t.insert(stream_id, handle.abort_handle());
+                if let Some(prev) = t.insert(stream_id, handle.abort_handle()) {
+                    prev.abort();
+                }
             }
 
             TunnelFrame::SealedStream {
@@ -614,30 +650,35 @@ impl TunnelClient {
                             map.remove(&stream_id);
                         }
                         Some(existing)
-                    } else if map.len() >= MAX_INBOUND_STREAMS {
-                        None
                     } else {
-                        let (tx, rx) = mpsc::channel::<(bytes::Bytes, bool)>(128);
-                        if !fin {
-                            map.insert(stream_id, tx.clone());
-                        }
-                        let bidi_ctx = BidiServeCtx {
-                            host: Arc::clone(&ctx.host),
-                            limiter: Arc::clone(&ctx.limiter),
-                            replay: Arc::clone(&ctx.replay),
-                            hook: ctx.bidi_hook.read().ok().and_then(|g| g.clone()),
-                        };
-                        let out = outbound_tx.clone();
-                        let tasks = Arc::clone(&ctx.tasks);
-                        let bidi_map = Arc::clone(&ctx.bidi_inbound);
-                        let handle = tokio::spawn(async move {
-                            bidi::serve_bidi(bidi_ctx, stream_id, rx, out).await;
-                            lock(&bidi_map).remove(&stream_id);
-                        });
-                        let mut t = lock(&tasks);
+                        let mut t = lock(&ctx.tasks);
                         t.retain(|_, h| !h.is_finished());
-                        t.insert(stream_id, handle.abort_handle());
-                        Some(tx)
+                        if map.len() >= MAX_INBOUND_STREAMS
+                            || (!t.contains_key(&stream_id) && t.len() >= MAX_INBOUND_STREAMS)
+                        {
+                            None
+                        } else {
+                            let (tx, rx) = mpsc::channel::<(bytes::Bytes, bool)>(128);
+                            if !fin {
+                                map.insert(stream_id, tx.clone());
+                            }
+                            let bidi_ctx = BidiServeCtx {
+                                host: Arc::clone(&ctx.host),
+                                limiter: Arc::clone(&ctx.limiter),
+                                replay: Arc::clone(&ctx.replay),
+                                hook: ctx.bidi_hook.read().ok().and_then(|g| g.clone()),
+                            };
+                            let out = outbound_tx.clone();
+                            let bidi_map = Arc::clone(&ctx.bidi_inbound);
+                            let handle = tokio::spawn(async move {
+                                bidi::serve_bidi(bidi_ctx, stream_id, rx, out).await;
+                                lock(&bidi_map).remove(&stream_id);
+                            });
+                            if let Some(prev) = t.insert(stream_id, handle.abort_handle()) {
+                                prev.abort();
+                            }
+                            Some(tx)
+                        }
                     }
                 };
                 let Some(tx) = tx else {

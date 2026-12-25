@@ -787,7 +787,7 @@ pub async fn accounts_start_oauth(
     state
         .oauth
         .lock()
-        .expect("oauth lock")
+        .unwrap_or_else(|e| e.into_inner())
         .insert(handle.uuid.clone(), session.clone());
 
     let accounts = state.accounts.clone();
@@ -814,7 +814,7 @@ pub async fn accounts_start_oauth(
             .state::<crate::state::AppState>()
             .oauth
             .lock()
-            .expect("oauth lock")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&uuid);
 
         let log_email = (!email.trim().is_empty()).then_some(email.trim());
@@ -885,7 +885,12 @@ pub async fn accounts_start_oauth(
 
 #[tauri::command(async)]
 pub fn accounts_cancel_oauth(state: State<'_, AppState>, uuid: String) -> Result<()> {
-    if let Some(session) = state.oauth.lock().expect("oauth lock").remove(&uuid) {
+    if let Some(session) = state
+        .oauth
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&uuid)
+    {
         session.cancel();
     }
     Ok(())
@@ -1145,17 +1150,34 @@ pub async fn accounts_add_to_switch_book(
     state.switcher.adopt(&bundle, account.note.as_deref())
 }
 
+fn validate_incognito_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|_| AppError::invalid("只允许在无痕窗口打开合法的 https 或本机链接。"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::invalid(
+            "只允许在无痕窗口打开不含认证凭据的 https 或本机链接。",
+        ));
+    }
+    let allowed = match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" => matches!(
+            parsed.host_str(),
+            Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+        ),
+        _ => false,
+    };
+    if !allowed {
+        return Err(AppError::invalid("只允许在无痕窗口打开 https 或本机链接。"));
+    }
+    Ok(parsed.into())
+}
+
 /// 用系统无痕 / 隐私浏览器窗口打开指定链接（防浏览器旧 Cookie 串号）。
 #[tauri::command(async)]
 pub fn accounts_open_url_incognito(app: AppHandle, url: String) -> Result<bool> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://127.0.0.1"))
-    {
-        return Err(AppError::invalid("只允许在无痕窗口打开 https 或本机链接。"));
-    }
-    open_in_browser(&app, trimmed)
+    let validated = validate_incognito_url(&url)?;
+    open_in_browser(&app, &validated)
 }
 
 /// 独立配置多开：为该账号生成专属 `--user-data-dir` 与固定机器码，并共享主扩展目录，
@@ -1472,5 +1494,26 @@ fn open_in_private_browser(url: &str) -> std::io::Result<()> {
             std::io::ErrorKind::Unsupported,
             "private browser not supported",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_incognito_url_rejects_host_spoofing_and_userinfo() {
+        assert!(validate_incognito_url("https://cursor.com/dashboard").is_ok());
+        assert!(validate_incognito_url("http://localhost:1455/callback?code=1").is_ok());
+        assert!(validate_incognito_url("http://127.0.0.1:8080/auth").is_ok());
+        assert!(validate_incognito_url("http://[::1]:8080/auth").is_ok());
+
+        assert!(validate_incognito_url("http://localhost.evil.com/phish").is_err());
+        assert!(validate_incognito_url("http://127.0.0.1.evil.com/phish").is_err());
+        assert!(validate_incognito_url("http://127.0.0.1@evil.com/phish").is_err());
+        assert!(validate_incognito_url("http://localhost@evil.com/phish").is_err());
+        assert!(validate_incognito_url("https://user:pass@cursor.com/").is_err());
+        assert!(validate_incognito_url("http://example.com/").is_err());
+        assert!(validate_incognito_url("javascript:alert(1)").is_err());
     }
 }

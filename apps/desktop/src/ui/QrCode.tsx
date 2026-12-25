@@ -133,11 +133,15 @@ export function computeVersionBits(version: number): number {
   return ((data << 12) | (rem & 0xfff)) & 0x3ffff;
 }
 
+/** Byte 模式在 V1–9 下预留 2 字节、V10 下预留 3 字节（最长 271 UTF-8 字节）。 */
+export const QR_MAX_BYTES = VERSIONS_MAX.dataCap - byteHeaderReserve(VERSIONS_MAX.version);
+
 export function generateQrMatrix(text: string): boolean[][] {
   const rawBytes = new TextEncoder().encode(text);
-  // Byte 模式在 V1–9 下预留 2 字节、V10 下预留 3 字节（最长 271 UTF-8 字节）
-  const maxBytes = VERSIONS_MAX.dataCap - byteHeaderReserve(VERSIONS_MAX.version);
-  const bytes = rawBytes.length > maxBytes ? rawBytes.slice(0, maxBytes) : rawBytes;
+  if (rawBytes.length > QR_MAX_BYTES) {
+    throw new RangeError(`QR payload exceeds ${QR_MAX_BYTES} UTF-8 bytes (${rawBytes.length} bytes)`);
+  }
+  const bytes = rawBytes;
   const cfg =
     VERSIONS.find((v) => bytes.length + byteHeaderReserve(v.version) <= v.dataCap) ?? VERSIONS_MAX;
   const { size } = cfg;
@@ -432,11 +436,40 @@ export function QrCodeSvg({
   text,
   size = 180,
   className,
+  label = "二维码",
 }: {
   text: string;
   size?: number;
   className?: string;
+  label?: string;
 }) {
+  const byteLen = new TextEncoder().encode(text).length;
+  if (byteLen > QR_MAX_BYTES) {
+    return (
+      <div
+        role="alert"
+        aria-label={label}
+        className={className}
+        style={{
+          width: size,
+          height: size,
+          display: "grid",
+          placeItems: "center",
+          padding: 10,
+          boxSizing: "border-box",
+          textAlign: "center",
+          fontSize: 11,
+          lineHeight: 1.4,
+          borderRadius: 8,
+          background: "var(--color-surface, #f5f5f5)",
+          color: "var(--bad, #c0392b)",
+          border: "1px solid var(--line-strong, #d9d9d9)",
+        }}
+      >
+        二维码内容过长（{byteLen}/{QR_MAX_BYTES} 字节），请改用复制链接或浏览器打开
+      </div>
+    );
+  }
   const matrix = generateQrMatrix(text);
   const n = matrix.length;
   const quietZone = 4; // ISO 标准推荐 4 模块静区，保证深浅色背景下百发百中识别
@@ -454,6 +487,8 @@ export function QrCodeSvg({
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"
+      role="img"
+      aria-label={label}
       viewBox={`0 0 ${total} ${total}`}
       width={size}
       height={size}
@@ -464,6 +499,7 @@ export function QrCodeSvg({
         background: "#ffffff",
       }}
     >
+      <title>{label}</title>
       <rect width={total} height={total} fill="#ffffff" />
       <path d={d} fill="#000000" />
     </svg>

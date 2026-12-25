@@ -215,15 +215,13 @@ impl TokenClient {
             .await
             .map_err(net)?;
         let status = res.status().as_u16();
-        let v: Value = res.json().await.map_err(net)?;
+        let text = res.text().await.map_err(net)?;
+        let parsed = serde_json::from_str::<Value>(&text).ok();
         if (200..300).contains(&status) {
+            let v = parsed.ok_or_else(|| AppError::upstream("Kiro OIDC 刷新响应不是 JSON"))?;
             return tokens_from(&v, Some(client_id), Some(client_secret));
         }
-        let err = error_code(&v);
-        Err(oauth_err(
-            &v,
-            FATAL_CODES.iter().any(|c| err.eq_ignore_ascii_case(c)),
-        ))
+        Err(oauth_status_err(status, parsed.as_ref(), &text))
     }
 
     /// Kiro 桌面社交登录通过授权码换票。
@@ -246,10 +244,12 @@ impl TokenClient {
             .await
             .map_err(net)?;
         let status = res.status().as_u16();
-        let v: Value = res.json().await.map_err(net)?;
+        let text = res.text().await.map_err(net)?;
+        let parsed = serde_json::from_str::<Value>(&text).ok();
         if !(200..300).contains(&status) {
-            return Err(oauth_err(&v, status == 401 || status == 403));
+            return Err(oauth_status_err(status, parsed.as_ref(), &text));
         }
+        let v = parsed.ok_or_else(|| AppError::upstream("Kiro 社交登录响应不是 JSON"))?;
         let profile_arn = v
             .get("profileArn")
             .and_then(|x| x.as_str())
@@ -270,11 +270,13 @@ impl TokenClient {
             .await
             .map_err(net)?;
         let status = res.status().as_u16();
-        let v: Value = res.json().await.map_err(net)?;
+        let text = res.text().await.map_err(net)?;
+        let parsed = serde_json::from_str::<Value>(&text).ok();
         if (200..300).contains(&status) {
+            let v = parsed.ok_or_else(|| AppError::upstream("Kiro 社交刷新响应不是 JSON"))?;
             return tokens_from(&v, None, None);
         }
-        Err(oauth_err(&v, status == 401 || status == 403))
+        Err(oauth_status_err(status, parsed.as_ref(), &text))
     }
 
     /// Enterprise / IdC 的真实 profileArn 不在刷新响应里，只能问 `ListAvailableProfiles`。
@@ -617,6 +619,45 @@ async fn read_json(res: reqwest::Response) -> Result<Value, AppError> {
         return Err(oauth_err(&body, false));
     }
     Ok(body)
+}
+
+fn is_fatal_oauth_error(status: u16, body: Option<&Value>) -> bool {
+    if status == 401 || status == 403 {
+        return true;
+    }
+    let Some(v) = body else {
+        return false;
+    };
+    let err = error_code(v);
+    let short = err.rsplit('#').next().unwrap_or(&err);
+    FATAL_CODES.iter().any(|c| short.eq_ignore_ascii_case(c))
+        || short.eq_ignore_ascii_case("InvalidGrantException")
+        || short.eq_ignore_ascii_case("InvalidClientException")
+        || short.eq_ignore_ascii_case("UnauthorizedClientException")
+        || short.eq_ignore_ascii_case("ExpiredTokenException")
+        || short.eq_ignore_ascii_case("AccessDeniedException")
+        || short.eq_ignore_ascii_case("UnauthorizedException")
+}
+
+fn oauth_status_err(status: u16, body: Option<&Value>, raw: &str) -> AppError {
+    let fatal = is_fatal_oauth_error(status, body);
+    if let Some(v) = body {
+        return oauth_err(v, fatal);
+    }
+    let snippet: String = raw.trim().chars().take(200).collect();
+    let msg = if snippet.is_empty() {
+        format!("Kiro OAuth HTTP {status}")
+    } else {
+        format!("Kiro OAuth HTTP {status}：{snippet}")
+    };
+    AppError::new(
+        if fatal {
+            ErrorCode::Unauthorized
+        } else {
+            ErrorCode::Upstream
+        },
+        msg,
+    )
 }
 
 fn oauth_err(body: &Value, fatal: bool) -> AppError {

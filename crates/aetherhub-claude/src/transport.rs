@@ -173,11 +173,7 @@ async fn connect(
         Some(proxy) if !is_bypass_host(host) => {
             connect_via_proxy(&proxy, host, port, deadline).await?
         }
-        _ => {
-            let addr = resolve(host, port, deadline).await?;
-            let connect = TcpStream::connect(addr);
-            bounded(connect, deadline, CONNECT_TIMEOUT, "连接 Anthropic 超时").await?
-        }
+        _ => connect_any(host, port, deadline, "连接 Anthropic 超时").await?,
     };
     tcp.set_nodelay(true).ok();
     let mut conf = connector(profile)
@@ -225,9 +221,10 @@ fn parse_proxy_url(raw: &str) -> Result<ParsedProxy, String> {
     let raw = raw.trim();
     let (kind, rest) = if let Some(r) = raw.strip_prefix("http://") {
         (ProxyKind::Http, r)
-    } else if let Some(r) = raw.strip_prefix("https://") {
-        // 本地代理（Clash / Surge / V2Ray）的混合端口在明文 TCP 上同时接 HTTP CONNECT。
-        (ProxyKind::Http, r)
+    } else if raw.starts_with("https://") {
+        return Err(format!(
+            "不支持 https:// 代理（避免在明文 TCP 上发送代理凭据，请改用 http://、socks5:// 或 socks5h://）：{raw}"
+        ));
     } else if let Some(r) = raw
         .strip_prefix("socks5h://")
         .or_else(|| raw.strip_prefix("socks5://"))
@@ -309,24 +306,18 @@ async fn connect_via_proxy(
     deadline: Option<Instant>,
 ) -> Result<TcpStream, TransportError> {
     let proxy = parse_proxy_url(proxy_url).map_err(http1::fail)?;
-    let proxy_addr = resolve(&proxy.host, proxy.port, deadline).await?;
-    let mut tcp = bounded(
-        TcpStream::connect(proxy_addr),
-        deadline,
-        CONNECT_TIMEOUT,
-        "连接本地出站代理超时",
-    )
-    .await
-    .map_err(|e| {
-        if e.timeout {
-            e
-        } else {
-            http1::fail(format!(
-                "连不上出站代理 {}:{}（{}）",
-                proxy.host, proxy.port, e.message
-            ))
-        }
-    })?;
+    let mut tcp = connect_any(&proxy.host, proxy.port, deadline, "连接本地出站代理超时")
+        .await
+        .map_err(|e| {
+            if e.timeout {
+                e
+            } else {
+                http1::fail(format!(
+                    "连不上出站代理 {}:{}（{}）",
+                    proxy.host, proxy.port, e.message
+                ))
+            }
+        })?;
     tcp.set_nodelay(true).ok();
 
     match proxy.kind {
@@ -515,12 +506,45 @@ async fn resolve(
     host: &str,
     port: u16,
     deadline: Option<Instant>,
-) -> Result<SocketAddr, TransportError> {
+) -> Result<Vec<SocketAddr>, TransportError> {
     let lookup = tokio::net::lookup_host((host, port));
-    let mut addrs = bounded(lookup, deadline, CONNECT_TIMEOUT, "解析主机超时").await?;
-    addrs
-        .next()
-        .ok_or_else(|| http1::fail(format!("解析不到 {host}")))
+    let addrs: Vec<SocketAddr> = bounded(lookup, deadline, CONNECT_TIMEOUT, "解析主机超时")
+        .await?
+        .collect();
+    if addrs.is_empty() {
+        return Err(http1::fail(format!("解析不到 {host}")));
+    }
+    Ok(addrs)
+}
+
+async fn connect_any(
+    host: &str,
+    port: u16,
+    deadline: Option<Instant>,
+    timeout_msg: &str,
+) -> Result<TcpStream, TransportError> {
+    let addrs = resolve(host, port, deadline).await?;
+    let mut last_err: Option<TransportError> = None;
+    for addr in addrs {
+        match bounded(
+            TcpStream::connect(addr),
+            deadline,
+            CONNECT_TIMEOUT,
+            timeout_msg,
+        )
+        .await
+        {
+            Ok(tcp) => return Ok(tcp),
+            Err(err) => {
+                let expired = deadline.is_some_and(|d| Instant::now() >= d);
+                last_err = Some(err);
+                if expired {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| http1::fail(format!("解析不到 {host}"))))
 }
 
 async fn bounded<F, T, E>(

@@ -1341,11 +1341,7 @@ async fn cmd_connect(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
                 return Ok(());
             }
             // 常驻进程未运行时，离线写入配置文件与路由，不临时起短命网关
-            state.gateway.set_route(&tool, Some(route.clone()), None)?;
-            let res = connect_ops::apply(&state, &tool, route).await?;
-            if res.gateway_started {
-                let _ = state.gateway.stop().await;
-            }
+            let res = connect_ops::apply_offline(&state, &tool, route).await?;
             println!(
                 "已写入 {} 配置 -> {}（确保 `aetherhubd serve` 常驻运行即可直接使用）",
                 tool, res.base_url

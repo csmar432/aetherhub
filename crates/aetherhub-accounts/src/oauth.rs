@@ -148,7 +148,8 @@ impl OauthSession {
             .or_else(crate::service::current_outbound_proxy);
         let proxied = effective_proxy
             .as_deref()
-            .map(|url| crate::usage::http_client_with_proxy(Some(url)));
+            .map(|url| crate::usage::http_client_with_proxy(Some(url)))
+            .transpose()?;
         let http = proxied.as_ref().unwrap_or(http);
         let url = self.poll_url();
         let started = Instant::now();

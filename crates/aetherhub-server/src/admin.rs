@@ -145,10 +145,6 @@ fn resolve_identity(state: &ServerState, headers: &HeaderMap) -> Option<AuthIden
     None
 }
 
-fn is_authenticated(state: &ServerState, headers: &HeaderMap) -> bool {
-    resolve_identity(state, headers).is_some()
-}
-
 /// 防御跨站 POST 请求：使用 Cookie 鉴权时必须携带前端脚本设置的 `X-Nexus-Admin: 1`。
 fn passes_csrf_check(headers: &HeaderMap) -> bool {
     if extract_bearer(headers).is_some() {
@@ -363,11 +359,11 @@ async fn handle_rpc(
             .into_response();
     }
 
-    // 普通用户（通过子密钥登录）仅允许访问游乐场、模型列表与自身账单查询
+    // 普通用户（通过子密钥登录）仅允许访问游乐场、受限模型列表与自身账单查询；
+    // gateway_status / /api/events 属于管理端，禁止子密钥访问。
     if let AuthIdentity::SubKey { .. } = identity {
         let is_allowed = cmd.starts_with("playground_")
-            || cmd == "api_models"
-            || cmd == "gateway_status"
+            || cmd == "gateway_models"
             || cmd == "gateway_sub_key_statement"
             || cmd == "auth_logout";
         if !is_allowed {
@@ -411,28 +407,27 @@ async fn handle_rpc(
             if let Value::Object(ref mut map) = args {
                 map.insert("id".to_string(), Value::String(id.clone()));
             }
-        } else if cmd == "playground_chat_send" {
-            if let Value::Object(ref mut map) = args {
-                if !map.contains_key("subKeyId") {
-                    map.insert("subKeyId".to_string(), Value::String(id.clone()));
-                }
-            }
         }
     }
 
-    match rpc::dispatch(srv.state.clone(), &cmd, args).await {
+    match rpc::dispatch_with_identity(srv.state.clone(), &identity, &cmd, args).await {
         Ok(data) => (StatusCode::OK, Json(json!({ "ok": true, "data": data }))).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
+        Err(err) => {
+            let status = if err.code == aetherhub_core::ErrorCode::Unauthorized {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "error": err }))).into_response()
+        }
     }
 }
 
 async fn handle_events(State(srv): State<AdminServer>, headers: HeaderMap) -> Response {
-    if !is_authenticated(&srv.state, &headers) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    match resolve_identity(&srv.state, &headers) {
+        Some(AuthIdentity::Admin) => {}
+        Some(AuthIdentity::SubKey { .. }) => return StatusCode::FORBIDDEN.into_response(),
+        None => return StatusCode::UNAUTHORIZED.into_response(),
     }
     let rx = srv.state.events.subscribe();
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -469,8 +464,33 @@ async fn handle_image(
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !is_authenticated(&srv.state, &headers) {
+    let Some(identity) = resolve_identity(&srv.state, &headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let AuthIdentity::SubKey { id: ref sub_id, .. } = identity {
+        let expected_owner = format!("subkey:{sub_id}");
+        let allowed = srv
+            .state
+            .db
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT t.token_id
+                     FROM playground_images i
+                     JOIN playground_threads t ON t.id = i.thread_id
+                     WHERE i.id = ?1",
+                )?;
+                let mut rows = stmt.query_map([id.as_str()], |r| r.get::<_, Option<String>>(0))?;
+                match rows.next() {
+                    Some(res) => res,
+                    None => Ok(None),
+                }
+            })
+            .ok()
+            .flatten()
+            .is_some_and(|owner| owner == expected_owner);
+        if !allowed {
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
     let state = srv.state.clone();
     let loaded = tokio::task::spawn_blocking(move || {

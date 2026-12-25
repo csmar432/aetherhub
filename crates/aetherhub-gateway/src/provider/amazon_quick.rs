@@ -761,9 +761,38 @@ impl ChunkedFrameAssembler {
 
 #[derive(Clone)]
 struct CachedQuickToken {
+    source_hash: String,
+    persisted_hash: Option<String>,
     access_token: String,
     refresh_token: Option<String>,
     expires_at: i64,
+}
+
+impl CachedQuickToken {
+    fn matches_hash(&self, hash: &str) -> bool {
+        self.source_hash == hash || self.persisted_hash.as_deref() == Some(hash)
+    }
+}
+
+fn creds_version_hash(creds: &AmazonQuickCredentials) -> String {
+    let raw = format!(
+        "{}|{}|{}|{}|{}",
+        creds.access_token.trim(),
+        creds.refresh_token.as_deref().unwrap_or("").trim(),
+        creds.client_id.as_deref().unwrap_or("").trim(),
+        creds.idc_region.trim(),
+        creds.expires_at.unwrap_or(0),
+    );
+    sha256_hex(raw.as_bytes())
+}
+
+fn is_valid_aws_region(region: &str) -> bool {
+    let r = region.trim();
+    !r.is_empty()
+        && r.len() <= 64
+        && !r.starts_with('-')
+        && !r.ends_with('-')
+        && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 static TOKEN_CACHE: OnceLock<Mutex<HashMap<String, CachedQuickToken>>> = OnceLock::new();
@@ -823,13 +852,15 @@ async fn resolve_token_inner(
     } else {
         deterministic_uuid_v4(&creds.access_token)
     };
+    let source_hash = creds_version_hash(creds);
     let now = now_unix_secs();
 
-    // 1. 先查进程内缓存（可能已由前一次刷新轮换）
+    // 1. 先查进程内缓存（可能已由前一次刷新轮换），严格比对凭证版本哈希防止覆写后命中陈旧缓存
     if !force_refresh {
         let guard = token_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.get(&cache_key) {
-            if !cached.access_token.is_empty()
+            if cached.matches_hash(&source_hash)
+                && !cached.access_token.is_empty()
                 && now.saturating_add(margin_secs) < cached.expires_at
             {
                 return Ok((cached.access_token.clone(), false));
@@ -860,15 +891,19 @@ async fn resolve_token_inner(
     let cached_rt = {
         let guard = token_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.get(&cache_key) {
-            let fresh_for_caller = !cached.access_token.is_empty()
-                && now_after_lock.saturating_add(margin_secs) < cached.expires_at
-                && (!force_refresh
-                    || failed_access_token
-                        .is_some_and(|failed| cached.access_token.as_str() != failed));
-            if fresh_for_caller {
-                return Ok((cached.access_token.clone(), false));
+            if cached.matches_hash(&source_hash) {
+                let fresh_for_caller = !cached.access_token.is_empty()
+                    && now_after_lock.saturating_add(margin_secs) < cached.expires_at
+                    && (!force_refresh
+                        || failed_access_token
+                            .is_some_and(|failed| cached.access_token.as_str() != failed));
+                if fresh_for_caller {
+                    return Ok((cached.access_token.clone(), false));
+                }
+                cached.refresh_token.clone()
+            } else {
+                None
             }
-            cached.refresh_token.clone()
         } else {
             None
         }
@@ -884,6 +919,7 @@ async fn resolve_token_inner(
             if let Ok(latest) =
                 AmazonQuickCredentials::parse(latest_sec.expose(), creds.ws_host.as_deref())
             {
+                let latest_hash = creds_version_hash(&latest);
                 let latest_not_empty = !latest.access_token.trim().is_empty();
                 let latest_fresh = latest_not_empty
                     && latest
@@ -902,6 +938,8 @@ async fn resolve_token_inner(
                         guard.insert(
                             cache_key.clone(),
                             CachedQuickToken {
+                                source_hash: source_hash.clone(),
+                                persisted_hash: Some(latest_hash),
                                 access_token: latest.access_token.clone(),
                                 refresh_token: latest.refresh_token.clone(),
                                 expires_at: exp,
@@ -956,6 +994,13 @@ async fn resolve_token_inner(
     } else {
         active_creds.idc_region.trim()
     };
+    if !is_valid_aws_region(region) {
+        return Err(UpstreamError::new(
+            UpstreamKind::BadRequest,
+            400,
+            format!("Amazon Quick idc_region 格式无效：{region}"),
+        ));
+    }
 
     let oidc_url = format!("https://oidc.{region}.amazonaws.com/token");
     let body = json!({
@@ -985,6 +1030,7 @@ async fn resolve_token_inner(
     let text = resp.text().await.unwrap_or_default();
     if !(200..300).contains(&status) {
         let kind = if matches!(status, 400 | 401 | 403) {
+            evict_cached_token(&cache_key);
             UpstreamKind::Auth
         } else {
             UpstreamKind::Upstream
@@ -1013,6 +1059,7 @@ async fn resolve_token_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
+            evict_cached_token(&cache_key);
             UpstreamError::new(
                 UpstreamKind::Auth,
                 401,
@@ -1036,15 +1083,17 @@ async fn resolve_token_inner(
     let new_expires_at = crate::bundle_guard::extract_jwt_exp_unix(&new_access)
         .unwrap_or_else(|| now_unix_secs().saturating_add(expires_in.max(60)));
 
+    let mut updated_creds = active_creds;
+    updated_creds.access_token = new_access.clone();
+    updated_creds.refresh_token = new_refresh.clone();
+    updated_creds.expires_at = Some(new_expires_at);
+    let persisted_hash = creds_version_hash(&updated_creds);
+
     // 关键：在释放单飞互斥锁前，立即将轮换后的 accessToken + refreshToken + expiresAt 写回 SQLite！
     if let (Some(pid), Some(sec)) = (
         provider_id.map(str::trim).filter(|s| !s.is_empty()),
         secrets,
     ) {
-        let mut updated_creds = active_creds;
-        updated_creds.access_token = new_access.clone();
-        updated_creds.refresh_token = new_refresh.clone();
-        updated_creds.expires_at = Some(new_expires_at);
         if let Ok(json_str) = serde_json::to_string(&updated_creds) {
             if let Err(err) = super::persist_provider_secret(sec, pid, &json_str) {
                 tracing::warn!(
@@ -1061,6 +1110,8 @@ async fn resolve_token_inner(
         guard.insert(
             cache_key,
             CachedQuickToken {
+                source_hash,
+                persisted_hash: Some(persisted_hash),
                 access_token: new_access.clone(),
                 refresh_token: new_refresh,
                 expires_at: new_expires_at,
@@ -1564,9 +1615,54 @@ fn extract_str_by_pointers(v: &Value, pointers: &[&str]) -> Option<String> {
 
 // ---------- 原生 RFC 6455 Binary WebSocket 客户端（支持账号级代理 + tokio-rustls） ----------
 
-enum QuickWsStream {
-    Plain(TcpStream),
+enum ProxyTransport {
+    Tcp(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for ProxyTransport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ProxyTransport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+enum QuickWsStream {
+    Plain(ProxyTransport),
+    Tls(Box<tokio_rustls::client::TlsStream<ProxyTransport>>),
 }
 
 impl AsyncRead for QuickWsStream {
@@ -1641,7 +1737,7 @@ async fn connect_tcp_for_scope(
     host: &str,
     port: u16,
     scope_key: &str,
-) -> std::result::Result<TcpStream, String> {
+) -> std::result::Result<ProxyTransport, String> {
     let proxy_opt = outbound::resolve_proxy_for_scope(scope_key);
     match proxy_opt {
         Some(proxy_raw) if !is_loopback_or_private(host) => {
@@ -1653,7 +1749,7 @@ async fn connect_tcp_for_scope(
                 .map_err(|_| format!("连接 {host}:{port} 超时"))?
                 .map_err(|e| format!("连接 {host}:{port} 失败：{e}"))?;
             let _ = tcp.set_nodelay(true);
-            Ok(tcp)
+            Ok(ProxyTransport::Tcp(tcp))
         }
     }
 }
@@ -1704,25 +1800,18 @@ async fn connect_via_proxy(
     proxy_raw: &str,
     target_host: &str,
     target_port: u16,
-) -> std::result::Result<TcpStream, String> {
+) -> std::result::Result<ProxyTransport, String> {
     let normalized = outbound::normalize_proxy_url(Some(proxy_raw))?
         .ok_or_else(|| "代理地址为空".to_string())?;
-    let lower = normalized.to_ascii_lowercase();
-    let (socks5, rest) = if let Some(r) = normalized
-        .strip_prefix("socks5h://")
-        .or_else(|| normalized.strip_prefix("socks5://"))
-        .or_else(|| {
-            if lower.starts_with("socks5") {
-                normalized.split_once("://").map(|(_, r)| r)
-            } else {
-                None
-            }
-        }) {
-        (true, r)
-    } else if let Some((_, r)) = normalized.split_once("://") {
-        (false, r)
-    } else {
+    let Some((scheme_raw, rest)) = normalized.split_once("://") else {
         return Err(format!("不支持的代理地址：{normalized}"));
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let proxy_mode = match scheme.as_str() {
+        "socks5" | "socks5h" => "socks5",
+        "http" => "http",
+        "https" => "https",
+        _ => return Err(format!("不支持的代理协议：{normalized}")),
     };
 
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -1741,20 +1830,43 @@ async fn connect_via_proxy(
     .map_err(|e| format!("连接出站代理 {p_host}:{p_port} 失败：{e}"))?;
     let _ = tcp.set_nodelay(true);
 
-    if socks5 {
-        socks5_handshake(&mut tcp, auth.as_ref(), target_host, target_port).await?;
-    } else {
-        http_connect_handshake(&mut tcp, auth.as_ref(), target_host, target_port).await?;
+    match proxy_mode {
+        "socks5" => {
+            socks5_handshake(&mut tcp, auth.as_ref(), target_host, target_port).await?;
+            Ok(ProxyTransport::Tcp(tcp))
+        }
+        "http" => {
+            http_connect_handshake(&mut tcp, auth.as_ref(), target_host, target_port).await?;
+            Ok(ProxyTransport::Tcp(tcp))
+        }
+        _ => {
+            let server_name = ServerName::try_from(p_host.clone())
+                .map_err(|e| format!("HTTPS 代理主机名无效：{e}"))?;
+            let connector = tokio_rustls::TlsConnector::from(quick_tls_config().clone());
+            let mut tls_proxy =
+                tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| format!("HTTPS 出站代理 {p_host}:{p_port} TLS 握手超时"))?
+                    .map_err(|e| format!("HTTPS 出站代理 {p_host}:{p_port} TLS 握手失败：{e}"))?;
+            http_connect_handshake(&mut tls_proxy, auth.as_ref(), target_host, target_port).await?;
+            Ok(ProxyTransport::Tls(Box::new(tls_proxy)))
+        }
     }
-    Ok(tcp)
 }
 
-async fn http_connect_handshake(
-    tcp: &mut TcpStream,
+async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    tcp: &mut S,
     auth: Option<&(String, String)>,
     target_host: &str,
     target_port: u16,
 ) -> std::result::Result<(), String> {
+    if target_host.is_empty()
+        || target_host
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
+    {
+        return Err("CONNECT 目标主机名包含非法控制字符或空白".to_string());
+    }
     let authority = if target_host.contains(':') && !target_host.starts_with('[') {
         format!("[{target_host}]:{target_port}")
     } else {
@@ -1762,6 +1874,11 @@ async fn http_connect_handshake(
     };
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some((u, p)) = auth {
+        if u.bytes().any(|b| b == b'\r' || b == b'\n')
+            || p.bytes().any(|b| b == b'\r' || b == b'\n')
+        {
+            return Err("代理鉴权凭据包含非法换行符".to_string());
+        }
         let tok = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}").as_bytes());
         req.push_str(&format!("Proxy-Authorization: Basic {tok}\r\n"));
     }
@@ -1771,6 +1888,7 @@ async fn http_connect_handshake(
         tcp.write_all(req.as_bytes())
             .await
             .map_err(|e| e.to_string())?;
+        tcp.flush().await.map_err(|e| e.to_string())?;
         let mut hdr = Vec::with_capacity(256);
         let mut b = [0u8; 1];
         while !hdr.ends_with(b"\r\n\r\n") {
@@ -2036,6 +2154,22 @@ impl QuickWsClient {
             format!("{host}:{port}")
         };
         let ua = quick_user_agent();
+        if [
+            host_hdr.as_str(),
+            token,
+            outpost_id,
+            working_session_id,
+            ua.as_str(),
+        ]
+        .iter()
+        .any(|v| v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0))
+        {
+            return Err(UpstreamError::new(
+                UpstreamKind::BadRequest,
+                400,
+                "Amazon Quick WebSocket 请求头包含非法换行或控制字符",
+            ));
+        }
         let req = format!(
             "GET {path_and_query} HTTP/1.1\r\n\
              Host: {host_hdr}\r\n\
@@ -2641,8 +2775,14 @@ pub async fn execute(
     let use_tls = !target.base_url.trim().starts_with("http://")
         && !target.base_url.trim().starts_with("ws://");
 
-    // 建连 / 附件上传遇到 401/403 且具备 refresh_token 时，驱逐内存缓存并强制刷新重试 1 次；
+    // 建连 / 附件上传遇到 401/403 且具备 refresh_token 或绑定密文库时，强制刷新/重读重试 1 次；
     // 跨重试缓存已上传的附件元数据，避免 WS 建连 401 重试时重复上传 context.txt。
+    let can_retry_auth = creds.can_refresh()
+        || (target
+            .provider_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && target.secrets.is_some());
     let mut retried_auth = false;
     let mut cached_attachment: Option<UploadedAttachment> = None;
     let (uploaded_attachment, mut ws) = loop {
@@ -2662,7 +2802,7 @@ pub async fn execute(
                 }
                 Err(err)
                     if !retried_auth
-                        && creds.can_refresh()
+                        && can_retry_auth
                         && (err.kind == UpstreamKind::Auth
                             || err.status == 401
                             || err.status == 403) =>
@@ -2699,7 +2839,7 @@ pub async fn execute(
             Ok(ws) => break (cached_attachment, ws),
             Err(err)
                 if !retried_auth
-                    && creds.can_refresh()
+                    && can_retry_auth
                     && (err.kind == UpstreamKind::Auth
                         || err.status == 401
                         || err.status == 403) =>
@@ -3280,7 +3420,7 @@ pub async fn import_local_amazon_quick(db: &Db, secrets: &dyn SecretStore) -> Re
         .or(identity.as_deref())
         .and_then(short_identity_suffix);
 
-    upsert_local_pool_provider_with_identity(
+    let saved = upsert_local_pool_provider_with_identity(
         db,
         secrets,
         LOCAL_PROVIDER_NAME,
@@ -3292,7 +3432,10 @@ pub async fn import_local_amazon_quick(db: &Db, secrets: &dyn SecretStore) -> Re
         SEED_MODELS,
         identity.as_deref(),
         extract_account_identity,
-    )
+    )?;
+    evict_cached_token(&format!("amazon-quick:{}", saved.id));
+    evict_cached_token(&format!("amazon-quick:{}", saved.name));
+    Ok(saved)
 }
 
 async fn harvest_from_local_outpost(
@@ -4069,5 +4212,27 @@ mod tests {
         );
         // 非法百分号序列原样保留，不把 '+' 转为空格
         assert_eq!(percent_decode_component("a+b%ZZ%2"), "a+b%ZZ%2");
+    }
+
+    #[test]
+    fn amazon_quick_validates_idc_region_and_versioned_cache_hash() {
+        assert!(is_valid_aws_region("us-east-1"));
+        assert!(is_valid_aws_region("ap-northeast-1"));
+        assert!(!is_valid_aws_region(""));
+        assert!(!is_valid_aws_region("-us-east-1"));
+        assert!(!is_valid_aws_region("us-east-1.evil.com"));
+        assert!(!is_valid_aws_region("us-east-1\r\nHost: evil"));
+
+        let c1 = AmazonQuickCredentials::parse(
+            r#"{"access_token":"tok_1","refresh_token":"rt_1","expires_at":4102444800}"#,
+            None,
+        )
+        .unwrap();
+        let c2 = AmazonQuickCredentials::parse(
+            r#"{"access_token":"tok_2","refresh_token":"rt_2","expires_at":4102444800}"#,
+            None,
+        )
+        .unwrap();
+        assert_ne!(creds_version_hash(&c1), creds_version_hash(&c2));
     }
 }

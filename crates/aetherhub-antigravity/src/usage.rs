@@ -106,10 +106,11 @@ pub fn family_exhausted_reset_ms(
         let is_gemini_group = gname.contains("gemini") && !is_argon_group;
         let is_3p_group = !is_argon_group && !is_gemini_group;
 
-        // Argon 高低档均受 Argon 准入桶硬门控（argon == 0 时连 argon-high 也会 429）；
-        // 同时 argon-high 还会扣减通用 Gemini 池。
+        // Argon 高低档均受 Argon 准入桶硬门控（argon == 0 时连 argon-high / argon-xhigh 也会 429）；
+        // 同时 argon-high / argon-xhigh 还会扣减通用 Gemini 池。
         let matches = if wants_argon {
-            is_argon_group || (lower.contains("-high") && is_gemini_group)
+            is_argon_group
+                || ((lower.contains("-high") || lower.contains("-xhigh")) && is_gemini_group)
         } else if wants_3p {
             is_3p_group
         } else {
@@ -121,7 +122,10 @@ pub fn family_exhausted_reset_ms(
         for bucket in &group.buckets {
             if is_tracked_window(&bucket.window) && bucket.remaining_fraction <= EXHAUSTED_FRACTION
             {
-                record(&mut latest_reset, bucket.reset_time.as_deref());
+                record(
+                    &mut latest_reset,
+                    bucket.reset_time.as_deref().or(u.resets_at.as_deref()),
+                );
             }
         }
     }
@@ -133,7 +137,10 @@ pub fn family_exhausted_reset_ms(
                 && !mid.ends_with("-disabled")
                 && mb.remaining_fraction <= EXHAUSTED_FRACTION
             {
-                record(&mut latest_reset, mb.reset_time.as_deref());
+                record(
+                    &mut latest_reset,
+                    mb.reset_time.as_deref().or(u.resets_at.as_deref()),
+                );
             }
         }
     }
@@ -359,24 +366,59 @@ pub fn parse_retry_delay_ms(body: &str) -> Option<u64> {
 
 fn duration_after(tail: &str) -> Option<u64> {
     let start = tail.find(|c: char| c.is_ascii_digit())?;
-    let rest = &tail[start..];
-    let number: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let seconds = number.parse::<f64>().ok()?;
-    if seconds < 0.0 {
-        return None;
+    let mut rest = &tail[start..];
+    let mut total_ms = 0.0_f64;
+    let mut matched = false;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let number: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if !number.bytes().any(|b| b.is_ascii_digit()) {
+            break;
+        }
+        let Ok(val) = number.parse::<f64>() else {
+            if matched {
+                break;
+            }
+            return None;
+        };
+        if val < 0.0 {
+            return None;
+        }
+        rest = &rest[number.len()..];
+        let trimmed = rest.trim_start();
+        let (factor, unit_len) = if trimmed
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"ms"))
+        {
+            (1.0, 2)
+        } else if trimmed.starts_with(['d', 'D']) {
+            (86_400_000.0, 1)
+        } else if trimmed.starts_with(['h', 'H']) {
+            (3_600_000.0, 1)
+        } else if trimmed.starts_with(['m', 'M']) {
+            (60_000.0, 1)
+        } else if trimmed.starts_with(['s', 'S']) {
+            (1_000.0, 1)
+        } else if !matched {
+            (1_000.0, 0)
+        } else {
+            break;
+        };
+        total_ms += val * factor;
+        matched = true;
+        if unit_len == 0 {
+            break;
+        }
+        rest = &trimmed[unit_len..];
     }
-    let unit = rest[number.len()..].trim_start();
-    let ms = if unit.starts_with('h') || unit.starts_with('H') {
-        seconds * 3_600_000.0
-    } else if unit.starts_with('m') && !unit.starts_with("ms") {
-        seconds * 60_000.0
-    } else {
-        seconds * 1000.0
-    };
-    Some(ms as u64)
+    matched.then_some(total_ms as u64)
 }
 
 /// 解析 401/403 报错，判断是否为凭证失效。

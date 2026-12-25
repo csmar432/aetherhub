@@ -176,7 +176,10 @@ pub fn sanitize_foreign_system_prompt(text: &str) -> String {
 }
 
 fn replace_standalone_codemode(input: &str) -> String {
-    let limit = input.len().min(20_000);
+    let mut limit = input.len().min(20_000);
+    while limit > 0 && !input.is_char_boundary(limit) {
+        limit -= 1;
+    }
     let prefix = &input[..limit];
     if !prefix.to_ascii_lowercase().contains("codemode") {
         return input.to_string();
@@ -185,7 +188,7 @@ fn replace_standalone_codemode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     let mut i = 0;
     while i < bytes.len() {
-        if i < limit && i + 8 <= bytes.len() && input[i..i + 8].eq_ignore_ascii_case("codemode") {
+        if i < limit && i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"codemode") {
             let prev_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let next_word = i + 8 < bytes.len()
                 && (bytes[i + 8].is_ascii_alphanumeric() || bytes[i + 8] == b'_');

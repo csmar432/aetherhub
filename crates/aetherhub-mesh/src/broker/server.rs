@@ -524,6 +524,38 @@ async fn write_rpc_wire<W: AsyncWrite + Unpin>(
     w.flush().await
 }
 
+const MAX_RPC_WIRE_FRAME: usize = 4 * 1024 * 1024;
+
+async fn read_rpc_payload_timed<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::with_capacity(len.min(64 * 1024));
+    let mut scratch = [0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(scratch.len());
+        let n = tokio::time::timeout(IDLE_TIMEOUT, reader.read(&mut scratch[..want]))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "rpc wire payload read timeout",
+                )
+            })??;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "rpc wire payload eof",
+            ));
+        }
+        out.extend_from_slice(&scratch[..n]);
+        remaining -= n;
+    }
+    Ok(out)
+}
+
 async fn pump_rpc_upgraded<S>(stream: S, mut handle: super::embedded::BidiRelayHandle)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -535,6 +567,7 @@ where
 
     let up_task = async move {
         let mut head = [0u8; 5];
+        let mut total_up_bytes: usize = 0;
         loop {
             match tokio::time::timeout(IDLE_TIMEOUT, reader.read_exact(&mut head)).await {
                 Ok(Ok(_)) => {}
@@ -550,13 +583,32 @@ where
             }
             let kind = head[0];
             let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-            if len > MAX_RELAY_BODY {
+            if len > MAX_RPC_WIRE_FRAME || total_up_bytes.saturating_add(len) > MAX_RELAY_BODY {
+                let _ = handle_up_tx
+                    .send(TunnelFrame::Close {
+                        stream_id,
+                        reason: Some("stream_limit_exceeded".into()),
+                    })
+                    .await;
                 break;
             }
-            let mut payload = vec![0u8; len];
-            if len > 0 && reader.read_exact(&mut payload).await.is_err() {
-                break;
-            }
+            let payload = if len > 0 {
+                match read_rpc_payload_timed(&mut reader, len).await {
+                    Ok(buf) => buf,
+                    Err(_) => {
+                        let _ = handle_up_tx
+                            .send(TunnelFrame::Close {
+                                stream_id,
+                                reason: Some("consumer_closed".into()),
+                            })
+                            .await;
+                        break;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            total_up_bytes = total_up_bytes.saturating_add(payload.len());
             match kind {
                 RPC_FRAME_CHUNK => {
                     if send_sealed_stream_slices(
@@ -582,23 +634,49 @@ where
     };
 
     let down_task = async move {
-        while let Some(out) = handle.recv().await {
+        loop {
+            let out = match tokio::time::timeout(IDLE_TIMEOUT, handle.recv()).await {
+                Ok(Some(out)) => out,
+                Ok(None) => break,
+                Err(_) => {
+                    let err_bytes =
+                        json!({ "code": "TIMEOUT", "message": "等待出借方响应超时" }).to_string();
+                    let _ = tokio::time::timeout(
+                        IDLE_TIMEOUT,
+                        write_rpc_wire(&mut writer, RPC_FRAME_ERR, err_bytes.as_bytes()),
+                    )
+                    .await;
+                    break;
+                }
+            };
             match out {
                 SealedOut::Data(d) => {
-                    if write_rpc_wire(&mut writer, RPC_FRAME_CHUNK, &d)
-                        .await
-                        .is_err()
-                    {
+                    if !matches!(
+                        tokio::time::timeout(
+                            IDLE_TIMEOUT,
+                            write_rpc_wire(&mut writer, RPC_FRAME_CHUNK, &d),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
                 }
                 SealedOut::End => {
-                    let _ = write_rpc_wire(&mut writer, RPC_FRAME_EOF, &[]).await;
+                    let _ = tokio::time::timeout(
+                        IDLE_TIMEOUT,
+                        write_rpc_wire(&mut writer, RPC_FRAME_EOF, &[]),
+                    )
+                    .await;
                     break;
                 }
                 SealedOut::Error { code, message } => {
                     let err_bytes = json!({ "code": code, "message": message }).to_string();
-                    let _ = write_rpc_wire(&mut writer, RPC_FRAME_ERR, err_bytes.as_bytes()).await;
+                    let _ = tokio::time::timeout(
+                        IDLE_TIMEOUT,
+                        write_rpc_wire(&mut writer, RPC_FRAME_ERR, err_bytes.as_bytes()),
+                    )
+                    .await;
                     break;
                 }
             }

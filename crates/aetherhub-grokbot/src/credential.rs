@@ -39,10 +39,33 @@ pub fn set_outbound_proxy(proxy_url: Option<String>) {
     *slot.write().unwrap_or_else(|e| e.into_inner()) = clean;
 }
 
-fn current_outbound_proxy() -> Option<String> {
+pub(crate) fn current_outbound_proxy() -> Option<String> {
     OUTBOUND_PROXY
         .get()
         .and_then(|s| s.read().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+pub(crate) fn build_outbound_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    let wanted = current_outbound_proxy();
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true);
+    builder = match wanted.as_deref() {
+        Some(url) => {
+            let proxy = reqwest::Proxy::all(url)
+                .map_err(|e| {
+                    AppError::invalid(format!("GrokBot 出站代理地址无效（Fail-Closed 阻断）：{e}"))
+                })?
+                .no_proxy(reqwest::NoProxy::from_string(BYPASS_LOCAL));
+            builder.no_proxy().proxy(proxy)
+        }
+        None => builder.no_proxy(),
+    };
+    builder
+        .build()
+        .map_err(|e| AppError::internal(format!("建 HTTP 客户端失败：{e}")))
 }
 
 fn renewal_http_client() -> Result<reqwest::Client> {
@@ -292,11 +315,11 @@ pub async fn renew(renewal_credential: &str) -> Result<Renewed> {
         } else {
             ErrorCode::Upstream
         };
-        return Err(AppError::new(
-            code,
-            format!("续期 HTTP {status}：{}", &text[..text.len().min(160)]),
-        )
-        .with_hint("续期种子失效多半是 pod 重建了；在 Sand 页重新「生成直连凭证」。"));
+        let snippet: String = text.chars().take(160).collect();
+        return Err(
+            AppError::new(code, format!("续期 HTTP {status}：{snippet}"))
+                .with_hint("续期种子失效多半是 pod 重建了；在 Sand 页重新「生成直连凭证」。"),
+        );
     }
     let body: RenewalBody =
         serde_json::from_str(&text).map_err(|_| AppError::upstream("续期响应不是 JSON。"))?;

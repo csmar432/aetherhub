@@ -165,15 +165,13 @@ impl CatpawCredentials {
                 if val.is_empty() {
                     continue;
                 }
-                if x_passport.is_none() && key.eq_ignore_ascii_case("x-passport-token") {
+                if key.eq_ignore_ascii_case("x-passport-token") {
                     x_passport = Some(val.to_string());
-                } else if fallback_passport.is_none() && key.eq_ignore_ascii_case("passport_token")
-                {
+                } else if key.eq_ignore_ascii_case("passport_token") {
                     fallback_passport = Some(val.to_string());
-                } else if uid.is_none()
-                    && (key.eq_ignore_ascii_case("uid")
-                        || key.eq_ignore_ascii_case("userId")
-                        || key.eq_ignore_ascii_case("user_id"))
+                } else if key.eq_ignore_ascii_case("uid")
+                    || key.eq_ignore_ascii_case("userId")
+                    || key.eq_ignore_ascii_case("user_id")
                 {
                     uid = Some(val.to_string());
                 }
@@ -716,7 +714,14 @@ async fn fetch_model_catalog_inner(
             ),
         ));
     }
-    // 立即将响应头中轮换的新令牌与 Cookie 同步到内存 `creds`，保证 Steps 1–4 马上使用新凭证！
+    let v: Value = serde_json::from_str(&text).map_err(|e| {
+        UpstreamError::new(
+            UpstreamKind::Upstream,
+            502,
+            format!("解析 CatPaw 模型目录 JSON 失败：{e}"),
+        )
+    })?;
+    // 确认响应为合法 JSON 且无业务错误后，才将响应头中轮换的新令牌与 Cookie 同步到内存与密文库，防止 HTML 登录页污染凭证！
     update_creds_from_headers(creds, &resp_headers);
     if let (Some(pid), Some(sec)) = (provider_id, secrets) {
         absorb_response_headers(
@@ -726,14 +731,6 @@ async fn fetch_model_catalog_inner(
             &resp_headers,
         );
     }
-
-    let v: Value = serde_json::from_str(&text).map_err(|e| {
-        UpstreamError::new(
-            UpstreamKind::Upstream,
-            502,
-            format!("解析 CatPaw 模型目录 JSON 失败：{e}"),
-        )
-    })?;
     let models = parse_model_catalog_value(&v)
         .map_err(|msg| UpstreamError::new(UpstreamKind::Upstream, 502, msg))?;
 
@@ -1341,6 +1338,23 @@ async fn post_conversation_event(
             ),
         ));
     }
+    let ct_is_html = resp_headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+    let body_trimmed = text.trim();
+    if ct_is_html
+        || (!body_trimmed.is_empty() && serde_json::from_str::<Value>(body_trimmed).is_err())
+    {
+        return Err(UpstreamError::new(
+            UpstreamKind::Upstream,
+            502,
+            format!(
+                "CatPaw「{provider_name}」conversation/event({status}) 返回非 JSON 响应：{}",
+                snippet(&text)
+            ),
+        ));
+    }
     update_creds_from_headers(creds, &resp_headers);
     if let (Some(pid), Some(sec)) = (provider_id, secrets) {
         absorb_response_headers(sec, pid, existing_secret, &resp_headers);
@@ -1434,11 +1448,39 @@ pub async fn execute(
             ),
         ));
     }
+    let round_ct_is_html = round_resp_headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+    let round_trimmed = round_text.trim();
+    let round_json: Value = if round_ct_is_html {
+        return Err(UpstreamError::new(
+            UpstreamKind::Upstream,
+            502,
+            format!(
+                "CatPaw「{}」Step 1 (round) 返回 HTML 页面：{}",
+                target.name,
+                snippet(&round_text)
+            ),
+        ));
+    } else if round_trimmed.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(round_trimmed).map_err(|e| {
+            UpstreamError::new(
+                UpstreamKind::Upstream,
+                502,
+                format!(
+                    "CatPaw「{}」Step 1 (round) 返回非 JSON 响应：{e}",
+                    target.name
+                ),
+            )
+        })?
+    };
     update_creds_from_headers(&mut creds, &round_resp_headers);
     if let (Some(pid), Some(sec)) = (target.provider_id.as_deref(), target.secrets.as_deref()) {
         absorb_response_headers(sec, pid, &target.api_key, &round_resp_headers);
     }
-    let round_json: Value = serde_json::from_str(&round_text).unwrap_or(Value::Null);
     let round_id = extract_json_id(
         &round_json,
         &["/data/roundId", "/data/id", "/roundId", "/id"],
@@ -1749,10 +1791,27 @@ async fn run_turn_sse(
             ),
         ));
     }
-    update_creds_from_headers(creds, resp.headers());
-    if let (Some(pid), Some(sec)) = (target.provider_id.as_deref(), target.secrets.as_deref()) {
-        absorb_response_headers(sec, pid, &target.api_key, resp.headers());
+    let turn_resp_headers = resp.headers().clone();
+    if turn_resp_headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
+    {
+        let body = resp.text().await.unwrap_or_default();
+        if let Some(err) = classify_catpaw_error(&target.name, status, &body) {
+            return Err(err);
+        }
+        return Err(UpstreamError::new(
+            UpstreamKind::Upstream,
+            502,
+            format!(
+                "CatPaw「{}」Step 3 (turn) 返回 HTML 页面而非 SSE 流：{}",
+                target.name,
+                snippet(&body)
+            ),
+        ));
     }
+    let mut absorbed_turn_headers = false;
 
     let mut decoder = SseDecoder::default();
     let mut state = TurnAcc::new(started);
@@ -1821,6 +1880,15 @@ async fn run_turn_sse(
                 }
                 state.finish_reason = Some(FinishReason::Error);
                 break 'stream;
+            }
+            if !absorbed_turn_headers && state.emitted_any {
+                absorbed_turn_headers = true;
+                update_creds_from_headers(creds, &turn_resp_headers);
+                if let (Some(pid), Some(sec)) =
+                    (target.provider_id.as_deref(), target.secrets.as_deref())
+                {
+                    absorb_response_headers(sec, pid, &target.api_key, &turn_resp_headers);
+                }
             }
         }
 
@@ -1981,7 +2049,10 @@ impl TurnAcc {
         let name_trimmed = name.trim();
 
         let existing_pos = if !id_trimmed.is_empty() {
-            self.tool_calls.iter().position(|tc| tc.id == id_trimmed)
+            self.tool_calls
+                .iter()
+                .position(|tc| tc.id == id_trimmed)
+                .or_else(|| index.and_then(|idx| self.tool_index_map.get(&idx).copied()))
         } else if let Some(idx) = index {
             self.tool_index_map.get(&idx).copied()
         } else if name_trimmed.is_empty() {
@@ -2029,8 +2100,8 @@ impl TurnAcc {
             return;
         }
 
-        if name_trimmed.is_empty() && id_trimmed.is_empty() {
-            // 无活跃工具调用且缺少 name/id 的孤立参数片段忽略，避免伪造随机 call_<uuid>
+        if name_trimmed.is_empty() {
+            // 无活跃工具调用且缺少工具名称的孤立参数/ID 片段一律忽略，杜绝产出空 name 的非法工具调用
             return;
         }
         let call_id = if id_trimmed.is_empty() {
@@ -2119,7 +2190,8 @@ fn apply_turn_event(
         {
             let id = delta_obj
                 .get("id")
-                .or_else(|| payload.get("id"))
+                .or_else(|| delta_obj.get("call_id"))
+                .or_else(|| delta_obj.get("tool_call_id"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
@@ -2829,7 +2901,16 @@ mod tests {
             .map(|(_, v)| v.as_str())
             .unwrap();
         assert!(c6_cookie.contains("mt_sess=s2"));
-        assert!(c6_cookie.contains("X-Passport-Token=tok_mid_99"));
+        assert!(c6_cookie
+            .to_ascii_lowercase()
+            .contains("x-passport-token=tok_mid_99"));
+        assert_eq!(
+            c6_cookie
+                .to_ascii_lowercase()
+                .matches("x-passport-token=")
+                .count(),
+            1
+        );
 
         let c6b = CatpawCredentials::parse("Cookie: foo=bar; passport_token=tok_fb_77; uid=u_77")
             .unwrap();
@@ -3922,5 +4003,58 @@ mod tests {
             "JSON error page Set-Cookie must never overwrite valid SQLite cookies"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn catpaw_cookie_last_match_and_tool_call_delta_guards() {
+        // 1. 重复 Cookie 取最后一项（最新值）
+        let parsed = CatpawCredentials::parse(
+            "X-Passport-Token=old_tok; uid=100; X-Passport-Token=new_tok; uid=200",
+        )
+        .unwrap();
+        assert_eq!(parsed.token, "new_tok");
+        assert_eq!(parsed.uid, "200");
+
+        // 2. payload.id（消息/事件 ID）不能冒充 tool_call id，且空 name 工具调用绝不入队
+        let mut acc = TurnAcc::new(Instant::now());
+        let mut noop = |_: Delta| {};
+        apply_turn_event(
+            "cp-1",
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "call_real_1",
+                    "name": "read_file",
+                    "input": {}
+                }
+            }),
+            &mut acc,
+            &mut noop,
+        )
+        .unwrap();
+        apply_turn_event(
+            "cp-1",
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "id": "evt_msg_999",
+                "index": 0,
+                "delta": { "partial_json": "{\"path\":\"a.rs\"}" }
+            }),
+            &mut acc,
+            &mut noop,
+        )
+        .unwrap();
+        assert_eq!(acc.tool_calls.len(), 1);
+        assert_eq!(acc.tool_calls[0].id, "call_real_1");
+        assert_eq!(acc.tool_calls[0].name, "read_file");
+        assert_eq!(acc.tool_calls[0].arguments, "{\"path\":\"a.rs\"}");
+
+        // 无工具名的孤立 id 片段不产出空名工具调用
+        acc.upsert_tool_call(Some(9), "orphan_id".into(), "".into(), "{}".into(), true);
+        assert_eq!(acc.tool_calls.len(), 1);
     }
 }

@@ -186,7 +186,24 @@ impl Default for SmartAssignOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn mask_proxy_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let after_scheme = &url[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let prefix = &url[..scheme_end + 3];
+    let rest = &after_scheme[at_pos + 1..];
+    format!("{prefix}***@{rest}")
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyNode {
     pub id: String,
@@ -209,7 +226,25 @@ pub struct ProxyNode {
     pub quality: Option<ProxyNodeQuality>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for ProxyNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyNode")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &mask_proxy_url(&self.url))
+            .field("region", &self.region)
+            .field("enabled", &self.enabled)
+            .field("note", &self.note)
+            .field("created_at", &self.created_at)
+            .field("source", &self.source)
+            .field("clash_proxy_name", &self.clash_proxy_name)
+            .field("clash_listener_port", &self.clash_listener_port)
+            .field("quality", &self.quality)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyNodeInput {
     #[serde(default)]
@@ -230,6 +265,23 @@ pub struct ProxyNodeInput {
     pub clash_listener_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<ProxyNodeQuality>,
+}
+
+impl std::fmt::Debug for ProxyNodeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyNodeInput")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &mask_proxy_url(&self.url))
+            .field("region", &self.region)
+            .field("enabled", &self.enabled)
+            .field("note", &self.note)
+            .field("source", &self.source)
+            .field("clash_proxy_name", &self.clash_proxy_name)
+            .field("clash_listener_port", &self.clash_listener_port)
+            .field("quality", &self.quality)
+            .finish()
+    }
 }
 
 impl Default for ProxyNodeInput {
@@ -307,16 +359,31 @@ pub fn list_nodes(db: &Db) -> Vec<ProxyNode> {
     settings::get_or::<Vec<ProxyNode>>(db, KEY_NODES, Vec::new())
 }
 
-fn save_nodes(db: &Db, nodes: &[ProxyNode]) -> Result<()> {
-    settings::set(db, KEY_NODES, &nodes)
-}
-
 pub fn list_bindings(db: &Db) -> Vec<AccountProxyBinding> {
     settings::get_or::<Vec<AccountProxyBinding>>(db, KEY_BINDINGS, Vec::new())
 }
 
 fn save_bindings(db: &Db, bindings: &[AccountProxyBinding]) -> Result<()> {
     settings::set(db, KEY_BINDINGS, &bindings)
+}
+
+fn load_nodes_tx(tx: &rusqlite::Transaction<'_>) -> Result<Vec<ProxyNode>> {
+    Ok(settings::get_opt_tx::<Vec<ProxyNode>>(tx, KEY_NODES)?.unwrap_or_default())
+}
+
+fn save_nodes_tx(tx: &rusqlite::Transaction<'_>, nodes: &[ProxyNode]) -> Result<()> {
+    settings::set_tx(tx, KEY_NODES, &nodes)
+}
+
+fn load_bindings_tx(tx: &rusqlite::Transaction<'_>) -> Result<Vec<AccountProxyBinding>> {
+    Ok(settings::get_opt_tx::<Vec<AccountProxyBinding>>(tx, KEY_BINDINGS)?.unwrap_or_default())
+}
+
+fn save_bindings_tx(
+    tx: &rusqlite::Transaction<'_>,
+    bindings: &[AccountProxyBinding],
+) -> Result<()> {
+    settings::set_tx(tx, KEY_BINDINGS, &bindings)
 }
 
 /// 原子替换全部「账号 → 代理节点」绑定记录（供智能分配器落库使用）。
@@ -355,35 +422,53 @@ pub fn upsert_node(db: &Db, input: ProxyNodeInput) -> Result<ProxyNode> {
     let region = clean_opt_string(input.region);
     let note = clean_opt_string(input.note);
     let clash_proxy_name = clean_opt_string(input.clash_proxy_name);
-
-    let mut nodes = list_nodes(db);
     let target_id = clean_opt_string(input.id);
 
-    if let Some(id) = target_id {
-        if let Some(existing) = nodes.iter_mut().find(|n| n.id == id) {
-            existing.name = name;
-            existing.url = url;
-            existing.region = region;
-            existing.enabled = input.enabled;
-            existing.note = note;
-            if input.source.is_some() {
-                existing.source = input.source;
+    db.tx(|tx| {
+        let mut nodes = load_nodes_tx(tx)?;
+        if let Some(id) = target_id {
+            if let Some(existing) = nodes.iter_mut().find(|n| n.id == id) {
+                existing.name = name;
+                existing.url = url;
+                existing.region = region;
+                existing.enabled = input.enabled;
+                existing.note = note;
+                if input.source.is_some() {
+                    existing.source = input.source;
+                }
+                if clash_proxy_name.is_some() {
+                    existing.clash_proxy_name = clash_proxy_name;
+                }
+                if input.clash_listener_port.is_some() {
+                    existing.clash_listener_port = input.clash_listener_port;
+                }
+                if input.quality.is_some() {
+                    existing.quality = input.quality;
+                }
+                let updated = existing.clone();
+                save_nodes_tx(tx, &nodes)?;
+                return Ok(updated);
             }
-            if clash_proxy_name.is_some() {
-                existing.clash_proxy_name = clash_proxy_name;
-            }
-            if input.clash_listener_port.is_some() {
-                existing.clash_listener_port = input.clash_listener_port;
-            }
-            if input.quality.is_some() {
-                existing.quality = input.quality;
-            }
-            let updated = existing.clone();
-            save_nodes(db, &nodes)?;
-            return Ok(updated);
+            let created = ProxyNode {
+                id,
+                name,
+                url,
+                region,
+                enabled: input.enabled,
+                note,
+                created_at: now_iso(),
+                source: input.source,
+                clash_proxy_name,
+                clash_listener_port: input.clash_listener_port,
+                quality: input.quality,
+            };
+            nodes.push(created.clone());
+            save_nodes_tx(tx, &nodes)?;
+            return Ok(created);
         }
+
         let created = ProxyNode {
-            id,
+            id: format!("node_{}", uuid::Uuid::new_v4().simple()),
             name,
             url,
             region,
@@ -396,26 +481,9 @@ pub fn upsert_node(db: &Db, input: ProxyNodeInput) -> Result<ProxyNode> {
             quality: input.quality,
         };
         nodes.push(created.clone());
-        save_nodes(db, &nodes)?;
-        return Ok(created);
-    }
-
-    let created = ProxyNode {
-        id: format!("node_{}", uuid::Uuid::new_v4().simple()),
-        name,
-        url,
-        region,
-        enabled: input.enabled,
-        note,
-        created_at: now_iso(),
-        source: input.source,
-        clash_proxy_name,
-        clash_listener_port: input.clash_listener_port,
-        quality: input.quality,
-    };
-    nodes.push(created.clone());
-    save_nodes(db, &nodes)?;
-    Ok(created)
+        save_nodes_tx(tx, &nodes)?;
+        Ok(created)
+    })
 }
 
 /// 批量导入/更新代理节点：按 `id`、`(source == ClashVerge, clash_proxy_name)` 或规整后的 `url` 去重，
@@ -426,89 +494,92 @@ pub fn upsert_nodes_batch(
     db: &Db,
     inputs: &[ProxyNodeInput],
 ) -> Result<(usize, usize, Vec<ProxyNode>)> {
-    let mut nodes = list_nodes(db);
-    let mut created = 0usize;
-    let mut updated = 0usize;
+    db.tx(|tx| {
+        let mut nodes = load_nodes_tx(tx)?;
+        let mut created = 0usize;
+        let mut updated = 0usize;
 
-    for raw in inputs {
-        let name = raw.name.trim().to_string();
-        let url = raw.url.trim().to_string();
-        if name.is_empty() || url.is_empty() {
-            continue;
-        }
-        let region = clean_opt_string(raw.region.clone());
-        let note = clean_opt_string(raw.note.clone());
-        let clash_proxy_name = clean_opt_string(raw.clash_proxy_name.clone());
-        let target_id = clean_opt_string(raw.id.clone());
-        let norm_url = normalize_url_key(&url);
+        for raw in inputs {
+            let name = raw.name.trim().to_string();
+            let url = raw.url.trim().to_string();
+            if name.is_empty() || url.is_empty() {
+                continue;
+            }
+            let region = clean_opt_string(raw.region.clone());
+            let note = clean_opt_string(raw.note.clone());
+            let clash_proxy_name = clean_opt_string(raw.clash_proxy_name.clone());
+            let target_id = clean_opt_string(raw.id.clone());
+            let norm_url = normalize_url_key(&url);
 
-        let existing_idx = target_id
-            .as_deref()
-            .and_then(|id| nodes.iter().position(|n| n.id == id))
-            .or_else(|| {
-                if raw.source == Some(ProxyNodeSource::ClashVerge) {
-                    if let Some(ref cname) = clash_proxy_name {
-                        return nodes.iter().position(|n| {
-                            n.source == Some(ProxyNodeSource::ClashVerge)
-                                && n.clash_proxy_name.as_deref() == Some(cname.as_str())
-                        });
+            let existing_idx = target_id
+                .as_deref()
+                .and_then(|id| nodes.iter().position(|n| n.id == id))
+                .or_else(|| {
+                    if raw.source == Some(ProxyNodeSource::ClashVerge) {
+                        if let Some(ref cname) = clash_proxy_name {
+                            return nodes.iter().position(|n| {
+                                n.source == Some(ProxyNodeSource::ClashVerge)
+                                    && n.clash_proxy_name.as_deref() == Some(cname.as_str())
+                            });
+                        }
                     }
+                    None
+                })
+                .or_else(|| {
+                    nodes
+                        .iter()
+                        .position(|n| normalize_url_key(&n.url) == norm_url)
+                });
+
+            if let Some(idx) = existing_idx {
+                let existing = &mut nodes[idx];
+                existing.name = name;
+                existing.url = url;
+                if region.is_some() {
+                    existing.region = region;
                 }
-                None
-            })
-            .or_else(|| {
-                nodes
-                    .iter()
-                    .position(|n| normalize_url_key(&n.url) == norm_url)
-            });
-
-        if let Some(idx) = existing_idx {
-            let existing = &mut nodes[idx];
-            existing.name = name;
-            existing.url = url;
-            if region.is_some() {
-                existing.region = region;
+                existing.enabled = raw.enabled;
+                if note.is_some() {
+                    existing.note = note;
+                }
+                if raw.source.is_some() {
+                    existing.source = raw.source;
+                }
+                if clash_proxy_name.is_some() {
+                    existing.clash_proxy_name = clash_proxy_name;
+                }
+                if raw.clash_listener_port.is_some() {
+                    existing.clash_listener_port = raw.clash_listener_port;
+                }
+                if raw.quality.is_some() {
+                    existing.quality = raw.quality.clone();
+                }
+                updated += 1;
+            } else {
+                let id =
+                    target_id.unwrap_or_else(|| format!("node_{}", uuid::Uuid::new_v4().simple()));
+                nodes.push(ProxyNode {
+                    id,
+                    name,
+                    url,
+                    region,
+                    enabled: raw.enabled,
+                    note,
+                    created_at: now_iso(),
+                    source: raw.source,
+                    clash_proxy_name,
+                    clash_listener_port: raw.clash_listener_port,
+                    quality: raw.quality.clone(),
+                });
+                created += 1;
             }
-            existing.enabled = raw.enabled;
-            if note.is_some() {
-                existing.note = note;
-            }
-            if raw.source.is_some() {
-                existing.source = raw.source;
-            }
-            if clash_proxy_name.is_some() {
-                existing.clash_proxy_name = clash_proxy_name;
-            }
-            if raw.clash_listener_port.is_some() {
-                existing.clash_listener_port = raw.clash_listener_port;
-            }
-            if raw.quality.is_some() {
-                existing.quality = raw.quality.clone();
-            }
-            updated += 1;
-        } else {
-            let id = target_id.unwrap_or_else(|| format!("node_{}", uuid::Uuid::new_v4().simple()));
-            nodes.push(ProxyNode {
-                id,
-                name,
-                url,
-                region,
-                enabled: raw.enabled,
-                note,
-                created_at: now_iso(),
-                source: raw.source,
-                clash_proxy_name,
-                clash_listener_port: raw.clash_listener_port,
-                quality: raw.quality.clone(),
-            });
-            created += 1;
         }
-    }
 
-    if created > 0 || updated > 0 {
-        save_nodes(db, &nodes)?;
-    }
-    Ok((created, updated, nodes))
+        if created > 0 || updated > 0 {
+            save_nodes_tx(tx, &nodes)?;
+        }
+        Ok((created, updated, nodes))
+    })
 }
 
 /// 批量写回节点体检质量评分；若节点未设置地区且体检返回了国家代码，顺手补齐 `region`。
@@ -516,30 +587,32 @@ pub fn update_node_qualities(db: &Db, updates: &[(String, ProxyNodeQuality)]) ->
     if updates.is_empty() {
         return Ok(0);
     }
-    let mut nodes = list_nodes(db);
-    let mut count = 0usize;
-    for (node_id, quality) in updates {
-        let id = node_id.trim();
-        if id.is_empty() {
-            continue;
-        }
-        if let Some(node) = nodes.iter_mut().find(|n| n.id == id) {
-            if node.region.is_none() {
-                if let Some(ref c) = quality.country {
-                    let trimmed = c.trim();
-                    if !trimmed.is_empty() {
-                        node.region = Some(trimmed.to_ascii_uppercase());
+    db.tx(|tx| {
+        let mut nodes = load_nodes_tx(tx)?;
+        let mut count = 0usize;
+        for (node_id, quality) in updates {
+            let id = node_id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            if let Some(node) = nodes.iter_mut().find(|n| n.id == id) {
+                if node.region.is_none() {
+                    if let Some(ref c) = quality.country {
+                        let trimmed = c.trim();
+                        if !trimmed.is_empty() {
+                            node.region = Some(trimmed.to_ascii_uppercase());
+                        }
                     }
                 }
+                node.quality = Some(quality.clone());
+                count += 1;
             }
-            node.quality = Some(quality.clone());
-            count += 1;
         }
-    }
-    if count > 0 {
-        save_nodes(db, &nodes)?;
-    }
-    Ok(count)
+        if count > 0 {
+            save_nodes_tx(tx, &nodes)?;
+        }
+        Ok(count)
+    })
 }
 
 /// 删除代理节点，同时清理指向它的账号绑定。
@@ -548,21 +621,23 @@ pub fn delete_node(db: &Db, node_id: &str) -> Result<bool> {
     if id.is_empty() {
         return Ok(false);
     }
-    let mut nodes = list_nodes(db);
-    let before = nodes.len();
-    nodes.retain(|n| n.id != id);
-    if nodes.len() == before {
-        return Ok(false);
-    }
-    save_nodes(db, &nodes)?;
+    db.tx(|tx| {
+        let mut nodes = load_nodes_tx(tx)?;
+        let before = nodes.len();
+        nodes.retain(|n| n.id != id);
+        if nodes.len() == before {
+            return Ok(false);
+        }
+        save_nodes_tx(tx, &nodes)?;
 
-    let mut bindings = list_bindings(db);
-    let b_before = bindings.len();
-    bindings.retain(|b| b.node_id != id);
-    if bindings.len() != b_before {
-        save_bindings(db, &bindings)?;
-    }
-    Ok(true)
+        let mut bindings = load_bindings_tx(tx)?;
+        let b_before = bindings.len();
+        bindings.retain(|b| b.node_id != id);
+        if bindings.len() != b_before {
+            save_bindings_tx(tx, &bindings)?;
+        }
+        Ok(true)
+    })
 }
 
 /// 绑定或解绑单个账号的代理节点。`node_id` 为 `None` 或空串表示解绑（回退全局代理）。
@@ -579,26 +654,28 @@ pub fn bind_account(
     }
 
     let target = node_id.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(nid) = target {
-        let nodes = list_nodes(db);
-        if !nodes.iter().any(|n| n.id == nid) {
-            return Err(AppError::invalid(format!("代理节点不存在：{nid}")));
+    db.tx(|tx| {
+        if let Some(nid) = target {
+            let nodes = load_nodes_tx(tx)?;
+            if !nodes.iter().any(|n| n.id == nid) {
+                return Err(AppError::invalid(format!("代理节点不存在：{nid}")));
+            }
         }
-    }
 
-    let mut bindings = list_bindings(db);
-    bindings.retain(|b| !(b.platform == plat && b.account_id == acct));
-    if let Some(nid) = target {
-        bindings.push(AccountProxyBinding {
-            platform: plat,
-            account_id: acct,
-            node_id: nid.to_string(),
-            allocation_mode: BindingAllocationMode::Manual,
-            priority_score: None,
-        });
-    }
-    save_bindings(db, &bindings)?;
-    Ok(bindings)
+        let mut bindings = load_bindings_tx(tx)?;
+        bindings.retain(|b| !(b.platform == plat && b.account_id == acct));
+        if let Some(nid) = target {
+            bindings.push(AccountProxyBinding {
+                platform: plat,
+                account_id: acct,
+                node_id: nid.to_string(),
+                allocation_mode: BindingAllocationMode::Manual,
+                priority_score: None,
+            });
+        }
+        save_bindings_tx(tx, &bindings)?;
+        Ok(bindings)
+    })
 }
 
 /// 按最小负载优先将一批账号均衡分配到当前启用中的代理节点。
@@ -612,109 +689,115 @@ pub fn auto_assign_accounts(
     if plat.is_empty() {
         return Err(AppError::invalid("平台标识不能为空。"));
     }
-    let mut enabled_nodes: Vec<ProxyNode> =
-        list_nodes(db).into_iter().filter(|n| n.enabled).collect();
-    if mode == AutoAssignMode::SmartExclusive {
-        enabled_nodes.retain(|n| n.quality.as_ref().map(|q| q.grade) != Some(NodeQualityGrade::F));
-        enabled_nodes.sort_by(|a, b| {
-            let ga = a.quality.as_ref().map(|q| q.grade.rank()).unwrap_or(3);
-            let gb = b.quality.as_ref().map(|q| q.grade.rank()).unwrap_or(3);
-            let sa = a.quality.as_ref().map(|q| q.score).unwrap_or(55);
-            let sb = b.quality.as_ref().map(|q| q.score).unwrap_or(55);
-            let la = a.quality.as_ref().and_then(|q| q.latency_ms).unwrap_or(500);
-            let lb = b.quality.as_ref().and_then(|q| q.latency_ms).unwrap_or(500);
-            gb.cmp(&ga)
-                .then_with(|| sb.cmp(&sa))
-                .then_with(|| la.cmp(&lb))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    }
-    if enabled_nodes.is_empty() {
-        return Err(AppError::invalid(
-            "没有已启用的代理节点，请先在节点池中添加并启用至少一个节点。",
-        ));
-    }
-    let enabled_ids: BTreeSet<&str> = enabled_nodes.iter().map(|n| n.id.as_str()).collect();
-
-    // 去重并保序
-    let mut unique_accounts: Vec<String> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for id in account_ids {
-        let trimmed = id.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-            unique_accounts.push(trimmed.to_string());
+    db.tx(|tx| {
+        let mut enabled_nodes: Vec<ProxyNode> = load_nodes_tx(tx)?
+            .into_iter()
+            .filter(|n| n.enabled)
+            .collect();
+        if mode == AutoAssignMode::SmartExclusive {
+            enabled_nodes
+                .retain(|n| n.quality.as_ref().map(|q| q.grade) != Some(NodeQualityGrade::F));
+            enabled_nodes.sort_by(|a, b| {
+                let ga = a.quality.as_ref().map(|q| q.grade.rank()).unwrap_or(3);
+                let gb = b.quality.as_ref().map(|q| q.grade.rank()).unwrap_or(3);
+                let sa = a.quality.as_ref().map(|q| q.score).unwrap_or(55);
+                let sb = b.quality.as_ref().map(|q| q.score).unwrap_or(55);
+                let la = a.quality.as_ref().and_then(|q| q.latency_ms).unwrap_or(500);
+                let lb = b.quality.as_ref().and_then(|q| q.latency_ms).unwrap_or(500);
+                gb.cmp(&ga)
+                    .then_with(|| sb.cmp(&sa))
+                    .then_with(|| la.cmp(&lb))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
         }
-    }
-
-    let mut bindings = list_bindings(db);
-    if matches!(
-        mode,
-        AutoAssignMode::RebalanceAll | AutoAssignMode::SmartExclusive
-    ) {
-        let target_set: BTreeSet<&str> = unique_accounts.iter().map(String::as_str).collect();
-        bindings.retain(|b| !(b.platform == plat && target_set.contains(b.account_id.as_str())));
-    } else {
-        // 清理指向已删除/已停用节点的旧绑定，让这些账号被重新分配。
-        bindings.retain(|b| !(b.platform == plat && !enabled_ids.contains(b.node_id.as_str())));
-    }
-
-    // 统计各启用节点的当前负载（含其它平台已绑定的账号，保证全局均衡）
-    let mut loads: BTreeMap<String, usize> = enabled_nodes
-        .iter()
-        .map(|n| (n.id.clone(), 0usize))
-        .collect();
-    for b in &bindings {
-        if let Some(count) = loads.get_mut(&b.node_id) {
-            *count += 1;
+        if enabled_nodes.is_empty() {
+            return Err(AppError::invalid(
+                "没有已启用的代理节点，请先在节点池中添加并启用至少一个节点。",
+            ));
         }
-    }
+        let enabled_ids: BTreeSet<&str> = enabled_nodes.iter().map(|n| n.id.as_str()).collect();
 
-    let mut assigned = 0usize;
-    let mut exclusive_assigned = 0usize;
-    let mut shared_overflow_assigned = 0usize;
-    for acct in &unique_accounts {
-        let already_bound = bindings
-            .iter()
-            .any(|b| b.platform == plat && b.account_id == *acct);
-        if already_bound {
-            continue;
+        // 去重并保序
+        let mut unique_accounts: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for id in account_ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique_accounts.push(trimmed.to_string());
+            }
         }
-        // 挑负载最小的启用节点（负载相同时按节点列表顺序稳定选择）
-        let best_node_id = enabled_nodes
-            .iter()
-            .min_by_key(|n| loads.get(&n.id).copied().unwrap_or(0))
-            .map(|n| n.id.clone())
-            .expect("enabled_nodes is non-empty");
-        let prev_load = loads.get(&best_node_id).copied().unwrap_or(0);
-        *loads.entry(best_node_id.clone()).or_insert(0) += 1;
-        let allocation_mode = if prev_load == 0 {
-            exclusive_assigned += 1;
-            BindingAllocationMode::Exclusive
+
+        let mut bindings = load_bindings_tx(tx)?;
+        if matches!(
+            mode,
+            AutoAssignMode::RebalanceAll | AutoAssignMode::SmartExclusive
+        ) {
+            let target_set: BTreeSet<&str> = unique_accounts.iter().map(String::as_str).collect();
+            bindings
+                .retain(|b| !(b.platform == plat && target_set.contains(b.account_id.as_str())));
         } else {
-            shared_overflow_assigned += 1;
-            BindingAllocationMode::SharedOverflow
-        };
-        bindings.push(AccountProxyBinding {
-            platform: plat.clone(),
-            account_id: acct.clone(),
-            node_id: best_node_id,
-            allocation_mode,
-            priority_score: None,
-        });
-        assigned += 1;
-    }
+            // 清理指向已删除/已停用节点的旧绑定，让这些账号被重新分配。
+            bindings.retain(|b| !(b.platform == plat && !enabled_ids.contains(b.node_id.as_str())));
+        }
 
-    save_bindings(db, &bindings)?;
-    Ok(AutoAssignOutcome {
-        platform: plat,
-        assigned,
-        total_accounts: unique_accounts.len(),
-        enabled_nodes: enabled_nodes.len(),
-        bindings,
-        exclusive_assigned,
-        shared_overflow_assigned,
-        unassigned_due_to_cap: 0,
-        warnings: Vec::new(),
+        // 统计各启用节点的当前负载（含其它平台已绑定的账号，保证全局均衡）
+        let mut loads: BTreeMap<String, usize> = enabled_nodes
+            .iter()
+            .map(|n| (n.id.clone(), 0usize))
+            .collect();
+        for b in &bindings {
+            if let Some(count) = loads.get_mut(&b.node_id) {
+                *count += 1;
+            }
+        }
+
+        let mut assigned = 0usize;
+        let mut exclusive_assigned = 0usize;
+        let mut shared_overflow_assigned = 0usize;
+        for acct in &unique_accounts {
+            let already_bound = bindings
+                .iter()
+                .any(|b| b.platform == plat && b.account_id == *acct);
+            if already_bound {
+                continue;
+            }
+            // 挑负载最小的启用节点（负载相同时按节点列表顺序稳定选择）
+            let best_node_id = enabled_nodes
+                .iter()
+                .min_by_key(|n| loads.get(&n.id).copied().unwrap_or(0))
+                .map(|n| n.id.clone())
+                .expect("enabled_nodes is non-empty");
+            let prev_load = loads.get(&best_node_id).copied().unwrap_or(0);
+            *loads.entry(best_node_id.clone()).or_insert(0) += 1;
+            let allocation_mode = if prev_load == 0 {
+                exclusive_assigned += 1;
+                BindingAllocationMode::Exclusive
+            } else {
+                shared_overflow_assigned += 1;
+                BindingAllocationMode::SharedOverflow
+            };
+            bindings.push(AccountProxyBinding {
+                platform: plat.clone(),
+                account_id: acct.clone(),
+                node_id: best_node_id,
+                allocation_mode,
+                priority_score: None,
+            });
+            assigned += 1;
+        }
+
+        save_bindings_tx(tx, &bindings)?;
+        Ok(AutoAssignOutcome {
+            platform: plat,
+            assigned,
+            total_accounts: unique_accounts.len(),
+            enabled_nodes: enabled_nodes.len(),
+            bindings,
+            exclusive_assigned,
+            shared_overflow_assigned,
+            unassigned_due_to_cap: 0,
+            warnings: Vec::new(),
+        })
     })
 }
 
@@ -777,11 +860,19 @@ pub fn resolve_node_url(db: &Db, node_id: &str) -> Result<Option<String>> {
 }
 
 /// 检查网关是否开启了「强代理隔离（Fail-Closed）」模式。
+/// 读取失败或策略 JSON 损坏时按 Fail-Closed 返回 `true`，绝不静默降级直连。
 pub fn strict_isolation_enabled(db: &Db) -> bool {
-    let v = settings::get_or::<serde_json::Value>(db, KEY_ROUTING_POLICY, serde_json::Value::Null);
-    v.get("strictProxyIsolation")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false)
+    match settings::get_opt::<serde_json::Value>(db, KEY_ROUTING_POLICY) {
+        Ok(Some(v)) => v
+            .get("strictProxyIsolation")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
+        Ok(None) => false,
+        Err(err) => {
+            tracing::error!(%err, "读取路由策略失败，强代理隔离按 Fail-Closed 视为开启");
+            true
+        }
+    }
 }
 
 /// 解析某个账号应走的出站代理：

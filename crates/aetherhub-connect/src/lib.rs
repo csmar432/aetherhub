@@ -357,6 +357,7 @@ pub fn apply(layout: &Layout, tool: Tool, target: &Target) -> Result<Applied> {
         planned.push((path, existing, merged));
     }
 
+    let manifest_at = aetherhub_core::now_iso();
     for (path, existing, merged) in planned {
         let backup = if first_time && !strip_only(tool, &path) {
             fsx::backup(&path, &layout.backup_dir(tool))?
@@ -371,17 +372,16 @@ pub fn apply(layout: &Layout, tool: Tool, target: &Target) -> Result<Applied> {
         };
         manifest_files.push(file.clone());
         written.push(file);
-    }
-
-    if first_time {
-        write_manifest(
-            layout,
-            tool,
-            &Manifest {
-                at: aetherhub_core::now_iso(),
-                files: manifest_files,
-            },
-        )?;
+        if first_time {
+            write_manifest(
+                layout,
+                tool,
+                &Manifest {
+                    at: manifest_at.clone(),
+                    files: manifest_files.clone(),
+                },
+            )?;
+        }
     }
     Ok(Applied { files: written })
 }

@@ -1697,18 +1697,21 @@ impl MeshService {
                 cfg.role = MeshRole::Provider;
             } else {
                 cfg.role = MeshRole::Disabled;
-                self.stop_signal.store(true, Ordering::SeqCst);
-                self.tunnel_client.stop();
-                let mut handle_guard = self.tunnel_handle.write().await;
-                if let Some(h) = handle_guard.take() {
-                    h.abort();
-                }
-                self.pairing.lock().await.clear();
             }
             self.notify_save(&mut cfg);
         }
         if enabled {
             self.start_tunnel_worker().await;
+        } else {
+            self.stop_signal.store(true, Ordering::SeqCst);
+            self.tunnel_client.stop();
+            let mut handle_guard = self.tunnel_handle.write().await;
+            if let Some(h) = handle_guard.take() {
+                h.abort();
+            }
+            drop(handle_guard);
+            self.tunnel_client.reset();
+            self.pairing.lock().await.clear();
         }
     }
 
