@@ -728,7 +728,28 @@ export type GatewayChannelId = string;
  * 能建通道的平台。与 Rust `platform::PLATFORMS` 对齐；也是账号页签的平台 id。
  * `provider` 是用户自己的 API Key 供应商——它的「号」是一家家供应商。
  */
-export type ChannelPlatform = "chatgpt" | "kiro" | "zcode" | "qoder" | "claude" | "antigravity" | "provider";
+export type ChannelPlatform =
+  | "chatgpt"
+  | "kiro"
+  | "zcode"
+  | "qoder"
+  | "claude"
+  | "antigravity"
+  | "grokbot"
+  | "copilot"
+  | "provider"
+  | "amazon-quick"
+  | "trae"
+  | "loomy"
+  | "quwork"
+  | "raccoon"
+  | "codearts"
+  | "kimicode"
+  | "catpaw"
+  | "workbuddy"
+  | "doubao"
+  | "qwen-code"
+  | "iflow";
 
 /** 用户挑进一条通道的号。`id` 是平台账号表里的主键（供应商是供应商 id），`label` 是加进来时的显示名。 */
 export interface ChannelMember {
@@ -1390,7 +1411,7 @@ export interface EnvConflict {
 }
 
 export interface ClientState {
-  tool: "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh";
+  tool: "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "gemini" | "qwencode";
   /** 主配置文件（Claude 的 settings.json / Codex 的 config.toml / Pi 的 models.json / dsh 的 cordis.patch.yml）。 */
   path: string;
   exists: boolean;
@@ -1458,7 +1479,9 @@ export type ApiFormat =
   | "kimicode"
   | "trae"
   | "catpaw"
-  | "amazon_quick";
+  | "amazon_quick"
+  | "qwen_code"
+  | "iflow";
 export type AuthField = "auth_token" | "api_key";
 
 /** 一家 API Key 供应商——网关 `provider/` 通道里的一个「号」。与 Rust `key_providers::KeyProvider` 对齐。 */
@@ -2281,10 +2304,31 @@ export interface LocalClientImportOutcome {
   message: string;
 }
 
-/* ── 内置隔离 WebView 登录与 Kimi Code 原生设备授权 ─────────────────────────── */
+/* ── 内置隔离 WebView 登录与 Kimi Code / Qwen Code 原生设备授权 ──────────────── */
+
+export type WebviewLoginPlatform =
+  | "cursor"
+  | "chatgpt"
+  | "kiro"
+  | "zcode"
+  | "qoder"
+  | "claude"
+  | "antigravity"
+  | "amazon-quick"
+  | "trae"
+  | "loomy"
+  | "quwork"
+  | "raccoon"
+  | "codearts"
+  | "kimicode"
+  | "catpaw"
+  | "workbuddy"
+  | "doubao"
+  | "qwen-code"
+  | "iflow";
 
 export interface WebviewLoginStartRequest {
-  platform: string;
+  platform: WebviewLoginPlatform | (string & {});
   accountName?: string | null;
   realm?: string | null;
   clientSurface?: string | null;
@@ -2402,6 +2446,24 @@ export interface KimiCodeDeviceStart {
 }
 
 export interface KimiCodeDevicePoll {
+  status: "pending" | "completed" | "expired" | "error" | string;
+  message: string;
+  interval?: number | null;
+  providerId?: string | null;
+  name?: string | null;
+  provider?: KeyProvider | null;
+}
+
+export interface QwenCodeDeviceStart {
+  sessionId: string;
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export interface QwenCodeDevicePoll {
   status: "pending" | "completed" | "expired" | "error" | string;
   message: string;
   interval?: number | null;

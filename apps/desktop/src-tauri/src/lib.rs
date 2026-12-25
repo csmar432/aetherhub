@@ -625,6 +625,9 @@ pub fn run() {
             commands::webview_login::kimicode_oauth_start,
             commands::webview_login::kimicode_oauth_poll,
             commands::webview_login::kimicode_oauth_cancel,
+            commands::webview_login::qwencode_oauth_start,
+            commands::webview_login::qwencode_oauth_poll,
+            commands::webview_login::qwencode_oauth_cancel,
             // 订阅通道的账号（ChatGPT / Kiro）：号在各自的表，接力队在网关里按通道分
             commands::chatgpt::chatgpt_list,
             commands::chatgpt::chatgpt_models,

@@ -1,5 +1,5 @@
 //! `aetherhub-connect` —— 一键接入：把客户端（Claude Code / Codex / OpenCode / Grok CLI / Pi /
-//! DeepSeek Harness）的配置文件直接改到中转 API 上。
+//! DeepSeek Harness / Gemini CLI / Qwen Code）的配置文件直接改到中转 API 上。
 //!
 //! 接入页原来只给「复制」：用户抄一段 JSON / TOML 回自己的配置文件里。桌面应用明明就在这台
 //! 机器上、拿得到那些文件，让人手抄是把最容易错的一步留给了人。这个 crate 替他改：
@@ -18,9 +18,11 @@ mod codex;
 mod dsh;
 pub mod env;
 mod fsx;
+mod gemini;
 mod grok;
 mod opencode;
 mod pi;
+mod qwencode;
 mod yamlx;
 
 pub use claude::{ensure_onboarded as ensure_claude_onboarded, ClaudeModels, ClaudeSlot};
@@ -54,6 +56,10 @@ pub enum Tool {
     Pi,
     /// `~/.dsh/profiles/web/cordis.patch.yml` + `~/.dsh/.credentials.yaml`
     Dsh,
+    /// `~/.gemini/settings.json` + `~/.gemini/.env`
+    Gemini,
+    /// `~/.qwen/settings.json` + `~/.qwen/.env`（绝不碰 `oauth_creds.json`）
+    QwenCode,
 }
 
 impl Tool {
@@ -65,6 +71,8 @@ impl Tool {
             Tool::Grok => "grok",
             Tool::Pi => "pi",
             Tool::Dsh => "dsh",
+            Tool::Gemini => "gemini",
+            Tool::QwenCode => "qwencode",
         }
     }
 
@@ -76,6 +84,8 @@ impl Tool {
             Tool::Grok => "Grok CLI",
             Tool::Pi => "Pi",
             Tool::Dsh => "DeepSeek Harness",
+            Tool::Gemini => "Gemini CLI",
+            Tool::QwenCode => "Qwen Code",
         }
     }
 
@@ -88,6 +98,8 @@ impl Tool {
             "grok" => Some(Tool::Grok),
             "pi" => Some(Tool::Pi),
             "dsh" => Some(Tool::Dsh),
+            "gemini" => Some(Tool::Gemini),
+            "qwencode" => Some(Tool::QwenCode),
             _ => None,
         }
     }
@@ -211,6 +223,14 @@ impl Layout {
                     home.join(".credentials.yaml"),
                 ]
             }
+            Tool::Gemini => {
+                let dir = self.home.join(".gemini");
+                vec![dir.join("settings.json"), dir.join(".env")]
+            }
+            Tool::QwenCode => {
+                let dir = self.home.join(".qwen");
+                vec![dir.join("settings.json"), dir.join(".env")]
+            }
         }
     }
 
@@ -318,6 +338,8 @@ pub fn inspect(layout: &Layout, tool: Tool) -> Result<Inspection> {
         Tool::Grok => grok::inspect(text.as_deref()),
         Tool::Pi => pi::inspect(text.as_deref(), second().as_deref()),
         Tool::Dsh => dsh::inspect(text.as_deref(), second().as_deref()),
+        Tool::Gemini => gemini::inspect(text.as_deref(), second().as_deref()),
+        Tool::QwenCode => qwencode::inspect(text.as_deref(), second().as_deref()),
     };
     let manifest = read_manifest(layout, tool);
     Ok(Inspection {
@@ -353,6 +375,10 @@ pub fn apply(layout: &Layout, tool: Tool, target: &Target) -> Result<Applied> {
                 dsh::merge_credentials(existing.as_deref(), target)?
             }
             (Tool::Dsh, _) => dsh::merge_patch(existing.as_deref(), target)?,
+            (Tool::Gemini, Some(".env")) => gemini::merge_env(existing.as_deref(), target)?,
+            (Tool::Gemini, _) => gemini::merge_settings(existing.as_deref(), target)?,
+            (Tool::QwenCode, Some(".env")) => qwencode::merge_env(existing.as_deref(), target)?,
+            (Tool::QwenCode, _) => qwencode::merge_settings(existing.as_deref(), target)?,
         };
         planned.push((path, existing, merged));
     }
@@ -460,6 +486,10 @@ fn strip_file(tool: Tool, path: &Path, out: &mut Reverted) -> Result<()> {
         (Tool::Pi, _) => pi::strip_models(&existing)?,
         (Tool::Dsh, Some(".credentials.yaml")) => dsh::strip_credentials(&existing)?,
         (Tool::Dsh, _) => dsh::strip_patch(&existing)?,
+        (Tool::Gemini, Some(".env")) => gemini::strip_env(&existing)?,
+        (Tool::Gemini, _) => gemini::strip_settings(&existing)?,
+        (Tool::QwenCode, Some(".env")) => qwencode::strip_env(&existing)?,
+        (Tool::QwenCode, _) => qwencode::strip_settings(&existing)?,
     };
     match stripped {
         Some(text) if text == existing => {}
@@ -641,5 +671,57 @@ mod tests {
             let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{}", f.display());
         }
+    }
+
+    #[test]
+    fn gemini_and_qwencode_connect_lifecycle_and_env_checks() {
+        assert_eq!(Tool::parse("gemini"), Some(Tool::Gemini));
+        assert_eq!(Tool::parse("qwencode"), Some(Tool::QwenCode));
+        assert_eq!(Tool::Gemini.id(), "gemini");
+        assert_eq!(Tool::QwenCode.id(), "qwencode");
+
+        let (_d, l) = layout();
+        let gemini_target = Target::simple(
+            "http://127.0.0.1:8787/client/gemini/v1",
+            "sk_test_1",
+            "gemini-2.5-pro",
+        );
+        let applied_g = apply(&l, Tool::Gemini, &gemini_target).unwrap();
+        assert_eq!(applied_g.files.len(), 2);
+        let insp_g = inspect(&l, Tool::Gemini).unwrap();
+        assert_eq!(
+            insp_g.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/gemini")
+        );
+        assert_eq!(insp_g.api_key.as_deref(), Some("sk_test_1"));
+        assert_eq!(insp_g.model.as_deref(), Some("gemini-2.5-pro"));
+        let rev_g = revert(&l, Tool::Gemini).unwrap();
+        assert_eq!(rev_g.removed.len(), 2);
+
+        let qwen_dir = l.home.join(".qwen");
+        std::fs::create_dir_all(&qwen_dir).unwrap();
+        let oauth_path = qwen_dir.join("oauth_creds.json");
+        let oauth_raw =
+            r#"{"access_token":"tok_test_1","refresh_token":"rt-qwen-0123456789abcdef"}"#;
+        std::fs::write(&oauth_path, oauth_raw).unwrap();
+
+        let qwen_target = Target::simple(
+            "http://127.0.0.1:8787/client/qwencode",
+            "sk_test_2",
+            "qwen3-coder-plus",
+        );
+        let applied_q = apply(&l, Tool::QwenCode, &qwen_target).unwrap();
+        assert_eq!(applied_q.files.len(), 2);
+        assert_eq!(std::fs::read_to_string(&oauth_path).unwrap(), oauth_raw);
+        let insp_q = inspect(&l, Tool::QwenCode).unwrap();
+        assert_eq!(
+            insp_q.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/qwencode/v1")
+        );
+        assert_eq!(insp_q.api_key.as_deref(), Some("sk_test_2"));
+        assert_eq!(insp_q.model.as_deref(), Some("qwen3-coder-plus"));
+        let rev_q = revert(&l, Tool::QwenCode).unwrap();
+        assert_eq!(rev_q.removed.len(), 2);
+        assert_eq!(std::fs::read_to_string(&oauth_path).unwrap(), oauth_raw);
     }
 }

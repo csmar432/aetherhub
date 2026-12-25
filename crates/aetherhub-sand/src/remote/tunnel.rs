@@ -268,9 +268,17 @@ impl Tunnel {
         let stdout = child.stdout.take().expect("已经 piped");
         let stderr = child.stderr.take().expect("已经 piped");
 
-        // stderr 单独收：ssh 的失败原因都在那儿。
+        // stderr 单独收：ssh 的失败原因都在那儿；Drop 守卫确保上层 future 被取消时不泄漏后台任务。
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
         let ssh_error: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
-        let stderr_task = tokio::spawn({
+        let mut stderr_task = AbortOnDrop(Some(tokio::spawn({
             let slot = Arc::clone(&ssh_error);
             async move {
                 let mut lines = BufReader::new(stderr).lines();
@@ -280,7 +288,7 @@ impl Tunnel {
                     }
                 }
             }
-        });
+        })));
 
         let mut reader = BufReader::new(stdout);
         let outcome = match self.handshake(&mut reader).await {
@@ -291,7 +299,7 @@ impl Tunnel {
                 });
                 // 活着的连接数由各路任务自己加减；这里每秒抄一次进状态，界面读得到。
                 let live = Arc::new(AtomicU32::new(0));
-                let mirror = tokio::spawn({
+                let _mirror = AbortOnDrop(Some(tokio::spawn({
                     let me = Arc::clone(self);
                     let live = Arc::clone(&live);
                     async move {
@@ -306,17 +314,17 @@ impl Tunnel {
                             });
                         }
                     }
-                });
-                let reason = pump_frames(reader, stdin, spec.local_port, live).await;
-                mirror.abort();
-                reason
+                })));
+                pump_frames(reader, stdin, spec.local_port, live).await
             }
             Err(msg) => Some(msg),
         };
 
         let _ = child.kill().await;
         let _ = child.wait().await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), stderr_task).await;
+        if let Some(task) = stderr_task.0.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
 
         // 中继自己说的原因（ERROR 行）比 ssh 的 stderr 更具体，优先；两个都没有就看 ssh 说了什么。
         let from_ssh = ssh_error.lock().expect("stderr slot").take();

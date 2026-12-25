@@ -31,6 +31,8 @@ import {
   dshCredentialsYaml,
   dshPatchYaml,
   endpointOf,
+  geminiEnv,
+  geminiSettingsJson,
   grokToml,
   KEY_PLACEHOLDER,
   LANG_LABEL,
@@ -39,6 +41,8 @@ import {
   piSettingsJson,
   PROTOCOL_INFO,
   protocolBase,
+  qwencodeEnv,
+  qwencodeSettingsJson,
   sdkSnippet,
   shellLabel,
   type Endpoint,
@@ -84,6 +88,8 @@ const CLIENTS: Record<ClientId, ClientMeta> = {
   grok: { id: "grok", label: "Grok CLI", dialect: "Responses", file: ".grok/config.toml", vendor: "xai", glyph: "G" },
   pi: { id: "pi", label: "Pi", dialect: "OpenAI", file: ".pi/agent/models.json", glyph: "π" },
   dsh: { id: "dsh", label: "DeepSeek Harness", dialect: "OpenAI", file: ".dsh/profiles/web/cordis.patch.yml", glyph: "D" },
+  gemini: { id: "gemini", label: "Gemini CLI", dialect: "Gemini v1beta", file: ".gemini/settings.json", vendor: "google", glyph: "✦" },
+  qwencode: { id: "qwencode", label: "Qwen Code", dialect: "OpenAI", file: ".qwen/settings.json", vendor: "qwen-code", glyph: "Q" },
 };
 
 /**
@@ -106,6 +112,8 @@ const PREFERRED: Record<ClientId, string[]> = {
   grok: ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4-fast"],
   pi: ["claude-sonnet-5", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "gemini-4-argon", "grok-4.7"],
   dsh: ["deepseek-v4-pro", "deepseek-v4-flash", "claude-sonnet-5", "gpt-6.2-sol", "gpt-6.1-sol", "gemini-4-argon"],
+  gemini: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-3.8-flash", "gemini-4-argon"],
+  qwencode: ["qwen3-coder-plus", "qwen3.8-coder-plus", "qwen3.8-max", "qwen3.8-flash", "coder-model"],
 };
 
 /**
@@ -115,6 +123,7 @@ const PREFERRED: Record<ClientId, string[]> = {
 const HOME_PLATFORM: Partial<Record<ClientId, string>> = {
   cursor: "cursor",
   codex: "chatgpt",
+  qwencode: "qwen-code",
 };
 
 function pickDefault(client: ClientId, ids: string[], channels?: LocalChannel[]): string {
@@ -274,7 +283,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
     await Promise.all([relay.reload(), loadStates()]);
   }, [relay, loadStates]);
 
-  const byTool = useMemo(() => new Map((states ?? []).map((s) => [s.tool as ClientId, s])), [states]);
+  const byTool = useMemo(() => new Map((states ?? []).map((s) => [s.tool, s])), [states]);
   const channels = useMemo(
     () => localChannels(relay.gateway, relay.local, peers),
     [relay.gateway, relay.local, peers],
@@ -381,7 +390,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
             <ClientTab
               label="其他客户端 / SDK"
               glyph={<span className="mono">{"{}"}</span>}
-              hint="Cline、cURL、OpenAI / Anthropic SDK"
+              hint="Cline、cURL、OpenAI / Anthropic / Gemini v1beta SDK"
               active={pane === "other"}
               onPick={() => choose("other")}
             />
@@ -673,6 +682,7 @@ function ClientPanel({
       }
       return;
     }
+    if (saved?.model) return;
     const ids = channelModels(local, channels, channel);
     if (ids.length) setDraft((d) => ({ ...d, model: pickDefault(client, ids, channels) }));
   }, [local, channels, channel, client, draft.model, saved, preset, gateway]);
@@ -985,7 +995,7 @@ function ClientPanel({
 
             {state?.env.length ? <EnvWarnings env={state.env} /> : null}
 
-            <ConfigLiveBlock meta={meta} gateway={gateway} route={routeToSave()} />
+            <ConfigLiveBlock meta={meta} gateway={gateway} route={routeToSave()} channels={channels} />
           </div>
         </div>
       </div>
@@ -1073,13 +1083,31 @@ function envRank(name: string): number {
     name === "OPENCODE_CONFIG_DIR" ||
     name === "GROK_HOME" ||
     name === "PI_CODING_AGENT_DIR" ||
-    name === "DSH_HOME"
+    name === "DSH_HOME" ||
+    name === "GEMINI_CLI_HOME" ||
+    name === "QWEN_HOME"
   ) {
     return 0;
   }
   if (name === "CLAUDE_CODE_USE_BEDROCK" || name === "CLAUDE_CODE_USE_VERTEX") return 1;
-  if (name === "ANTHROPIC_BASE_URL") return 2;
-  if (name === "ANTHROPIC_API_KEY" || name === "ANTHROPIC_AUTH_TOKEN") return 3;
+  if (
+    name === "ANTHROPIC_BASE_URL" ||
+    name === "GOOGLE_GEMINI_BASE_URL" ||
+    name === "OPENAI_BASE_URL"
+  ) {
+    return 2;
+  }
+  if (
+    name === "ANTHROPIC_API_KEY" ||
+    name === "ANTHROPIC_AUTH_TOKEN" ||
+    name === "GEMINI_API_KEY" ||
+    name === "GOOGLE_API_KEY" ||
+    name === "OPENAI_API_KEY" ||
+    name === "XAI_API_KEY" ||
+    name === "GROK_CODE_XAI_API_KEY"
+  ) {
+    return 3;
+  }
   return 4;
 }
 
@@ -1093,15 +1121,24 @@ function envHeadline(name: string): string {
     case "GROK_HOME":
     case "PI_CODING_AGENT_DIR":
     case "DSH_HOME":
+    case "GEMINI_CLI_HOME":
+    case "QWEN_HOME":
       return `${name} 会让写入的配置不生效`;
     case "CLAUDE_CODE_USE_BEDROCK":
       return "CLAUDE_CODE_USE_BEDROCK 会改走 Bedrock";
     case "CLAUDE_CODE_USE_VERTEX":
       return "CLAUDE_CODE_USE_VERTEX 会改走 Vertex";
     case "ANTHROPIC_BASE_URL":
-      return "ANTHROPIC_BASE_URL 会改走另一个地址";
+    case "GOOGLE_GEMINI_BASE_URL":
+    case "OPENAI_BASE_URL":
+      return `${name} 会改走另一个地址`;
     case "ANTHROPIC_API_KEY":
     case "ANTHROPIC_AUTH_TOKEN":
+    case "GEMINI_API_KEY":
+    case "GOOGLE_API_KEY":
+    case "OPENAI_API_KEY":
+    case "XAI_API_KEY":
+    case "GROK_CODE_XAI_API_KEY":
       return `${name} 可能盖住访问口令`;
     default:
       return `${name} 可能盖住模型名`;
@@ -1203,6 +1240,13 @@ function useCopied() {
 function useCopyWithKey() {
   const k = useRevealedKey();
   const { copied, mark } = useCopied();
+  const copyPlain = (id: string, value: string) =>
+    void navigator.clipboard
+      .writeText(value)
+      .then(() => mark(id))
+      .catch((e) => {
+        toast.error("复制失败", { detail: e });
+      });
   const copyWith = (id: string, build: (key: string) => string) =>
     void k.ensure().then(async (key) => {
       if (!key) return;
@@ -1213,7 +1257,7 @@ function useCopyWithKey() {
         toast.error("复制失败", { detail: e });
       }
     });
-  return { k, copied, copyWith };
+  return { k, copied, copyPlain, copyWith };
 }
 
 function gatewayEndpoint(gateway: GatewayStatus | null): Endpoint {
@@ -1249,8 +1293,8 @@ interface PreviewFile {
   build: (key: string) => string;
 }
 
-function previewFiles(meta: ClientMeta, ep: Endpoint, route: ClientRoute): PreviewFile[] {
-  const written = clientModelId(route.model);
+function previewFiles(meta: ClientMeta, ep: Endpoint, route: ClientRoute, channels: LocalChannel[]): PreviewFile[] {
+  const written = clientModelId(route.model, channels);
   const main = (build: (key: string) => string): PreviewFile => ({ id: "cfg", file: meta.file, build });
   switch (meta.id) {
     case "claude":
@@ -1271,6 +1315,16 @@ function previewFiles(meta: ClientMeta, ep: Endpoint, route: ClientRoute): Previ
         main(() => dshPatchYaml(clientEndpoint(ep, "dsh"), written)),
         { id: "cfg-credentials", file: ".dsh/.credentials.yaml", build: (key) => dshCredentialsYaml(key) },
       ];
+    case "gemini":
+      return [
+        main(() => geminiSettingsJson()),
+        { id: "cfg-env", file: ".gemini/.env", build: (key) => geminiEnv(ep, key, written) },
+      ];
+    case "qwencode":
+      return [
+        main(() => qwencodeSettingsJson(clientEndpoint(ep, "qwencode"), written)),
+        { id: "cfg-env", file: ".qwen/.env", build: (key) => qwencodeEnv(ep, key, written) },
+      ];
     case "cursor":
     default:
       return [];
@@ -1280,6 +1334,7 @@ function previewFiles(meta: ClientMeta, ep: Endpoint, route: ClientRoute): Previ
 function formatOf(file: string): string {
   if (file.endsWith(".toml")) return "TOML";
   if (file.endsWith(".yml") || file.endsWith(".yaml")) return "YAML";
+  if (file.endsWith(".env")) return "ENV";
   return "JSON";
 }
 
@@ -1292,10 +1347,10 @@ function KeyToggle({ visible, onToggle }: { visible: boolean; onToggle: () => vo
   );
 }
 
-function ConfigLiveBlock({ meta, gateway, route }: { meta: ClientMeta; gateway: GatewayStatus; route: ClientRoute }) {
+function ConfigLiveBlock({ meta, gateway, route, channels }: { meta: ClientMeta; gateway: GatewayStatus; route: ClientRoute; channels: LocalChannel[] }) {
   const { k, copied, copyWith } = useCopyWithKey();
   const ep = gatewayEndpoint(gateway);
-  const files = previewFiles(meta, ep, route);
+  const files = previewFiles(meta, ep, route, channels);
   const shown = k.visible && k.key ? k.key : KEY_PLACEHOLDER;
   return (
     <div className="cpreview-live">
@@ -1747,7 +1802,7 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
   const [kind, setKind] = useState<"cline" | "sdk">("cline");
   const [protocol, setProtocol] = useState<Protocol>("openai");
   const [lang, setLang] = useState<Lang>("curl");
-  const { k, copied, copyWith } = useCopyWithKey();
+  const { k, copied, copyPlain, copyWith } = useCopyWithKey();
   const ep = gatewayEndpoint(gateway);
   const usableFallback = useMemo(
     () => (gateway ? fallbackChannel(gateway, local, channels)?.id : channels.find((c) => !routeBlockReason(c))?.id) ?? null,
@@ -1769,7 +1824,7 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
         <header className="cfg-head">
           <div className="cfg-identity">
             <strong className="cfg-client">其他客户端 / SDK</strong>
-            <span className="cfg-proto">OpenAI / Anthropic 兼容</span>
+            <span className="cfg-proto">OpenAI / Anthropic / Gemini v1beta 兼容</span>
             <span className="cfg-hint truncate">
               不带通道前缀的模型名走默认通道
               <button type="button" className="linkish" onClick={() => onGo(go("channels"))}>
@@ -1860,13 +1915,27 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
 
             {kind === "cline" ? (
               <div className="stack-tight stack" style={{ gap: 10 }}>
-                {clineFields(ep, keyText, model).map((f, i) => (
-                  <FieldRow key={f.label} label={f.label} value={f.value} copied={copied === `cline-${i}`} onCopy={() => copyWith(`cline-${i}`, (key) => clineFields(ep, key, model)[i]!.value)} />
-                ))}
+                {clineFields(ep, keyText, model).map((f, i) => {
+                  const isSecret = f.label === "API Key";
+                  return (
+                    <FieldRow
+                      key={f.label}
+                      label={f.label}
+                      value={f.value}
+                      secret={isSecret}
+                      copied={copied === `cline-${i}`}
+                      onCopy={() =>
+                        isSecret
+                          ? copyWith(`cline-${i}`, (key) => clineFields(ep, key, model)[i]!.value)
+                          : copyPlain(`cline-${i}`, f.value)
+                      }
+                    />
+                  );
+                })}
               </div>
             ) : (
               <div className="stack-tight stack" style={{ gap: 12 }}>
-                <FieldRow label="Base URL" value={protocolBase(protocol, ep)} copied={copied === "sdk-base"} onCopy={() => copyWith("sdk-base", () => protocolBase(protocol, ep))} />
+                <FieldRow label="Base URL" value={protocolBase(protocol, ep)} secret={false} copied={copied === "sdk-base"} onCopy={() => copyPlain("sdk-base", protocolBase(protocol, ep))} />
                 <ConfigBlock
                   title={lang === "curl" ? shellLabel() : lang === "python" ? "python" : "javascript"}
                   format={LANG_LABEL[lang]}
@@ -1925,14 +1994,14 @@ function ConfigBlock({
   );
 }
 
-function FieldRow({ label, value, copied, onCopy }: { label: string; value: string; copied: boolean; onCopy: () => void }) {
+function FieldRow({ label, value, copied, onCopy, secret = true }: { label: string; value: string; copied: boolean; onCopy: () => void; secret?: boolean }) {
   return (
     <div className="frow">
       <span className="frow-k">{label}</span>
       <code className="frow-v selectable truncate" title={value}>
         {value}
       </code>
-      <button type="button" className={`btn btn-sm btn-icon btn-quiet${copied ? " is-done" : ""}`} onClick={onCopy} aria-label="复制" title="复制时带上真实的访问口令">
+      <button type="button" className={`btn btn-sm btn-icon btn-quiet${copied ? " is-done" : ""}`} onClick={onCopy} aria-label="复制" title={secret ? "复制时带上真实的访问口令" : "复制"}>
         <Icon name={copied ? "check" : "copy"} size={13} />
       </button>
     </div>

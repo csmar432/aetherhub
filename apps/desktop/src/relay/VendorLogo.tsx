@@ -34,6 +34,27 @@ const PATHS: Record<string, string> = {
   aws: "M6 4h3.5v6.2L14.8 4H19l-6.2 6.8L19.2 20h-4.2l-5.5-6.8V20H6V4z",
   // Qoder 标
   qoder: "M12 3a9 9 0 0 0-9 9c0 4.2 2.9 7.7 6.9 8.7l-.4 1.8 2.2-.6.7-1.9c.5.1 1.1.1 1.6.1 5 0 9-4 9-9s-4-9-9-9zm0 15c-3.3 0-6-2.7-6-6s2.7-6 6-6 6 2.7 6 6-2.7 6-6 6z",
+  // 通义 Qwen Code：Q 环 + 菱形星芒
+  "qwen-code":
+    "M10.8 4a6.8 6.8 0 1 0 4.1 12.2l2.9 2.9 2-2-2.9-2.9A6.8 6.8 0 0 0 10.8 4Zm0 3.2a3.6 3.6 0 1 1 0 7.2 3.6 3.6 0 0 1 0-7.2Zm8.4-4.2L22 5.8l-2.8 2.8-2.8-2.8L19.2 3Z",
+  // 心流 iFlow：双层流体波纹
+  iflow:
+    "M3 7.8C6 5 9 5 12 7.8s6 2.8 9 0v3.2c-3 2.8-6 2.8-9 0s-6-2.8-9 0V7.8Zm0 6c3-2.8 6-2.8 9 0s6 2.8 9 0V17c-3 2.8-6 2.8-9 0s-6-2.8-9 0v-3.2Z",
+  // Cerebras：晶圆 C 环 + 算力横条
+  cerebras:
+    "M12 3.5a8.5 8.5 0 1 0 6.5 14l-2.6-2.2a5.1 5.1 0 1 1 0-6.6l2.6-2.2A8.5 8.5 0 0 0 12 3.5Zm1.5 6.8h7v3.4h-7v-3.4Z",
+  // Mistral / Codestral：经典 5 列像素 M
+  mistral:
+    "M3 5h3.6v3.6H3V5Zm14.4 0H21v3.6h-3.6V5ZM3 8.6h7.2v3.6H3V8.6Zm10.8 0H21v3.6h-7.2V8.6ZM3 12.2h18v3.6H3v-3.6ZM3 15.8h3.6v3.6H3v-3.6Zm7.2 0h3.6v3.6h-3.6v-3.6Zm7.2 0H21v3.6h-3.6v-3.6Z",
+  // 无问芯穹 Infini-AI：双环无穷标
+  infini:
+    "M7.7 7.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9Zm0 2.5a2 2 0 1 1 0 4 2 2 0 0 1 0-4Zm8.6-2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9Zm0 2.5a2 2 0 1 1 0 4 2 2 0 0 1 0-4Z",
+  // 阶跃星辰 StepFun：三阶跃迁阶梯标
+  stepfun:
+    "M3.5 16h5.3v-4.2h5.3V7.6h6.4V20h-17v-4Zm0-6.2h3.6V6.2h3.6V4H3.5v5.8Z",
+  // LM Studio：角括号本地终端标
+  lmstudio:
+    "M3 6.5V3h3.5v2H5v1.5H3ZM17.5 3H21v3.5h-2V5h-1.5V3ZM3 17.5h2V19h1.5v2H3v-3.5ZM19 17.5h2V21h-3.5v-2H19v-1.5ZM7.2 9.2l2.1-1.6 4.4 4.4-4.4 4.4-2.1-1.6L10 12 7.2 9.2Zm5.6 5.2h4v2h-4v-2Z",
 };
 
 const MESH = new Set<string>(["mesh", "aetherhub-mesh"]);
@@ -46,6 +67,13 @@ const BRAND: Record<string, string> = {
   kiro: "#FF9900",
   aws: "#FF9900",
   qoder: "#E11D48",
+  "qwen-code": "#615CED",
+  iflow: "#06B6D4",
+  cerebras: "#F15A29",
+  mistral: "#FA520F",
+  infini: "#8B5CF6",
+  stepfun: "#10B981",
+  lmstudio: "#60A5FA",
   // 我们自己的：跟主题的品牌色走（亮色里薄荷在白底上看不见，得是翠绿）。
   cursor: "var(--accent)",
   grokbot: "var(--accent)",

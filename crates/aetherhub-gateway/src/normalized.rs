@@ -452,6 +452,44 @@ pub struct ChatRequest {
     pub raw_inbound: Option<RawInbound>,
 }
 
+fn gemini_generation_config(
+    body: &serde_json::Value,
+) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    body.get("generationConfig")
+        .or_else(|| body.get("generation_config"))
+        .and_then(serde_json::Value::as_object)
+}
+
+fn gemini_thinking_config(
+    body: &serde_json::Value,
+) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    let gc = gemini_generation_config(body)?;
+    gc.get("thinkingConfig")
+        .or_else(|| gc.get("thinking_config"))
+        .and_then(serde_json::Value::as_object)
+}
+
+fn gemini_thinking_budget_raw(body: &serde_json::Value) -> Option<i64> {
+    let tc = gemini_thinking_config(body)?;
+    tc.get("thinkingBudget")
+        .or_else(|| tc.get("thinking_budget"))
+        .and_then(serde_json::Value::as_i64)
+}
+
+fn gemini_thinking_level_str(body: &serde_json::Value) -> Option<&str> {
+    let tc = gemini_thinking_config(body)?;
+    tc.get("thinkingLevel")
+        .or_else(|| tc.get("thinking_level"))
+        .and_then(serde_json::Value::as_str)
+}
+
+fn gemini_include_thoughts(body: &serde_json::Value) -> Option<bool> {
+    let tc = gemini_thinking_config(body)?;
+    tc.get("includeThoughts")
+        .or_else(|| tc.get("include_thoughts"))
+        .and_then(serde_json::Value::as_bool)
+}
+
 impl ChatRequest {
     fn inbound_body(&self) -> Option<&serde_json::Value> {
         self.raw_inbound
@@ -527,12 +565,19 @@ impl ChatRequest {
                 return true;
             }
         }
+        if gemini_thinking_budget_raw(body) == Some(0) {
+            return true;
+        }
         for raw_eff in [
             body.get("reasoning_effort")
                 .and_then(serde_json::Value::as_str),
             body.get("reasoning")
                 .and_then(|r| r.get("effort"))
                 .and_then(serde_json::Value::as_str),
+            body.get("output_config")
+                .and_then(|o| o.get("effort"))
+                .and_then(serde_json::Value::as_str),
+            gemini_thinking_level_str(body),
         ]
         .into_iter()
         .flatten()
@@ -561,14 +606,15 @@ impl ChatRequest {
                     .and_then(|o| o.get("effort"))
                     .and_then(serde_json::Value::as_str)
             })
+            .or_else(|| gemini_thinking_level_str(body))
     }
 
     /// 提取客户端请求的思考强度（`"low"` / `"medium"` / `"high"`）。
     ///
     /// 映射来源：
-    /// - OpenAI Chat `reasoning_effort`、Responses `reasoning.effort`、Anthropic `output_config.effort`
-    /// - Anthropic `thinking.budget_tokens`：`>= 24000 => "high"`，`>= 8000 => "medium"`，`> 0 => "low"`
-    /// - `thinking.type == "disabled"`（或 `effort == "none"`）时返回 `None`（配合 [`Self::is_thinking_disabled`]）。
+    /// - OpenAI Chat `reasoning_effort`、Responses `reasoning.effort`、Anthropic `output_config.effort`、Gemini `generationConfig.thinkingConfig.thinkingLevel`
+    /// - Anthropic `thinking.budget_tokens` / Gemini `thinkingConfig.thinkingBudget`：`>= 24000 => "high"`，`>= 8000 => "medium"`，`> 0 => "low"`
+    /// - `thinking.type == "disabled"`（或 `effort == "none"` / `thinkingBudget == 0`）时返回 `None`（配合 [`Self::is_thinking_disabled`]）。
     pub fn requested_reasoning_effort(&self) -> Option<&'static str> {
         if self.is_thinking_disabled() {
             return None;
@@ -603,15 +649,27 @@ impl ChatRequest {
                 }
             }
         }
+        if let Some(budget) = gemini_thinking_budget_raw(body) {
+            if budget >= 24_000 {
+                return Some("high");
+            }
+            if budget >= 8_000 {
+                return Some("medium");
+            }
+            if budget > 0 {
+                return Some("low");
+            }
+        }
         if body.get("thinking") == Some(&serde_json::Value::Bool(true))
             || body.get("enable_thinking") == Some(&serde_json::Value::Bool(true))
+            || gemini_include_thoughts(body) == Some(true)
         {
             return Some("medium");
         }
         None
     }
 
-    /// 提取客户端请求的思考 token 预算（Anthropic `thinking.budget_tokens`，或由 `effort` 折算）。
+    /// 提取客户端请求的思考 token 预算（Anthropic `thinking.budget_tokens`、Gemini `thinkingBudget`，或由 `effort` 折算）。
     pub fn requested_thinking_budget(&self) -> Option<u32> {
         if self.is_thinking_disabled() {
             return None;
@@ -625,6 +683,9 @@ impl ChatRequest {
             {
                 return Some(budget.min(u32::MAX as u64) as u32);
             }
+        }
+        if let Some(budget) = gemini_thinking_budget_raw(body).filter(|&n| n > 0) {
+            return Some(budget.min(u32::MAX as i64) as u32);
         }
         if let Some(eff) = self.explicit_effort_str() {
             match eff.trim().to_ascii_lowercase().as_str() {
@@ -644,6 +705,7 @@ impl ChatRequest {
         }
         if body.get("thinking") == Some(&serde_json::Value::Bool(true))
             || body.get("enable_thinking") == Some(&serde_json::Value::Bool(true))
+            || gemini_include_thoughts(body) == Some(true)
         {
             return Some(10_240);
         }
@@ -752,6 +814,32 @@ impl ChatRequest {
                             "schema": schema,
                         }
                     }));
+                }
+            }
+        }
+        if let Some(gc) = gemini_generation_config(body) {
+            if let Some(schema) = gc
+                .get("responseSchema")
+                .or_else(|| gc.get("response_schema"))
+                .or_else(|| gc.get("responseJsonSchema"))
+                .or_else(|| gc.get("response_json_schema"))
+                .filter(|v| v.is_object())
+            {
+                return Some(serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "response",
+                        "schema": schema,
+                    }
+                }));
+            }
+            if let Some(mime) = gc
+                .get("responseMimeType")
+                .or_else(|| gc.get("response_mime_type"))
+                .and_then(serde_json::Value::as_str)
+            {
+                if mime.trim().eq_ignore_ascii_case("application/json") {
+                    return Some(serde_json::json!({ "type": "json_object" }));
                 }
             }
         }
@@ -1165,6 +1253,80 @@ mod tests {
         assert_eq!(
             r_schema.requested_anthropic_output_format().unwrap()["type"],
             "json_schema"
+        );
+
+        let r_output_off = mk(
+            Dialect::AnthropicMessages,
+            json!({ "output_config": { "effort": "none" } }),
+        );
+        assert!(r_output_off.is_thinking_disabled());
+        assert_eq!(r_output_off.requested_reasoning_effort(), None);
+        assert_eq!(r_output_off.requested_thinking_budget(), None);
+
+        let r_gemini_off = mk(
+            Dialect::GeminiGenerateContent,
+            json!({ "generationConfig": { "thinkingConfig": { "thinkingBudget": 0 } } }),
+        );
+        assert!(r_gemini_off.is_thinking_disabled());
+        assert_eq!(r_gemini_off.requested_reasoning_effort(), None);
+        assert_eq!(r_gemini_off.requested_thinking_budget(), None);
+
+        let r_gemini_dyn = mk(
+            Dialect::GeminiGenerateContent,
+            json!({ "generation_config": { "thinking_config": { "thinking_budget": -1 } } }),
+        );
+        assert!(!r_gemini_dyn.is_thinking_disabled());
+        assert_eq!(r_gemini_dyn.requested_thinking_budget(), None);
+
+        let r_gemini_budget = mk(
+            Dialect::GeminiGenerateContent,
+            json!({
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "thinkingConfig": { "includeThoughts": true, "thinkingBudget": 12000 }
+                }
+            }),
+        );
+        assert_eq!(r_gemini_budget.requested_reasoning_effort(), Some("medium"));
+        assert_eq!(r_gemini_budget.requested_thinking_budget(), Some(12_000));
+        assert_eq!(
+            r_gemini_budget.requested_response_format(),
+            Some(json!({ "type": "json_object" }))
+        );
+
+        let r_gemini_level = mk(
+            Dialect::GeminiGenerateContent,
+            json!({
+                "generation_config": {
+                    "response_mime_type": "application/json",
+                    "response_schema": { "type": "object", "properties": { "a": { "type": "string" } } },
+                    "thinking_config": { "thinking_level": "HIGH" }
+                }
+            }),
+        );
+        assert_eq!(r_gemini_level.requested_reasoning_effort(), Some("high"));
+        assert_eq!(r_gemini_level.requested_thinking_budget(), Some(24_576));
+        assert_eq!(
+            r_gemini_level.requested_response_format().unwrap()["type"],
+            "json_schema"
+        );
+
+        let r_gemini_include_only = mk(
+            Dialect::GeminiGenerateContent,
+            json!({
+                "generationConfig": {
+                    "thinkingConfig": { "includeThoughts": true }
+                }
+            }),
+        );
+        assert!(!r_gemini_include_only.is_thinking_disabled());
+        assert_eq!(
+            r_gemini_include_only.requested_reasoning_effort(),
+            Some("medium")
+        );
+        assert_eq!(
+            r_gemini_include_only.requested_thinking_budget(),
+            Some(10_240)
         );
     }
 }

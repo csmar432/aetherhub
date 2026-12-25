@@ -633,7 +633,11 @@ impl ClaudeService {
                 .ok_or_else(|| AppError::unauthorized("没有可用的 Claude setup-token。"))?;
             return Ok(tok.expose().to_string());
         }
-        self.refresh_oauth_inner(&account_id, None, None, false, false)
+        let before = self
+            .accounts
+            .access(&account_id)?
+            .map(|s| s.expose().to_string());
+        self.refresh_oauth_inner(&account_id, None, before.as_deref(), false, false)
             .await?;
         let fresh = self.accounts.access(&account_id)?.ok_or_else(|| {
             AppError::unauthorized("没有可用的 Claude 登录态。").with_hint("重新授权一次。")

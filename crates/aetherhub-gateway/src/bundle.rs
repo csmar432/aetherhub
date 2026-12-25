@@ -1538,6 +1538,8 @@ impl GatewayService {
                     "amazon_quick" | "amazon-quick" | "aws-quick" | "quickwork" => {
                         ApiFormat::AmazonQuick
                     }
+                    "qwen_code" | "qwen-code" | "qwencode" => ApiFormat::QwenCode,
+                    "iflow" | "iflow-cli" | "xinliu" => ApiFormat::Iflow,
                     _ => ApiFormat::OpenaiChat,
                 };
                 let auth_raw =
@@ -1825,29 +1827,37 @@ impl GatewayService {
             .to_string(),
             _ => {
                 // 其余高级/JSON 型渠道优先看已有 `credentials.api_key`（如 AetherHub 自身导出的包），
-                // 但 QuWork 若同时带有 `accessToken`/`refreshToken`/`user` 等字段，必须保留整份 JSON 防止丢失 `user.id` 与 `accessToken`。
-                let preserve_quwork_full_json = spec.format == ApiFormat::Quwork
-                    && creds.as_object().is_some_and(|m| {
-                        m.contains_key("accessToken")
-                            || m.contains_key("access_token")
-                            || m.contains_key("refreshToken")
-                            || m.contains_key("refresh_token")
-                            || m.contains_key("user")
-                            || m.contains_key("userInfo")
-                            || m.contains_key("llmToken")
-                            || m.contains_key("llm_token")
-                    });
-                if !preserve_quwork_full_json {
-                    if let Some(raw_k) = str_field(creds, &["api_key", "apiKey"]) {
-                        raw_k.to_string()
+                // 但 QwenCode / iFlow 必须经 `serialize_qwen_or_iflow_creds` 解包并保留完整凭证字段，
+                // QuWork 若同时带有 `accessToken`/`refreshToken`/`user` 等字段，必须保留整份 JSON 防止丢失 `user.id` 与 `accessToken`。
+                if let Some(norm) =
+                    crate::provider::serialize_qwen_or_iflow_creds(spec.format, item, creds)
+                {
+                    norm
+                } else {
+                    let preserve_full_json = spec.format == ApiFormat::Quwork
+                        && creds.as_object().is_some_and(|m| {
+                            m.contains_key("accessToken")
+                                || m.contains_key("access_token")
+                                || m.contains_key("refreshToken")
+                                || m.contains_key("refresh_token")
+                                || m.contains_key("user")
+                                || m.contains_key("userInfo")
+                                || m.contains_key("llmToken")
+                                || m.contains_key("llm_token")
+                        });
+                    if !preserve_full_json {
+                        if let Some(raw_k) = str_field(creds, &["api_key", "apiKey"]) {
+                            raw_k.to_string()
+                        } else {
+                            serde_json::to_string(creds).map_err(|e| {
+                                AppError::internal(format!("序列化 {plat} 凭证失败：{e}"))
+                            })?
+                        }
                     } else {
                         serde_json::to_string(creds).map_err(|e| {
                             AppError::internal(format!("序列化 {plat} 凭证失败：{e}"))
                         })?
                     }
-                } else {
-                    serde_json::to_string(creds)
-                        .map_err(|e| AppError::internal(format!("序列化 {plat} 凭证失败：{e}")))?
                 }
             }
         };
@@ -1898,6 +1908,21 @@ impl GatewayService {
                     })
                     .unwrap_or_else(|_| spec.default_base_url.to_string())
                 }
+                ApiFormat::QwenCode => {
+                    let resource = str_field(creds, &["resource_url", "resourceUrl"])
+                        .or_else(|| str_field(item, &["resource_url", "resourceUrl"]));
+                    let mut parsed =
+                        crate::provider::qwen_code::QwenCodeCredentials::parse(&api_key);
+                    if parsed
+                        .resource_url
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        parsed.resource_url = resource.map(str::to_string);
+                    }
+                    crate::provider::qwen_code::effective_base_url(&parsed, None)
+                }
+                ApiFormat::Iflow => spec.default_base_url.to_string(),
                 _ => spec.default_base_url.to_string(),
             }
         };

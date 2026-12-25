@@ -327,6 +327,35 @@ pub fn build_headers(creds: &CatpawCredentials, accept: &str) -> Vec<(String, St
     ]
 }
 
+fn extract_passport_from_set_cookies(set_cookies: &[String]) -> Option<String> {
+    let mut found: Option<String> = None;
+    for sc in set_cookies {
+        if super::common::is_cookie_deletion(sc) {
+            continue;
+        }
+        let Some(first) = sc.split(';').next().map(str::trim) else {
+            continue;
+        };
+        let Some((k, v)) = first.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("x-passport-token") {
+            let trimmed = v.trim();
+            let unquoted =
+                if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+                    &trimmed[1..trimmed.len() - 1]
+                } else {
+                    trimmed
+                };
+            let val = strip_token_prefix(unquoted);
+            if !val.is_empty() && !val.contains('\r') && !val.contains('\n') {
+                found = Some(val);
+            }
+        }
+    }
+    found
+}
+
 /// 从上游响应头提取轮换的 `X-Passport-Token` 与 `Set-Cookie`，立即同步到内存中的 `CatpawCredentials`，
 /// 确保 Step 1（round）轮换的新令牌立即传递到 Steps 2–4。
 fn update_creds_from_headers(creds: &mut CatpawCredentials, headers: &reqwest::header::HeaderMap) {
@@ -343,28 +372,19 @@ fn update_creds_from_headers(creds: &mut CatpawCredentials, headers: &reqwest::h
         .and_then(|hv| hv.to_str().ok())
         .map(strip_token_prefix)
         .filter(|s| !s.is_empty());
-    let cookie_passport = set_cookies.iter().find_map(|sc| {
-        if super::common::is_cookie_deletion(sc) {
-            return None;
-        }
-        let first = sc.split(';').next()?.trim();
-        let (k, v) = first.split_once('=')?;
-        if k.trim().eq_ignore_ascii_case("x-passport-token") {
-            let val = v.trim();
-            if !val.is_empty() && !val.contains('\r') && !val.contains('\n') {
-                return Some(val.to_string());
-            }
-        }
-        None
-    });
-    if let Some(new_tok) = header_passport.or(cookie_passport) {
+    let cookie_passport = extract_passport_from_set_cookies(&set_cookies);
+    if let Some(new_tok) = header_passport.clone().or(cookie_passport) {
         if !new_tok.is_empty() && new_tok != creds.token {
             creds.token = new_tok;
         }
     }
-    if !set_cookies.is_empty() {
+    if !set_cookies.is_empty() || header_passport.is_some() {
+        let mut updates = set_cookies;
+        if let Some(ref hp) = header_passport {
+            updates.push(format!("X-Passport-Token={hp}"));
+        }
         let existing = creds.extra_cookies.as_deref().unwrap_or("");
-        if let Some(merged) = super::merge_cookie_header(existing, &set_cookies) {
+        if let Some(merged) = super::merge_cookie_header(existing, &updates) {
             creds.extra_cookies = Some(merged);
         }
     }
@@ -402,20 +422,7 @@ pub fn absorb_response_headers(
         return false;
     }
 
-    let cookie_passport = set_cookies.iter().find_map(|sc| {
-        if super::common::is_cookie_deletion(sc) {
-            return None;
-        }
-        let first = sc.split(';').next()?.trim();
-        let (k, v) = first.split_once('=')?;
-        if k.trim().eq_ignore_ascii_case("x-passport-token") {
-            let val = v.trim();
-            if !val.is_empty() && !val.contains('\r') && !val.contains('\n') {
-                return Some(val.to_string());
-            }
-        }
-        None
-    });
+    let cookie_passport = extract_passport_from_set_cookies(&set_cookies);
     let rotated_token = header_passport.clone().or(cookie_passport);
 
     let lock = super::secret_write_lock_for(pid);
@@ -2485,13 +2492,29 @@ fn local_auth_candidates(home: &std::path::Path) -> Vec<PathBuf> {
 }
 
 fn find_local_auth_path_in(home: &std::path::Path) -> Option<PathBuf> {
-    local_auth_candidates(home).into_iter().find(|p| {
-        p.is_file()
-            && std::fs::read_to_string(p)
-                .ok()
-                .and_then(|raw| CatpawCredentials::parse(&raw).ok())
-                .is_some_and(|c| !c.token.is_empty())
-    })
+    let mut best: Option<(u128, PathBuf)> = None;
+    for p in local_auth_candidates(home) {
+        if !p.is_file() {
+            continue;
+        }
+        let valid = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|raw| CatpawCredentials::parse(&raw).ok())
+            .is_some_and(|c| !c.token.is_empty());
+        if !valid {
+            continue;
+        }
+        let mtime = std::fs::metadata(&p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        if best.as_ref().is_none_or(|(best_t, _)| mtime > *best_t) {
+            best = Some((mtime, p));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn find_local_auth_path() -> Option<PathBuf> {

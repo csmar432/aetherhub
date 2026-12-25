@@ -8,6 +8,26 @@
 
 ## [未发布]
 
+## [0.13.0] — 2026-12-25
+
+### 新增渠道与核心功能（47 路对抗式拓展与完备化）
+
+- **新增两大高频内置协议号池（内置号池扩充至 12 条，全栈共 20 条通道体系）**：
+  - **通义 Qwen Code 号池（`qwen-code/`）**：完整支持 `~/.qwen/oauth_creds.json` 本机收割雷达一键同步、OAuth 2.0 Device Code + PKCE S256 扫码授权登录、自动 `refresh_token` 续期、SSRF 白名单加固的 `resource_url` 动态路由与 `X-DashScope-AuthType: qwen-oauth` 原生请求头。
+  - **心流 iFlow 号池（`iflow/`）**：完整支持 `~/.iflow/settings.json` 与 `~/.iflow/oauth_creds.json` 本机收割雷达一键同步、隔离无痕 WebView 登录捕获、`BXAuth` 会话自动换取/刷新短期 API Key（保留伴随 WAF Cookie）、多格式（JSON / Cookie / Netscape / `sk-...`）粘贴导入与每账号独立 `session-id` 隔离。
+- **扩充 6 大高性价比 API 批量速导预设**：新增 **xAI Grok**、**Cerebras**（2000+ tok/s 免费极速层）、**Mistral / Codestral**、**无问芯穹 Infini-AI**、**阶跃星辰 StepFun** 与 **本地 LM Studio**，均支持多行一键批量速导。
+- **新增网关第 4 种原生入站协议 —— Google Gemini `/v1beta` + `/v1/embeddings` 向量透传**：
+  - 原生挂载 `GET /v1beta/models` 与 `POST /v1beta/models/{model}:{generateContent|streamGenerateContent|countTokens}`（同时支持根路径与 `/client/{client}/v1beta/...`），原生兼容 `x-goog-api-key` 请求头与 `?key=` 查询参数鉴权（日志全程脱敏）。
+  - 完整双向转换 `systemInstruction`、多模态 `inlineData` 图片、`thinkingConfig` / `thought: true` 思考块、`functionDeclarations` / `functionCall` / `functionResponse` 工具调用与 `?alt=sse` 流式帧，可让任何原生 Gemini SDK 客户端跨任意号池调用 Claude / GPT / 豆包 / Qwen / DeepSeek 等模型。
+  - 新增 `POST /v1/embeddings`（及 `/embeddings`、`/client/{client}/v1/embeddings`）鉴权向量透传，纳入 Sub-Key 配额/ACL 管控与请求审计日志。
+- **新增两大官方 CLI 本地一键接入（备份安全可回滚）与请求排障增强**：
+  - 「接入」页新增 **Gemini CLI**（无损合并 `~/.gemini/settings.json` `gemini-api-key` 认证与 `~/.gemini/.env`）与 **Qwen Code CLI**（无损合并 `~/.qwen/settings.json` 与 `~/.qwen/.env`，绝不触碰上游 `~/.qwen/oauth_creds.json` 凭据），以及「其他客户端」原生 **Google Gemini v1beta** 多语言代码片段。
+  - 「概览 → 最近请求」详情抽屉新增一键 **复制排障摘要** 与 **复制脱敏 cURL**（自动掩码邮箱并替换为 `<YOUR_GATEWAY_KEY>` 占位符）。
+
+### 对抗式红队修复与跨平台加固
+
+- 修复 `doubao.rs`、`cursor/src/app.rs`、`webview_login.rs`、`grokbot/credential.rs`、`raccoon.rs` 等模块在 Linux / Windows 下的 `#[cfg]` 分支 `clippy -D warnings` 隐患（`needless_return` 等），补齐无头服务端 `aetherhubd`（`rpc.rs`）内置号池增删改的通道状态刷新与 `qwencode_oauth_*` RPC 对齐，并新增第四波全链路本地 Mock 仿真测试（`sim_wave4_qwen_code_iflow_gemini_v1beta_and_embeddings`）。
+
 ## [0.12.2] — 2026-12-25
 
 ### 新增与体验升级

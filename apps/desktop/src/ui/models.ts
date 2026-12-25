@@ -31,6 +31,8 @@ export const VENDOR_ORDER: ModelVendor[] = [
   "catpaw",
   "workbuddy",
   "doubao",
+  "qwen-code",
+  "iflow",
   "provider",
   "other",
   "grokbot",
@@ -63,6 +65,8 @@ export const VENDOR_LABEL: Record<string, string> = {
   catpaw: "美团 CatPaw",
   workbuddy: "WorkBuddy",
   doubao: "豆包",
+  "qwen-code": "通义 Qwen Code",
+  iflow: "心流 iFlow",
   provider: "API 渠道",
   other: "其他",
 };

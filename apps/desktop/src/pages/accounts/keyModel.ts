@@ -38,6 +38,10 @@ export function formatLabel(format: ApiFormat): string {
       return "WorkBuddy";
     case "doubao":
       return "豆包";
+    case "qwen_code":
+      return "Qwen Code";
+    case "iflow":
+      return "iFlow";
     case "copilot":
       return "Copilot";
   }
@@ -58,6 +62,9 @@ export const FORMAT_ORDER: ApiFormat[] = [
   "catpaw",
   "workbuddy",
   "doubao",
+  "qwen_code",
+  "iflow",
+  "copilot",
 ];
 
 /** 下拉里每种格式右边那一小段：网关打的是它哪个路径。 */
@@ -91,6 +98,10 @@ export function formatPath(format: ApiFormat): string {
       return "/v2/chat/completions";
     case "doubao":
       return "/chat/completion";
+    case "qwen_code":
+      return "/v1/chat/completions";
+    case "iflow":
+      return "/v1/chat/completions";
   }
 }
 
@@ -115,6 +126,10 @@ export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
       return "X-Passport-Token + Direct SSE";
     case "doubao":
       return "Cookie";
+    case "qwen_code":
+      return "OAuth Bearer (PKCE)";
+    case "iflow":
+      return "Bearer / BXAuth → API Key";
     case "copilot":
       return "GitHub OAuth → Copilot Token";
     case "workbuddy":
@@ -126,7 +141,7 @@ export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
   }
 }
 
-/** 将协议格式映射到供应商页签下的品牌直达分类（10 大内置号池各自独立，其余归入 API 预设）。 */
+/** 将协议格式映射到供应商页签下的品牌直达分类（12 大内置号池各自独立，其余归入 API 预设）。 */
 export function builtinPoolCategoryOf(format: ApiFormat): ProviderCategory {
   return builtinPoolByFormat(format)?.id ?? "presets";
 }
@@ -211,6 +226,10 @@ export function baseUrlHint(format: ApiFormat): string {
       return "WorkBuddy 根地址（国际版 https://www.workbuddy.ai，国内版 https://copilot.tencent.com）；凭证填 accessToken 或 token::userId。";
     case "doubao":
       return "豆包客户端协议地址（默认 https://www.doubao.com）；推荐使用「批量速导 → 一键同步本机豆包客户端」。";
+    case "qwen_code":
+      return "通义 Qwen Code 端点（默认 https://portal.qwen.ai/v1）；凭证填 OAuth access_token / refresh_token 或 ~/.qwen/oauth_creds.json。";
+    case "iflow":
+      return "心流 iFlow 端点（默认 https://apis.iflow.cn/v1）；凭证填 sk-... API Key、BXAuth Cookie 或 ~/.iflow/settings.json。";
     case "copilot":
       return "GitHub Copilot 端点（默认 https://api.individual.githubcopilot.com）；凭证填 ghu_/gho_ GitHub OAuth Token，网关会自动换取短期会话票。";
     case "openai_chat":

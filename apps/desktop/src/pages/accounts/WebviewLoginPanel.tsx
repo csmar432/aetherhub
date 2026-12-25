@@ -30,6 +30,8 @@ const DAILY_QUOTA_PLATFORMS = new Set([
   "codearts",
   "quwork",
   "kimicode",
+  "qwen-code",
+  "iflow",
 ]);
 
 function isActiveWebviewStatus(status?: string | null): boolean {
@@ -64,6 +66,10 @@ function defaultPlatformDescription(platform: string): string {
       return "通过华为云 CodeArts 官方 OAuth 授权流程在独立无痕窗口登录，授权回调后自动捕获凭证并入池（无需手动复制 AK/SK 或 API Key）。";
     case "raccoon":
       return "通过商汤小浣熊官方桌面回环授权窗口在独立无痕环境中完成登录（走所选代理节点），授权回调后自动捕获凭证并入池。";
+    case "qwen-code":
+      return "可通过「设备码登录（免装 CLI）」完成 RFC 8628 OAuth 授权，或在独立无痕窗口登录 Qwen 账号后自动捕获凭证入池。";
+    case "iflow":
+      return "将在独立无痕窗口打开心流 iFlow 官方登录页（走所选代理节点与独立 Cookie），登录成功后自动捕获 BXAuth 会话并换取 API Key 入池，不触碰本机客户端登录态。";
     default:
       return "独立无痕 Cookie + 窗口级代理直通，不触碰本机客户端登录态。支持扫码、手机验证码、密码与人机滑块，登录成功后自动抓取并入库。";
   }
@@ -76,7 +82,7 @@ function normalizeRealm(raw?: string): "cn" | "intl" {
 }
 
 export interface WebviewLoginPanelProps {
-  /** 平台标识（如 `doubao` / `catpaw` / `raccoon` / `loomy` / `quwork` / `workbuddy` / `trae` / `zcode` / `qoder`）。 */
+  /** 平台标识（如 `doubao` / `catpaw` / `raccoon` / `loomy` / `quwork` / `workbuddy` / `trae` / `iflow` / `qwen-code` / `zcode` / `qoder`）。 */
   platform: string;
   /** 界面展示名（用于提示文案）。 */
   platformLabel?: string;

@@ -14,9 +14,19 @@ import { useEmailMask, shownEmail } from "../../ui/privacy";
 import { requestCode, requestReason, requestRouted, requestTone } from "../../ui/requests";
 import { T } from "../../ui/terms";
 import { compactNumber, fmtMs } from "../../ui/traffic";
-import { Drawer, Icon } from "../../ui/primitives";
+import { CopyButton, Drawer, Icon } from "../../ui/primitives";
+import { clientEndpoint, endpointOf, sdkSnippet, type Protocol } from "../../relay/snippets";
+import { CLIENT_IDS, type ClientId } from "../../shell/nav";
 
-export function RequestStreamTable({ requests, channelLabel }: { requests: UsageRecent[]; channelLabel: (id: string) => string }) {
+export function RequestStreamTable({
+  requests,
+  channelLabel,
+  gatewayBaseUrl = "http://127.0.0.1:8787",
+}: {
+  requests: UsageRecent[];
+  channelLabel: (id: string) => string;
+  gatewayBaseUrl?: string;
+}) {
   const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "err">("all");
   const [search, setSearch] = useState("");
   const [inspecting, setInspecting] = useState<UsageRecent | null>(null);
@@ -184,37 +194,101 @@ export function RequestStreamTable({ requests, channelLabel }: { requests: Usage
         </div>
       )}
 
-      {inspecting ? <RequestDetail r={inspecting} channelLabel={channelLabel} masked={masked} onClose={() => setInspecting(null)} /> : null}
+      {inspecting ? (
+        <RequestDetail
+          r={inspecting}
+          channelLabel={channelLabel}
+          gatewayBaseUrl={gatewayBaseUrl}
+          masked={masked}
+          onClose={() => setInspecting(null)}
+        />
+      ) : null}
     </section>
   );
 }
 
 type Field = { k: string; v: string; mono?: boolean };
 
+function protocolOfDialect(dialect?: string): Protocol {
+  const d = (dialect ?? "").toLowerCase();
+  if (d.includes("gemini") || d.includes("generate_content") || d.includes("v1beta")) return "gemini";
+  if (d.includes("anthropic") || d.includes("messages")) return "anthropic";
+  if (d.includes("responses")) return "responses";
+  return "openai";
+}
+
 /**
  * 一笔请求的全部字段，右侧抽屉里两列名目 / 值；没有的写「—」。
  * 字段每笔都摆全、位置不变：开着抽屉一行行点过去比对时，眼睛不用重新找。
  * 失败原因写在头上那行状态里（「402 额度用尽」），不再单列一格「类型」——账本里这个字段只有失败才有。
  */
-function RequestDetail({ r, channelLabel, masked, onClose }: { r: UsageRecent; channelLabel: (id: string) => string; masked: boolean; onClose: () => void }) {
+function RequestDetail({
+  r,
+  channelLabel,
+  gatewayBaseUrl,
+  masked,
+  onClose,
+}: {
+  r: UsageRecent;
+  channelLabel: (id: string) => string;
+  gatewayBaseUrl: string;
+  masked: boolean;
+  onClose: () => void;
+}) {
   const tone = requestTone(r);
   const routed = requestRouted(r);
   const counted = r.inputTokens + r.outputTokens > 0;
   const model = formatModelName(routed ?? r.model);
+  const accountDisplay = shownEmail(r.account, masked) || "—";
+  const maskedAccountDisplay = shownEmail(r.account, true) || "—";
+  const channelText = r.channel ? channelLabel(r.channel) : "—";
+  const timestamp = new Date(r.at).toLocaleString();
 
   const route: Field[] = [
     { k: "请求模型", v: r.model || "—", mono: true },
     { k: "实际路由", v: routed ?? "—", mono: true },
-    { k: "通道", v: r.channel ? channelLabel(r.channel) : "—" },
-    { k: "账号", v: shownEmail(r.account, masked) || "—", mono: true },
+    { k: "通道", v: channelText },
+    { k: "账号", v: accountDisplay, mono: true },
   ];
   const spent: Field[] = [
     { k: "输入 Tokens", v: counted ? r.inputTokens.toLocaleString() : "—", mono: true },
     { k: "输出 Tokens", v: counted ? r.outputTokens.toLocaleString() : "—", mono: true },
     { k: "首字", v: fmtMs(r.ttftMs), mono: true },
     { k: "总耗时", v: fmtMs(r.durationMs), mono: true },
-    { k: "时间", v: new Date(r.at).toLocaleString(), mono: true },
+    { k: "时间", v: timestamp, mono: true },
   ];
+
+  const statusText = [requestCode(r), r.ok ? "成功" : (requestReason(r) ?? T.failed)].filter(Boolean).join(" ");
+  const modelFlow = routed && routed !== r.model ? `${r.model || "—"} → ${routed}` : (r.model || "—");
+  const tokenText = counted ? `${r.inputTokens.toLocaleString()} in / ${r.outputTokens.toLocaleString()} out` : "—";
+  const timingText = r.ttftMs != null ? `TTFT ${fmtMs(r.ttftMs)} / 总耗时 ${fmtMs(r.durationMs)}` : `总耗时 ${fmtMs(r.durationMs)}`;
+  const diagSummary = [
+    `状态：${statusText}`,
+    `模型：${modelFlow}`,
+    `通道：${r.channel ? `${channelText} (${r.channel})` : "—"}`,
+    `账号：${maskedAccountDisplay}`,
+    `Tokens：${tokenText}`,
+    `耗时：${timingText}`,
+    `时间：${timestamp}`,
+    r.dialect ? `协议：${r.dialect}` : null,
+    r.client ? `客户端：${r.client}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const baseEp = endpointOf(gatewayBaseUrl.trim() || "http://127.0.0.1:8787");
+  const clientId = r.client?.trim().toLowerCase();
+  const targetEp =
+    clientId && CLIENT_IDS.includes(clientId as ClientId)
+      ? clientEndpoint(baseEp, clientId as ClientId)
+      : baseEp;
+  const redactedCurl = sdkSnippet(
+    "curl",
+    protocolOfDialect(r.dialect),
+    targetEp,
+    "<YOUR_GATEWAY_KEY>",
+    r.routed ?? r.model,
+  );
 
   const head = (
     <div className="ovw-rq">
@@ -230,15 +304,22 @@ function RequestDetail({ r, channelLabel, masked, onClose }: { r: UsageRecent; c
         <span className="ovw-rq-sep" aria-hidden>
           ·
         </span>
-        <span className="ovw-rq-ago" title={new Date(r.at).toLocaleString()}>
+        <span className="ovw-rq-ago" title={timestamp}>
           {timeAgo(r.at)}
         </span>
       </p>
     </div>
   );
 
+  const footer = (
+    <div className="row" style={{ gap: 8, width: "100%", justifyContent: "flex-end" }}>
+      <CopyButton value={diagSummary} label="复制排障摘要" />
+      <CopyButton value={redactedCurl} label="复制脱敏 cURL" />
+    </div>
+  );
+
   return (
-    <Drawer label={`请求详情 ${model}`} onClose={onClose} head={head} modeless className="ovw-rq-drawer">
+    <Drawer label={`请求详情 ${model}`} onClose={onClose} head={head} footer={footer} modeless className="ovw-rq-drawer">
       <FieldGrid fields={route} />
       <FieldGrid fields={spent} />
     </Drawer>

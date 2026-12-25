@@ -61,6 +61,10 @@ pub const TRAE: ChannelId = "trae";
 pub const CATPAW: ChannelId = "catpaw";
 /// Amazon Quick（AWS Quick / QuickWork）独立号池通道（`amazon-quick/`）。
 pub const AMAZON_QUICK: ChannelId = "amazon-quick";
+/// 阿里通义 Qwen Code CLI 独立号池通道（`qwen-code/`）。
+pub const QWEN_CODE: ChannelId = "qwen-code";
+/// 心流 iFlow CLI 独立号池通道（`iflow/`）。
+pub const IFLOW: ChannelId = "iflow";
 pub const KIRO: ChannelId = "kiro";
 pub const ZCODE: ChannelId = "zcode";
 pub const QODER: ChannelId = "qoder";
@@ -95,6 +99,8 @@ pub fn parse_id(id: &str) -> Option<ChannelId> {
         "trae" | "trae-cn" | "trae-sg" | "trae-solo" => Some(TRAE),
         "catpaw" | "catdesk" | "maozhua" => Some(CATPAW),
         "amazon-quick" | "amazon_quick" | "aws-quick" | "quickwork" | "quick" => Some(AMAZON_QUICK),
+        "qwen-code" | "qwen_code" | "qwencode" => Some(QWEN_CODE),
+        "iflow" | "iflow-cli" | "xinliu" => Some(IFLOW),
         "kiro" => Some(KIRO),
         "zcode" | "glm" => Some(ZCODE),
         "qoder" | "qoder-cn" => Some(QODER),
@@ -108,7 +114,7 @@ pub fn parse_id(id: &str) -> Option<ChannelId> {
 }
 
 /// 设置里能填的通道 id，给报错用。
-pub const KNOWN_IDS: &str = "cursor / chatgpt / grokbot / workbuddy / doubao / loomy / quwork / raccoon / kimicode / codearts / trae / catpaw / amazon-quick / kiro / zcode / qoder / claude / antigravity / provider / mesh";
+pub const KNOWN_IDS: &str = "cursor / chatgpt / grokbot / workbuddy / doubao / loomy / quwork / raccoon / kimicode / codearts / trae / catpaw / amazon-quick / qwen-code / iflow / kiro / zcode / qoder / claude / antigravity / provider / mesh";
 
 /// 目录 / 接入用的主键：`{通道}/{模型}`。已经带了本通道前缀的原样返回，避免叠两层。
 pub fn qualify(channel: &str, model: &str) -> String {
@@ -1055,5 +1061,17 @@ mod tests {
             "cursor/claude-opus-5"
         );
         assert_eq!(qualify("chatgpt", ""), "chatgpt");
+    }
+
+    #[test]
+    fn parse_id_recognizes_qwen_code_and_iflow_aliases() {
+        for raw in ["qwen-code", "qwen_code", "qwencode", "QWEN-CODE"] {
+            assert_eq!(parse_id(raw), Some(QWEN_CODE));
+        }
+        for raw in ["iflow", "iflow-cli", "xinliu", "IFLOW-CLI"] {
+            assert_eq!(parse_id(raw), Some(IFLOW));
+        }
+        assert!(KNOWN_IDS.contains("qwen-code"));
+        assert!(KNOWN_IDS.contains("iflow"));
     }
 }

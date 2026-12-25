@@ -19,8 +19,8 @@
 use crate::state::AppState;
 use aetherhub_core::AppError;
 use aetherhub_gateway::provider::{
-    self, catpaw, codearts, doubao, kimicode, loomy, quwork, raccoon, trae, workbuddy,
-    WORKBUDDY_DEFAULT_BASE_URL_CN, WORKBUDDY_DEFAULT_BASE_URL_INTL,
+    self, catpaw, codearts, doubao, iflow, kimicode, loomy, quwork, qwen_code, raccoon, trae,
+    workbuddy, WORKBUDDY_DEFAULT_BASE_URL_CN, WORKBUDDY_DEFAULT_BASE_URL_INTL,
 };
 use aetherhub_gateway::UpstreamKind;
 use aetherhub_store::activity;
@@ -344,6 +344,8 @@ fn normalize_platform(raw: &str) -> String {
         "xhx" => "raccoon".to_string(),
         "wb" | "codebuddy" => "workbuddy".to_string(),
         "kimi-code" => "kimicode".to_string(),
+        "qwencode" | "qwen_code" => "qwen-code".to_string(),
+        "iflow-cli" | "iflow_cli" | "xinliu" => "iflow".to_string(),
         "amazon_quick" => "amazon-quick".to_string(),
         other => other.to_string(),
     }
@@ -418,6 +420,12 @@ fn resolve_platform_spec(
             mode: LoginMode::CookieCapture,
             start_url: "https://quwork.cn/".into(),
             title: "微服 QuWork 官方隔离登录（推荐优先使用本机桌面端同步）".into(),
+            init_script: Some(LOCALSTORAGE_SENTINEL_SCRIPT),
+        }),
+        "iflow" => Ok(PlatformLaunchSpec {
+            mode: LoginMode::CookieCapture,
+            start_url: iflow::WEBSITE_URL.into(),
+            title: "心流 iFlow 官方隔离登录（登录后自动捕获 BXAuth / API Key 入池）".into(),
             init_script: Some(LOCALSTORAGE_SENTINEL_SCRIPT),
         }),
         "workbuddy" => {
@@ -519,6 +527,31 @@ fn resolve_platform_spec(
             },
             init_script: None,
         }),
+        "qwen-code" => {
+            if let Some(auth_url) = req
+                .authorize_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !(auth_url.starts_with("https://") || auth_url.starts_with("http://")) {
+                    return Err("授权链接必须为合法的 http/https 地址".into());
+                }
+                Ok(PlatformLaunchSpec {
+                    mode: LoginMode::OauthRedirect,
+                    start_url: auth_url.to_string(),
+                    title: "通义 Qwen Code 官方隔离授权窗口".into(),
+                    init_script: None,
+                })
+            } else {
+                Ok(PlatformLaunchSpec {
+                    mode: LoginMode::AssistedConsole,
+                    start_url: qwen_code::WEBSITE.into(),
+                    title: "通义 Qwen Code 隔离登录窗口（推荐优先使用设备码扫码授权）".into(),
+                    init_script: None,
+                })
+            }
+        }
         "amazon-quick" => Ok(PlatformLaunchSpec {
             mode: LoginMode::AssistedConsole,
             start_url: "https://quick.aws.com/".into(),
@@ -548,14 +581,14 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
     'access_token','accessToken','refresh_token','refreshToken',
     'llmToken','llm_token','QURIVS_LLM_API_KEY','X-Passport-Token',
     'passportToken','passport_token','sessionToken','session_token','session',
-    'apiKey','api_key',
+    'apiKey','api_key','BXAuth','bx_auth','bxAuth','bxauth','bx_auth_token',
     'xhx_token','cloudide_token','CloudIdeToken','x-cloudide-token','iCubeAuthInfo'
   ];
   var nestedAuthKeys = [
     'access_token','accessToken','refresh_token','refreshToken',
     'llmToken','llm_token','QURIVS_LLM_API_KEY','X-Passport-Token',
     'passportToken','passport_token','sessionToken','session_token','session',
-    'apiKey','api_key',
+    'apiKey','api_key','BXAuth','bx_auth','bxAuth','bxauth','bx_auth_token',
     'xhx_token','cloudide_token','CloudIdeToken','x-cloudide-token',
     'token','Token','jwt','cookie'
   ];
@@ -568,15 +601,28 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
     var parts = s.split('.');
     return parts.length === 3 && parts[0].length >= 10 && parts[1].length >= 10 && parts[2].length >= 8;
   }
-  function looksUseful(str) {
+  function looksUseful(str, minLen) {
     if (!str || typeof str !== 'string') return false;
     var s = str.trim();
-    if (s.length < 24 || s.length > 16384) return false;
+    var min = typeof minLen === 'number' ? minLen : 24;
+    if (s.length < min || s.length > 16384) return false;
     if (trivialValues[s.toLowerCase()]) return false;
     if (/^\s*$/.test(s) || /[\r\n]/.test(s)) return false;
     if (isJwt(s)) return true;
     if (/\s/.test(s)) return false;
     return true;
+  }
+  function looksUsefulForKey(key, str) {
+    if (!str || typeof str !== 'string') return false;
+    var s = str.trim();
+    var kl = (key || '').toLowerCase();
+    if (kl.indexOf('bxauth') !== -1 || kl.indexOf('bx_auth') !== -1) {
+      return looksUseful(s, 12);
+    }
+    if ((kl === 'apikey' || kl === 'api_key') && s.startsWith('sk-')) {
+      return looksUseful(s, 16);
+    }
+    return looksUseful(s, 24);
   }
   function looksUsefulCookie(str) {
     if (!str || typeof str !== 'string') return false;
@@ -599,8 +645,8 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
         var kl = k.toLowerCase();
         if (kl === 'cookie') {
           if (looksUsefulCookie(v)) return true;
-        } else if (nestedAuthKeys.indexOf(k) !== -1 || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1) {
-          if (looksUseful(v)) return true;
+        } else if (nestedAuthKeys.indexOf(k) !== -1 || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1 || kl.indexOf('bxauth') !== -1 || kl.indexOf('bx_auth') !== -1) {
+          if (looksUsefulForKey(k, v)) return true;
         }
       } else if (v && typeof v === 'object') {
         if (objectHasUsefulAuth(v, depth + 1)) return true;
@@ -643,8 +689,8 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
             }
           } catch (_) {}
         } else {
-          var isStrictTokenKey = isExact || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1;
-          if ((isStrictTokenKey && looksUseful(trimmed)) || isJwt(trimmed)) {
+          var isStrictTokenKey = isExact || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('apikey') !== -1 || kl.indexOf('api_key') !== -1 || kl.indexOf('bxauth') !== -1 || kl.indexOf('bx_auth') !== -1;
+          if ((isStrictTokenKey && looksUsefulForKey(k, trimmed)) || isJwt(trimmed)) {
             found[k] = trimmed;
             hit = true;
             matchedAuth = true;
@@ -1212,6 +1258,38 @@ fn extract_quwork_from_cookie_pairs(pairs: &[(String, String)]) -> Option<String
     Some(Value::Object(obj).to_string())
 }
 
+fn extract_iflow_from_cookie_pairs(pairs: &[(String, String)]) -> Option<String> {
+    let bx_auth = find_cookie_ci(pairs, &["BXAuth", "bx_auth", "bxauth"]).filter(|s| s.len() >= 12);
+    let api_key = find_cookie_ci(pairs, &["apiKey", "api_key"])
+        .filter(|s| s.starts_with("sk-") && s.len() >= 16);
+    if bx_auth.is_none() && api_key.is_none() {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    if let Some(bx) = bx_auth {
+        obj.insert("bx_auth".into(), Value::String(bx.to_string()));
+    }
+    if let Some(key) = api_key {
+        obj.insert("api_key".into(), Value::String(key.to_string()));
+    }
+    if let Some(email) = find_cookie_ci(pairs, &["email", "user_email", "userEmail"]) {
+        obj.insert("email".into(), Value::String(email.to_string()));
+    }
+    if let Some(user_name) = find_cookie_ci(
+        pairs,
+        &["user_name", "userName", "username", "nickname", "nickName"],
+    ) {
+        obj.insert("user_name".into(), Value::String(user_name.to_string()));
+    } else if let Some(uid) = find_cookie_ci(pairs, &["uid", "user_id", "userId"]) {
+        obj.insert("user_name".into(), Value::String(uid.to_string()));
+    }
+    if let Some(phone) = find_cookie_ci(pairs, &["phone", "mobile"]) {
+        obj.insert("phone".into(), Value::String(phone.to_string()));
+    }
+    obj.insert("cookie".into(), Value::String(format_cookie_header(pairs)));
+    Some(Value::Object(obj).to_string())
+}
+
 fn extract_from_cookies_for_platform(
     platform: &str,
     cookies: &[tauri::webview::Cookie<'static>],
@@ -1268,6 +1346,10 @@ fn extract_from_cookies_for_platform(
         "quwork" => {
             let pairs = collect_domain_cookies(cookies, &["quwork.cn"]);
             extract_quwork_from_cookie_pairs(&pairs)
+        }
+        "iflow" => {
+            let pairs = collect_domain_cookies(cookies, &["iflow.cn"]);
+            extract_iflow_from_cookie_pairs(&pairs)
         }
         "workbuddy" => {
             let pairs = collect_domain_cookies(
@@ -1505,6 +1587,37 @@ fn extract_from_sentinel_payload(platform: &str, raw_json: &str) -> Option<Strin
             }
             Some(Value::Object(obj).to_string())
         }
+        "iflow" => {
+            let api_key = find_json_string_recursive(storage, &["apiKey", "api_key"])
+                .filter(|s| s.starts_with("sk-") && s.len() >= 16);
+            let bx_auth = find_json_string_recursive(
+                storage,
+                &["BXAuth", "bx_auth", "bxAuth", "bxauth", "bx_auth_token"],
+            )
+            .filter(|s| s.len() >= 12);
+            if api_key.is_none() && bx_auth.is_none() {
+                return None;
+            }
+            let email = find_json_string_recursive(storage, &["email"]);
+            let user_name = find_json_string_recursive(
+                storage,
+                &["user_name", "userName", "username", "nickname"],
+            );
+            let mut obj = serde_json::Map::new();
+            if let Some(k) = api_key {
+                obj.insert("api_key".into(), Value::String(k));
+            }
+            if let Some(bx) = bx_auth {
+                obj.insert("bx_auth".into(), Value::String(bx));
+            }
+            if let Some(em) = email {
+                obj.insert("email".into(), Value::String(em));
+            }
+            if let Some(un) = user_name {
+                obj.insert("user_name".into(), Value::String(un));
+            }
+            Some(Value::Object(obj).to_string())
+        }
         "workbuddy" => {
             let at =
                 find_json_string_recursive(storage, &["accessToken", "access_token", "token"])?;
@@ -1668,7 +1781,7 @@ async fn verify_captured_credential_liveness(
 ) -> Result<(), String> {
     if !matches!(
         platform,
-        "catpaw" | "raccoon" | "loomy" | "quwork" | "workbuddy"
+        "catpaw" | "raccoon" | "loomy" | "quwork" | "workbuddy" | "iflow"
     ) {
         return Ok(());
     }
@@ -1701,6 +1814,12 @@ async fn verify_captured_credential_liveness(
             let creds = workbuddy::WorkBuddyCredentials::parse(payload);
             if creds.access_token.trim().is_empty() {
                 return Err("尚未检测到有效的 WorkBuddy access_token，等待页面完成登录".into());
+            }
+        }
+        "iflow" => {
+            let creds = iflow::IflowCredentials::parse(payload);
+            if creds.api_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
+                return Err("尚未检测到有效的 iFlow API Key，等待完成换票校验".into());
             }
         }
         _ => {}
@@ -1770,6 +1889,19 @@ async fn verify_captured_credential_liveness(
             let url = key_providers::endpoint(base, ApiFormat::Workbuddy, Endpoint::Models);
             let mut r = client.get(url);
             for (k, v) in workbuddy::build_headers(base, payload) {
+                r = r.header(k, v);
+            }
+            r
+        }
+        "iflow" => {
+            let creds = iflow::IflowCredentials::parse(payload);
+            let url = key_providers::endpoint(
+                iflow::DEFAULT_BASE_URL,
+                ApiFormat::Iflow,
+                Endpoint::Models,
+            );
+            let mut r = client.get(url);
+            for (k, v) in iflow::request_headers(&creds, "webview-iflow") {
                 r = r.header(k, v);
             }
             r
@@ -1906,6 +2038,10 @@ fn extract_platform_identity(platform: &str, payload: &str, base_url: &str) -> O
             .map(|id| format!("trae:{id}")),
         "codearts" => {
             codearts::extract_account_identity(payload).map(|id| format!("codearts:{id}"))
+        }
+        "iflow" => iflow::extract_account_identity(payload).map(|id| format!("iflow:{id}")),
+        "qwen-code" => {
+            qwen_code::extract_account_identity(payload).map(|id| format!("qwen-code:{id}"))
         }
         _ => None,
     }
@@ -2123,6 +2259,281 @@ fn upsert_identity_pool_provider(
     Ok((saved.id, saved.name))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum IflowExchangeOutcome {
+    Success {
+        api_key: String,
+        expire_time: Option<i64>,
+    },
+    Unauthenticated(String),
+    MethodNotAllowed(String),
+    Transient(String),
+}
+
+fn strip_cookie_quotes_local(raw: &str) -> String {
+    let t = raw.trim();
+    t.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(t)
+        .trim()
+        .to_string()
+}
+
+fn strip_bearer_local(raw: &str) -> String {
+    let t = raw.trim();
+    match t.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("bearer ") => t[7..].trim().to_string(),
+        _ => t.to_string(),
+    }
+}
+
+fn is_cookie_deletion_local(raw_set_cookie: &str) -> bool {
+    let lower = raw_set_cookie.to_ascii_lowercase();
+    let Some(first) = raw_set_cookie.split(';').next() else {
+        return true;
+    };
+    let Some((_, val)) = first.split_once('=') else {
+        return true;
+    };
+    if strip_cookie_quotes_local(val).is_empty() {
+        return true;
+    }
+    lower.contains("max-age=0")
+        || lower.contains("max-age=-")
+        || lower.contains("expires=thu, 01 jan 1970")
+}
+
+fn extract_iflow_rotated_bx_auth(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let mut rotated = None;
+    for hv in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(sc) = hv.to_str() else {
+            continue;
+        };
+        if is_cookie_deletion_local(sc) {
+            continue;
+        }
+        let Some(first) = sc.split(';').next().map(str::trim) else {
+            continue;
+        };
+        let Some((k, v)) = first.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("BXAuth") {
+            let val = strip_cookie_quotes_local(v);
+            if !val.is_empty() && !val.contains(['\r', '\n']) {
+                rotated = Some(val);
+            }
+        }
+    }
+    rotated
+}
+
+fn merge_iflow_cookie_header(existing_cookie: Option<&str>, bx_auth: &str) -> String {
+    let bx_pair = format!("BXAuth={bx_auth}");
+    match existing_cookie.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(existing) => provider::merge_cookie_header(existing, std::slice::from_ref(&bx_pair))
+            .unwrap_or_else(|| {
+                existing
+                    .strip_prefix("Cookie:")
+                    .or_else(|| existing.strip_prefix("cookie:"))
+                    .unwrap_or(existing)
+                    .trim()
+                    .to_string()
+            }),
+        None => bx_pair,
+    }
+}
+
+fn parse_iflow_expire_time(val: &Value) -> Option<i64> {
+    let probe = serde_json::json!({ "expire_time": val }).to_string();
+    iflow::IflowCredentials::parse(&probe).expire_time
+}
+
+fn parse_iflow_exchange_response(
+    status: u16,
+    content_type: &str,
+    body: &str,
+) -> IflowExchangeOutcome {
+    if matches!(status, 401 | 403) {
+        return IflowExchangeOutcome::Unauthenticated(format!(
+            "BXAuth Cookie 已失效（HTTP {status}）"
+        ));
+    }
+    if matches!(status, 404 | 405) {
+        return IflowExchangeOutcome::MethodNotAllowed(format!("iFlow 换票接口返回 HTTP {status}"));
+    }
+    if status == 429 || status >= 500 {
+        return IflowExchangeOutcome::Transient(format!(
+            "iFlow 换票接口暂时不可用（HTTP {status}）"
+        ));
+    }
+    if is_html_liveness_response(content_type, body) {
+        return if (200..400).contains(&status) {
+            IflowExchangeOutcome::Unauthenticated("iFlow 换票接口返回 HTML 登录页".into())
+        } else {
+            IflowExchangeOutcome::Transient(format!(
+                "iFlow 换票接口返回 HTML 异常页（HTTP {status}）"
+            ))
+        };
+    }
+    let trimmed = body.trim().trim_start_matches('\u{feff}').trim();
+    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        return if (200..300).contains(&status) {
+            IflowExchangeOutcome::Unauthenticated(format!(
+                "iFlow 换票响应非合法 JSON（HTTP {status}）"
+            ))
+        } else {
+            IflowExchangeOutcome::Transient(format!("iFlow 换票响应非合法 JSON（HTTP {status}）"))
+        };
+    };
+
+    let msg = v
+        .get("message")
+        .or_else(|| v.get("msg"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未知错误");
+
+    if let Some(code_val) = v.get("code") {
+        let numeric_code = code_val
+            .as_i64()
+            .or_else(|| code_val.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+        let code_ok = match code_val {
+            Value::Number(n) => matches!(n.as_i64(), Some(0 | 200)),
+            Value::String(s) => {
+                let t = s.trim();
+                t.is_empty() || t == "0" || t == "200" || t.eq_ignore_ascii_case("ok")
+            }
+            Value::Null => true,
+            _ => false,
+        };
+        if !code_ok {
+            return match numeric_code {
+                Some(404 | 405) => IflowExchangeOutcome::MethodNotAllowed(format!(
+                    "iFlow 换票失败（code={code_val}）：{msg}"
+                )),
+                Some(429 | 500..=599) => IflowExchangeOutcome::Transient(format!(
+                    "iFlow 换票暂时失败（code={code_val}）：{msg}"
+                )),
+                Some(401 | 403) => IflowExchangeOutcome::Unauthenticated(format!(
+                    "iFlow 换票鉴权未通过（code={code_val}）：{msg}"
+                )),
+                _ if (200..400).contains(&status) => IflowExchangeOutcome::Unauthenticated(
+                    format!("iFlow 换票未完成（code={code_val}）：{msg}"),
+                ),
+                _ => IflowExchangeOutcome::Transient(format!(
+                    "iFlow 换票异常（HTTP {status}, code={code_val}）：{msg}"
+                )),
+            };
+        }
+    }
+
+    if v.get("success").and_then(Value::as_bool) == Some(false) {
+        return if (200..400).contains(&status) {
+            IflowExchangeOutcome::Unauthenticated(format!("iFlow 换票失败：{msg}"))
+        } else {
+            IflowExchangeOutcome::Transient(format!("iFlow 换票暂时失败（HTTP {status}）：{msg}"))
+        };
+    }
+
+    let scope = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+    let api_key = ["apiKey", "api_key", "key"].into_iter().find_map(|k| {
+        scope
+            .get(k)
+            .or_else(|| v.get(k))
+            .and_then(Value::as_str)
+            .map(strip_bearer_local)
+            .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
+    });
+    let expire_time = ["expireTime", "expire_time", "expiresAt", "expires_at"]
+        .into_iter()
+        .find_map(|k| scope.get(k).or_else(|| v.get(k)))
+        .and_then(parse_iflow_expire_time);
+
+    match api_key {
+        Some(api_key) => IflowExchangeOutcome::Success {
+            api_key,
+            expire_time,
+        },
+        None if (200..300).contains(&status) => IflowExchangeOutcome::Unauthenticated(format!(
+            "iFlow 换票响应缺少 apiKey（HTTP {status}）"
+        )),
+        None => {
+            IflowExchangeOutcome::Transient(format!("iFlow 换票响应缺少 apiKey（HTTP {status}）"))
+        }
+    }
+}
+
+async fn exchange_iflow_bx_auth_for_webview(
+    client: &reqwest::Client,
+    bx_auth: &str,
+    existing_cookie: Option<&str>,
+    exchange_url: &str,
+    session_scope: &str,
+) -> Result<(String, Option<i64>, Option<String>), String> {
+    let cookie_header = merge_iflow_cookie_header(existing_cookie, bx_auth);
+    let session_id = iflow::deterministic_session_id(session_scope);
+    let mut last_err: Option<String> = None;
+
+    for (idx, method) in [reqwest::Method::GET, reqwest::Method::POST]
+        .into_iter()
+        .enumerate()
+    {
+        let mut req = client
+            .request(method.clone(), exchange_url)
+            .timeout(Duration::from_secs(15))
+            .header("User-Agent", iflow::IFLOW_USER_AGENT)
+            .header("Accept", "application/json")
+            .header("session-id", &session_id)
+            .header("Cookie", &cookie_header);
+        if method == reqwest::Method::POST {
+            req = req.header("Content-Type", "application/json").body("{}");
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("iFlow BXAuth 换票网络请求失败：{e}"))?;
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = resp.text().await.unwrap_or_default();
+
+        match parse_iflow_exchange_response(status, &content_type, &body) {
+            IflowExchangeOutcome::Success {
+                api_key,
+                expire_time,
+            } => {
+                let rotated_bx = extract_iflow_rotated_bx_auth(&headers);
+                return Ok((api_key, expire_time, rotated_bx));
+            }
+            IflowExchangeOutcome::MethodNotAllowed(msg) => {
+                last_err = Some(msg);
+                if idx == 0 {
+                    continue;
+                }
+                return Err(last_err.unwrap_or_default());
+            }
+            IflowExchangeOutcome::Unauthenticated(msg) => {
+                if idx == 0 && (200..300).contains(&status) {
+                    last_err = Some(format!("尚未完成登录校验（{msg}），等待页面完成登录"));
+                    continue;
+                }
+                return Err(format!("尚未完成登录校验（{msg}），等待页面完成登录"));
+            }
+            IflowExchangeOutcome::Transient(msg) => {
+                return Err(msg);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "iFlow BXAuth 换票失败".into()))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn save_captured_credential(
     state: &AppState,
@@ -2230,6 +2641,49 @@ async fn save_captured_credential(
                 payload.trim().to_string(),
             )
         }
+        "iflow" => {
+            let mut parsed = iflow::IflowCredentials::parse(payload);
+            let has_key = parsed
+                .api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_bx = parsed.effective_bx_auth().is_some();
+            if !has_key && !has_bx {
+                return Err("未提取到有效的 iFlow BXAuth Cookie 或 API Key".into());
+            }
+            if !has_key && has_bx {
+                let client = build_liveness_client(proxy_url)?;
+                let bx = parsed.effective_bx_auth().unwrap_or_default();
+                let scope_hash = Uuid::new_v5(&Uuid::NAMESPACE_DNS, bx.as_bytes())
+                    .simple()
+                    .to_string();
+                let exchange_url = iflow::exchange_url_for_base_url(Some(iflow::DEFAULT_BASE_URL));
+                let (api_key, expire_time, rotated_bx) = exchange_iflow_bx_auth_for_webview(
+                    &client,
+                    &bx,
+                    parsed.cookie.as_deref(),
+                    &exchange_url,
+                    &format!("webview-iflow:{scope_hash}"),
+                )
+                .await?;
+                parsed.api_key = Some(api_key);
+                if expire_time.is_some() {
+                    parsed.expire_time = expire_time;
+                }
+                if let Some(rot) = rotated_bx {
+                    parsed.bx_auth = Some(rot.clone());
+                    parsed.cookie = Some(merge_iflow_cookie_header(parsed.cookie.as_deref(), &rot));
+                }
+            }
+            (
+                ApiFormat::Iflow,
+                iflow::LOCAL_PROVIDER_NAME,
+                iflow::DEFAULT_BASE_URL,
+                iflow::WEBSITE_URL,
+                iflow::DEFAULT_MODELS,
+                parsed.to_stored_json(),
+            )
+        }
         "workbuddy" => {
             let parsed = workbuddy::WorkBuddyCredentials::parse(payload);
             if parsed.access_token.is_empty() && parsed.refresh_token.is_none() {
@@ -2277,7 +2731,14 @@ async fn save_captured_credential(
         other => return Err(format!("不支持自动入库的平台：{other}")),
     };
 
-    verify_captured_credential_liveness(platform, realm, &cleaned_secret, proxy_url).await?;
+    let should_check_liveness = platform != "iflow"
+        || iflow::IflowCredentials::parse(&cleaned_secret)
+            .api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if should_check_liveness {
+        verify_captured_credential_liveness(platform, realm, &cleaned_secret, proxy_url).await?;
+    }
 
     let (saved_id, saved_name) = upsert_identity_pool_provider(
         state,
@@ -3601,6 +4062,70 @@ pub async fn webview_login_cancel(
     Ok(())
 }
 
+type DeviceOauthProxyMap = HashMap<String, (Option<String>, Instant)>;
+
+fn device_oauth_proxy_nodes() -> &'static Mutex<DeviceOauthProxyMap> {
+    static MAP: OnceLock<Mutex<DeviceOauthProxyMap>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn device_proxy_key(platform: &str, session_id: &str) -> String {
+    format!("{platform}:{session_id}")
+}
+
+fn remember_device_oauth_proxy(
+    platform: &str,
+    session_id: &str,
+    resolved_node_id: Option<String>,
+    expires_in: u64,
+) {
+    let ttl = expires_in.clamp(60, 86_400).saturating_add(60);
+    let now = Instant::now();
+    let expires_at = now + Duration::from_secs(ttl);
+    let mut map = device_oauth_proxy_nodes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (_, exp)| *exp > now);
+    map.insert(
+        device_proxy_key(platform, session_id),
+        (resolved_node_id, expires_at),
+    );
+}
+
+fn resolve_device_oauth_poll_node(
+    platform: &str,
+    session_id: &str,
+    requested_node_id: Option<&str>,
+    remove: bool,
+) -> Option<String> {
+    let key = device_proxy_key(platform, session_id);
+    let stored = {
+        let mut map = device_oauth_proxy_nodes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = if remove {
+            map.remove(&key)
+        } else {
+            map.get(&key).cloned()
+        };
+        entry
+            .and_then(|(node, exp)| (Instant::now() < exp).then_some(node))
+            .flatten()
+    };
+    let explicit = requested_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "__auto__")
+        .map(str::to_string);
+    stored.or(explicit)
+}
+
+fn clear_device_oauth_proxy(platform: &str, session_id: &str) {
+    device_oauth_proxy_nodes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&device_proxy_key(platform, session_id));
+}
+
 // ---------- Kimi Code 原生 RFC 8628 Device Code OAuth 命令 ----------
 
 #[tauri::command]
@@ -3609,11 +4134,19 @@ pub async fn kimicode_oauth_start(
     realm: Option<String>,
     proxy_node_id: Option<String>,
 ) -> aetherhub_core::Result<kimicode::KimiCodeDeviceStart> {
-    let (_node_id, proxy_url) =
+    let (resolved_node_id, proxy_url) =
         super::accounts::resolve_login_proxy(&state, proxy_node_id, "发起 Kimi Code 设备授权")?;
-    kimicode::start_device_oauth(realm.as_deref().unwrap_or("cn"), proxy_url.as_deref())
-        .await
-        .map_err(AppError::upstream)
+    let started =
+        kimicode::start_device_oauth(realm.as_deref().unwrap_or("cn"), proxy_url.as_deref())
+            .await
+            .map_err(AppError::upstream)?;
+    remember_device_oauth_proxy(
+        "kimicode",
+        &started.session_id,
+        resolved_node_id,
+        started.expires_in,
+    );
+    Ok(started)
 }
 
 #[tauri::command]
@@ -3633,16 +4166,14 @@ pub async fn kimicode_oauth_poll(
     .await
     .map_err(AppError::upstream)?;
     if res.status == "completed" {
+        let resolved_node =
+            resolve_device_oauth_poll_node("kimicode", &session_id, proxy_node_id.as_deref(), true);
         if let (Some(pid), Some(name)) = (res.provider_id.as_deref(), res.name.as_deref()) {
-            let resolved_node = proxy_node_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
             let _ = state.gateway.apply_account_isolation(
                 "kimicode",
                 pid,
                 name,
-                resolved_node,
+                resolved_node.as_deref(),
                 auto_pin_machine_id.unwrap_or(true),
             );
             state.gateway.platform_forget("kimicode", name);
@@ -3654,13 +4185,89 @@ pub async fn kimicode_oauth_poll(
                 "已通过设备授权登录导入 Kimi Code 账号",
             );
         }
+    } else if res.status != "pending" {
+        clear_device_oauth_proxy("kimicode", &session_id);
     }
     Ok(res)
 }
 
 #[tauri::command]
 pub fn kimicode_oauth_cancel(session_id: String) -> bool {
+    clear_device_oauth_proxy("kimicode", &session_id);
     kimicode::cancel_device_oauth(&session_id)
+}
+
+// ---------- 通义 Qwen Code 原生 RFC 8628 Device Code OAuth 命令 ----------
+
+#[tauri::command]
+pub async fn qwencode_oauth_start(
+    state: State<'_, AppState>,
+    proxy_node_id: Option<String>,
+) -> aetherhub_core::Result<qwen_code::QwenCodeDeviceStart> {
+    let (resolved_node_id, proxy_url) =
+        super::accounts::resolve_login_proxy(&state, proxy_node_id, "发起 Qwen Code 设备授权")?;
+    let started = qwen_code::start_device_oauth(proxy_url.as_deref())
+        .await
+        .map_err(AppError::upstream)?;
+    remember_device_oauth_proxy(
+        "qwen-code",
+        &started.session_id,
+        resolved_node_id,
+        started.expires_in,
+    );
+    Ok(started)
+}
+
+#[tauri::command]
+pub async fn qwencode_oauth_poll(
+    state: State<'_, AppState>,
+    session_id: String,
+    account_name: Option<String>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
+) -> aetherhub_core::Result<qwen_code::QwenCodeDevicePoll> {
+    let res = qwen_code::poll_device_oauth(
+        &state.db,
+        state.secrets.as_ref(),
+        &session_id,
+        account_name.as_deref(),
+    )
+    .await
+    .map_err(AppError::upstream)?;
+    if res.status == "completed" {
+        let resolved_node = resolve_device_oauth_poll_node(
+            "qwen-code",
+            &session_id,
+            proxy_node_id.as_deref(),
+            true,
+        );
+        if let (Some(pid), Some(name)) = (res.provider_id.as_deref(), res.name.as_deref()) {
+            let _ = state.gateway.apply_account_isolation(
+                "qwen-code",
+                pid,
+                name,
+                resolved_node.as_deref(),
+                auto_pin_machine_id.unwrap_or(true),
+            );
+            state.gateway.platform_forget("qwen-code", name);
+            state.gateway.platform_forget("provider", name);
+            activity::info(
+                &state.db,
+                "accounts",
+                Some(name),
+                "已通过设备授权登录导入 Qwen Code 账号",
+            );
+        }
+    } else if res.status != "pending" {
+        clear_device_oauth_proxy("qwen-code", &session_id);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn qwencode_oauth_cancel(session_id: String) -> bool {
+    clear_device_oauth_proxy("qwen-code", &session_id);
+    qwen_code::cancel_device_oauth(&session_id)
 }
 
 #[cfg(test)]
@@ -4209,6 +4816,70 @@ mod tests {
     }
 
     #[test]
+    fn iflow_and_qwen_code_specs_and_cookie_capture_work() {
+        let make_req = |platform: &str, authorize_url: Option<&str>| WebviewLoginStartRequest {
+            platform: platform.into(),
+            account_name: None,
+            realm: Some("cn".into()),
+            client_surface: None,
+            proxy_node_id: None,
+            auto_pin_machine_id: None,
+            authorize_url: authorize_url.map(str::to_string),
+            oauth_session_id: None,
+        };
+
+        assert_eq!(normalize_platform("iflow-cli"), "iflow");
+        assert_eq!(normalize_platform("qwencode"), "qwen-code");
+        assert_eq!(normalize_platform("qwen_code"), "qwen-code");
+
+        let iflow_spec = resolve_platform_spec(&make_req("iflow", None), "iflow").unwrap();
+        assert_eq!(iflow_spec.mode, LoginMode::CookieCapture);
+        assert_eq!(iflow_spec.start_url, "https://platform.iflow.cn");
+        assert!(iflow_spec.init_script.is_some());
+
+        let qwen_console =
+            resolve_platform_spec(&make_req("qwen-code", None), "qwen-code").unwrap();
+        assert_eq!(qwen_console.mode, LoginMode::AssistedConsole);
+        assert_eq!(qwen_console.start_url, "https://chat.qwen.ai");
+
+        let qwen_oauth = resolve_platform_spec(
+            &make_req(
+                "qwen-code",
+                Some("https://chat.qwen.ai/authorize?user_code=ABCD"),
+            ),
+            "qwen-code",
+        )
+        .unwrap();
+        assert_eq!(qwen_oauth.mode, LoginMode::OauthRedirect);
+
+        let pairs = vec![("BXAuth".into(), "bxauth_test_123456".into())];
+        let captured = extract_iflow_from_cookie_pairs(&pairs).expect("capture BXAuth cookie");
+        let parsed = iflow::IflowCredentials::parse(&captured);
+        assert_eq!(
+            parsed.effective_bx_auth().as_deref(),
+            Some("bxauth_test_123456")
+        );
+
+        let sentinel_non_sk = serde_json::json!({
+            "storage": { "apiKey": "plain_not_sk_aaa" }
+        })
+        .to_string();
+        assert!(extract_from_sentinel_payload("iflow", &sentinel_non_sk).is_none());
+
+        let sentinel_sk = serde_json::json!({
+            "storage": { "apiKey": "sk-test-iflow-aa" }
+        })
+        .to_string();
+        let extracted = extract_from_sentinel_payload("iflow", &sentinel_sk).expect("sk key");
+        assert_eq!(
+            iflow::IflowCredentials::parse(&extracted)
+                .api_key
+                .as_deref(),
+            Some("sk-test-iflow-aa")
+        );
+    }
+
+    #[test]
     fn extract_request_target_path_supports_absolute_form_uris() {
         assert_eq!(
             extract_request_target_path("/auth/callback?code=123#frag"),
@@ -4331,5 +5002,69 @@ mod tests {
             &[Duration::from_millis(1)]
         ));
         assert!(!active.exists());
+    }
+
+    #[test]
+    fn iflow_cookie_capture_exchange_parser_and_device_proxy_pinning() {
+        let pairs = vec![
+            ("BXAuth".into(), "bxauth_test_aa".into()),
+            ("email".into(), "alice@example.com".into()),
+            ("waf_tag".into(), "keep_me".into()),
+        ];
+        let captured = extract_iflow_from_cookie_pairs(&pairs).expect("capture iflow cookie");
+        let parsed = iflow::IflowCredentials::parse(&captured);
+        assert_eq!(parsed.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(
+            parsed.effective_bx_auth().as_deref(),
+            Some("bxauth_test_aa")
+        );
+
+        assert_eq!(
+            parse_iflow_exchange_response(200, "application/json", "{}"),
+            IflowExchangeOutcome::Unauthenticated("iFlow 换票响应缺少 apiKey（HTTP 200）".into())
+        );
+        assert!(matches!(
+            parse_iflow_exchange_response(503, "text/html", "<html>503</html>"),
+            IflowExchangeOutcome::Transient(_)
+        ));
+        assert!(matches!(
+            parse_iflow_exchange_response(200, "application/json", r#"{"code":405,"msg":"POST"}"#),
+            IflowExchangeOutcome::MethodNotAllowed(_)
+        ));
+        assert_eq!(
+            parse_iflow_exchange_response(
+                200,
+                "application/json",
+                r#"{"success":true,"data":{"apiKey":"sk_test_1","expireTime":1760000000}}"#,
+            ),
+            IflowExchangeOutcome::Success {
+                api_key: "sk_test_1".into(),
+                expire_time: Some(1_760_000_000),
+            }
+        );
+
+        let merged = merge_iflow_cookie_header(Some("waf_tag=keep_me; BXAuth=old_bx"), "new_bx");
+        assert!(merged.contains("waf_tag=keep_me"));
+        assert!(merged.contains("BXAuth=new_bx"));
+        assert!(!merged.contains("old_bx"));
+
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("'BXAuth'"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("'bx_auth'"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("'bxAuth'"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("'bxauth'"));
+
+        remember_device_oauth_proxy("qwen-code", "sess-test-1", Some("node-a".into()), 300);
+        assert_eq!(
+            resolve_device_oauth_poll_node("qwen-code", "sess-test-1", Some("__auto__"), false),
+            Some("node-a".into())
+        );
+        assert_eq!(
+            resolve_device_oauth_poll_node("qwen-code", "sess-test-1", Some("__auto__"), true),
+            Some("node-a".into())
+        );
+        assert_eq!(
+            resolve_device_oauth_poll_node("qwen-code", "sess-test-1", Some("__auto__"), true),
+            None
+        );
     }
 }

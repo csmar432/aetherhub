@@ -73,6 +73,8 @@ const KNOWN_IDS: readonly string[] = [
   "codearts",
   "kimicode",
   "catpaw",
+  "qwen-code",
+  "iflow",
 ];
 
 /**
@@ -119,6 +121,12 @@ const PREFIX_ALIASES: Record<string, LocalChannelId> = {
   "kimi-code": "kimicode",
   catpaw: "catpaw",
   catdesk: "catpaw",
+  "qwen-code": "qwen-code",
+  qwen_code: "qwen-code",
+  qwencode: "qwen-code",
+  iflow: "iflow",
+  "iflow-cli": "iflow",
+  xinliu: "iflow",
   mesh: "mesh",
   p2p: "mesh",
 };

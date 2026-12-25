@@ -230,6 +230,36 @@ const BUILTIN_POOL_DEFAULTS: Record<
     keyPlaceholder: "sessionid=...; ttwid=... 或完整 Cookie / JSON（支持多行粘贴）…",
     hint: "支持豆包工作多模型（DeepSeek / Kimi / GLM / Qwen / 豆包 2.1），支持从上游实时同步最新模型目录。",
   },
+  "qwen-code": {
+    baseUrl: "https://portal.qwen.ai/v1",
+    models: [
+      "qwen3-coder-plus",
+      "qwen3.8-coder-plus",
+      "qwen3.8-max",
+      "qwen3.8-flash",
+      "qwen-vl-max",
+      "coder-model",
+      "vision-model",
+    ],
+    keyPlaceholder: "Qwen Code OAuth Token 或 ~/.qwen/oauth_creds.json（支持多行粘贴）…",
+    hint: "支持通义 Qwen Code RFC 8628 设备码授权与 ~/.qwen 一键同步，凭证兼容 OAuth JSON 或裸 Bearer Token。",
+  },
+  iflow: {
+    baseUrl: "https://apis.iflow.cn/v1",
+    models: [
+      "Qwen3-Coder",
+      "qwen3-coder-plus",
+      "qwen3-235b-a22b-thinking-2507",
+      "kimi-k2",
+      "kimi-k2-0905",
+      "glm-4.6",
+      "glm-5.3",
+      "deepseek-v3.2",
+      "deepseek-r1",
+    ],
+    keyPlaceholder: "sk-... API Key、BXAuth=... Cookie 或 ~/.iflow/settings.json（支持多行粘贴）…",
+    hint: "支持心流 iFlow 隔离窗口 BXAuth 自动捕获与 ~/.iflow 一键同步，凭证兼容 API Key、BXAuth Cookie 与 Netscape/JSON。",
+  },
 };
 
 const MULTILINE_CREDENTIAL_POOLS = new Set<BuiltinPoolCategory>([
@@ -243,6 +273,8 @@ const MULTILINE_CREDENTIAL_POOLS = new Set<BuiltinPoolCategory>([
   "kimicode",
   "raccoon",
   "doubao",
+  "qwen-code",
+  "iflow",
 ]);
 
 function fromProvider(p: KeyProvider | null, defaultCategory?: ProviderCategory): Draft {
@@ -291,6 +323,8 @@ const FORMAT_NAME: Record<ApiFormat, string> = {
   catpaw: "美团 CatPaw (Direct SSE)",
   workbuddy: "WorkBuddy 原生",
   doubao: "豆包桌面端原生",
+  qwen_code: "通义 Qwen Code (OAuth)",
+  iflow: "心流 iFlow (CLI / BXAuth)",
 };
 
 const FORMAT_OPTIONS = FORMAT_ORDER.map((f) => ({

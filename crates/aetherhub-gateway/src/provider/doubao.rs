@@ -2813,13 +2813,13 @@ fn read_doubao_keychain_password() -> Result<String> {
 pub fn probe_local_doubao() -> DoubaoLocalProbe {
     #[cfg(not(target_os = "macos"))]
     {
-        return DoubaoLocalProbe {
+        DoubaoLocalProbe {
             present: false,
             app_version: None,
             cookies_path: None,
             cookie_count: 0,
             message: "当前系统暂不支持直接解密豆包桌面端加密 Cookies，请改用内置「官方隔离窗口登录」（支持扫码/短信验证码）一键接入。".to_string(),
-        };
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2983,11 +2983,11 @@ fn extract_cookies_from_sqlite(
 fn harvest_local_doubao_cookie_header() -> Result<String> {
     #[cfg(not(target_os = "macos"))]
     {
-        return Err(
+        Err(
             AppError::invalid("当前系统暂不支持直接解密读取本机豆包桌面端 Cookies。").with_hint(
                 "请使用内置「官方隔离窗口登录」（支持扫码/短信验证码）一键接入豆包账号。",
             ),
-        );
+        )
     }
 
     #[cfg(target_os = "macos")]

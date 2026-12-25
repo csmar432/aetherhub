@@ -10,7 +10,8 @@ use aetherhub_store::{Db, SecretStore};
 use serde::Serialize;
 
 use super::{
-    amazon_quick, catpaw, codearts, doubao, kimicode, loomy, quwork, raccoon, trae, workbuddy,
+    amazon_quick, catpaw, codearts, doubao, iflow, kimicode, loomy, quwork, qwen_code, raccoon,
+    trae, workbuddy,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +59,8 @@ fn build_radar_items(
     kimi_probe: kimicode::KimiCodeLocalProbe,
     cp_probe: catpaw::CatpawLocalProbe,
     ca_probe: codearts::CodeArtsLocalProbe,
+    qwen_probe: qwen_code::QwenCodeLocalProbe,
+    iflow_probe: iflow::IflowLocalProbe,
 ) -> Vec<LocalClientRadarItem> {
     vec![
         LocalClientRadarItem {
@@ -150,6 +153,24 @@ fn build_radar_items(
             summary: ca_probe.message,
             path: ca_probe.session_path.or(ca_probe.data_dir),
         },
+        LocalClientRadarItem {
+            platform: "qwen-code".into(),
+            name: "通义 Qwen Code CLI".into(),
+            detected: qwen_probe.present,
+            can_one_click: qwen_probe.has_access_token || qwen_probe.has_refresh_token,
+            imported_count: count_format(all, ApiFormat::QwenCode),
+            summary: qwen_probe.message,
+            path: qwen_probe.credentials_path,
+        },
+        LocalClientRadarItem {
+            platform: "iflow".into(),
+            name: "心流 iFlow CLI".into(),
+            detected: iflow_probe.present,
+            can_one_click: iflow_probe.has_api_key || iflow_probe.has_bx_auth,
+            imported_count: count_format(all, ApiFormat::Iflow),
+            summary: iflow_probe.message,
+            path: iflow_probe.settings_path.or(iflow_probe.oauth_path),
+        },
     ]
 }
 
@@ -168,6 +189,8 @@ pub fn scan_local_clients(db: &Db) -> Vec<LocalClientRadarItem> {
         kimicode::probe_local_kimicode(),
         catpaw::probe_local_catpaw(),
         codearts::probe_local_codearts(),
+        qwen_code::probe_local_qwen_code(),
+        iflow::probe_local_iflow(),
     )
 }
 
@@ -285,6 +308,24 @@ pub async fn import_local_client(
                 message: format!("已一键同步本机华为云 CodeArts「{}」", p.name),
             })
         }
+        "qwen-code" | "qwen_code" | "qwencode" => {
+            let p = qwen_code::import_local_qwen_code(db, secrets)?;
+            Ok(LocalClientImportOutcome {
+                platform: "qwen-code".into(),
+                imported: 1,
+                names: vec![p.name.clone()],
+                message: format!("已一键同步本机通义 Qwen Code CLI「{}」", p.name),
+            })
+        }
+        "iflow" | "iflow-cli" | "xinliu" => {
+            let p = iflow::import_local_iflow(db, secrets)?;
+            Ok(LocalClientImportOutcome {
+                platform: "iflow".into(),
+                imported: 1,
+                names: vec![p.name.clone()],
+                message: format!("已一键同步本机心流 iFlow CLI「{}」", p.name),
+            })
+        }
         other => Err(AppError::invalid(format!("不支持一键收割的平台：{other}"))),
     }
 }
@@ -294,10 +335,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn radar_lists_all_10_clients_and_gates_can_one_click_on_real_credentials() {
+    fn radar_lists_all_12_clients_and_gates_can_one_click_on_real_credentials() {
         let db = Db::open_in_memory().unwrap();
         let scanned = scan_local_clients(&db);
-        assert_eq!(scanned.len(), 10);
+        assert_eq!(scanned.len(), 12);
         let platforms: Vec<&str> = scanned.iter().map(|i| i.platform.as_str()).collect();
         for expected in [
             "doubao",
@@ -310,6 +351,8 @@ mod tests {
             "kimicode",
             "catpaw",
             "codearts",
+            "qwen-code",
+            "iflow",
         ] {
             assert!(platforms.contains(&expected), "missing platform {expected}");
         }
@@ -391,8 +434,28 @@ mod tests {
                 encrypted_only: true,
                 message: "encrypted only".into(),
             },
+            qwen_code::QwenCodeLocalProbe {
+                present: true,
+                credentials_path: Some("/tmp/qwen/oauth_creds.json".into()),
+                has_access_token: false,
+                has_refresh_token: false,
+                expired: false,
+                resource_url: None,
+                message: "no token".into(),
+            },
+            iflow::IflowLocalProbe {
+                present: true,
+                settings_path: Some("/tmp/iflow/settings.json".into()),
+                oauth_path: None,
+                has_api_key: false,
+                has_bx_auth: false,
+                expired: false,
+                model_name: None,
+                account_label: None,
+                message: "no cred".into(),
+            },
         );
-        assert_eq!(empty_creds.len(), 10);
+        assert_eq!(empty_creds.len(), 12);
         for item in &empty_creds {
             assert!(
                 !item.can_one_click,
@@ -486,8 +549,28 @@ mod tests {
                 encrypted_only: false,
                 message: "ok".into(),
             },
+            qwen_code::QwenCodeLocalProbe {
+                present: true,
+                credentials_path: Some("/tmp/qwen/oauth_creds.json".into()),
+                has_access_token: true,
+                has_refresh_token: true,
+                expired: false,
+                resource_url: Some("portal.qwen.ai".into()),
+                message: "ok".into(),
+            },
+            iflow::IflowLocalProbe {
+                present: true,
+                settings_path: Some("/tmp/iflow/settings.json".into()),
+                oauth_path: None,
+                has_api_key: false,
+                has_bx_auth: true,
+                expired: false,
+                model_name: Some("qwen3-coder-plus".into()),
+                account_label: Some("alice".into()),
+                message: "ok".into(),
+            },
         );
-        assert_eq!(ready.len(), 10);
+        assert_eq!(ready.len(), 12);
         for item in &ready {
             assert!(
                 item.can_one_click,

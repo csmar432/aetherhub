@@ -29,7 +29,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub mod events {
     pub const OAUTH_STATE: &str = "oauth://state";
@@ -93,6 +94,306 @@ fn opt_arg<T: DeserializeOwned>(args: &Value, key: &str) -> Result<Option<T>> {
 
 fn ok<T: Serialize>(v: T) -> Result<Value> {
     serde_json::to_value(v).map_err(|e| AppError::internal(format!("序列化响应失败：{e}")))
+}
+
+fn resolve_login_proxy(
+    state: &ServerState,
+    proxy_node_id: Option<String>,
+    action_label: &str,
+) -> Result<(Option<String>, Option<String>)> {
+    let raw_node = proxy_node_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let chosen_node_id = if raw_node.as_deref() == Some("__auto__") {
+        let nodes: Vec<_> = aetherhub_store::proxy_nodes::list_nodes(&state.db)
+            .into_iter()
+            .filter(|n| n.enabled)
+            .collect();
+        if nodes.is_empty() {
+            if aetherhub_store::proxy_nodes::strict_isolation_enabled(&state.db) {
+                return Err(AppError::invalid(
+                    "已开启「强隔离守卫」，但代理节点池中没有已启用的节点，请先在「线路与体检」中添加并启用代理节点。",
+                ));
+            }
+            None
+        } else {
+            let bindings = aetherhub_store::proxy_nodes::list_bindings(&state.db);
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for b in bindings {
+                *counts.entry(b.node_id).or_insert(0) += 1;
+            }
+            nodes
+                .into_iter()
+                .min_by_key(|n| counts.get(&n.id).copied().unwrap_or(0))
+                .map(|n| n.id)
+        }
+    } else {
+        raw_node
+    };
+
+    let proxy_url = if let Some(ref nid) = chosen_node_id {
+        let resolved =
+            aetherhub_store::proxy_nodes::resolved_node_url(&state.db, nid).ok_or_else(|| {
+                AppError::invalid(
+                    "所选代理节点不存在或已停用，请先在「线路与体检」中检查节点状态。",
+                )
+            })?;
+        Some(resolved)
+    } else if aetherhub_store::proxy_nodes::strict_isolation_enabled(&state.db) {
+        return Err(AppError::invalid(format!(
+            "已开启「强隔离守卫」：为避免多号共用本机直连 IP，请先选择专属代理节点（或选「自动分配均衡节点」）再{action_label}。"
+        )));
+    } else {
+        state.gateway.settings().proxy_url
+    };
+
+    Ok((chosen_node_id, proxy_url))
+}
+
+fn clean_opt_str(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+type DeviceOauthProxyMap = HashMap<String, (Option<String>, Instant)>;
+
+fn device_oauth_proxy_nodes() -> &'static Mutex<DeviceOauthProxyMap> {
+    static MAP: OnceLock<Mutex<DeviceOauthProxyMap>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn device_proxy_key(platform: &str, session_id: &str) -> String {
+    format!("{platform}:{session_id}")
+}
+
+fn remember_device_oauth_proxy(
+    platform: &str,
+    session_id: &str,
+    resolved_node_id: Option<String>,
+    expires_in: u64,
+) {
+    let ttl = expires_in.clamp(60, 86_400).saturating_add(60);
+    let now = Instant::now();
+    let expires_at = now + Duration::from_secs(ttl);
+    let mut map = device_oauth_proxy_nodes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (_, exp)| *exp > now);
+    map.insert(
+        device_proxy_key(platform, session_id),
+        (resolved_node_id, expires_at),
+    );
+}
+
+fn resolve_device_oauth_poll_node(
+    platform: &str,
+    session_id: &str,
+    requested_node_id: Option<&str>,
+    remove: bool,
+) -> Option<String> {
+    let key = device_proxy_key(platform, session_id);
+    let stored = {
+        let mut map = device_oauth_proxy_nodes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = if remove {
+            map.remove(&key)
+        } else {
+            map.get(&key).cloned()
+        };
+        entry
+            .and_then(|(node, exp)| (Instant::now() < exp).then_some(node))
+            .flatten()
+    };
+    let explicit = requested_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "__auto__")
+        .map(str::to_string);
+    stored.or(explicit)
+}
+
+fn clear_device_oauth_proxy(platform: &str, session_id: &str) {
+    device_oauth_proxy_nodes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&device_proxy_key(platform, session_id));
+}
+
+fn split_multi_items(text: &str) -> Option<Vec<String>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(trimmed) {
+            if arr.len() > 1 {
+                let items: Vec<String> = arr
+                    .into_iter()
+                    .filter_map(|v| serde_json::to_string(&v).ok())
+                    .collect();
+                if items.len() > 1 {
+                    return Some(items);
+                }
+            }
+        }
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(ref map)) = serde_json::from_str::<Value>(trimmed) {
+            for key in ["accounts", "items", "contents", "data"] {
+                if let Some(Value::Array(arr)) = map.get(key) {
+                    if arr.len() > 1 {
+                        let items: Vec<String> = arr
+                            .iter()
+                            .filter_map(|v| serde_json::to_string(v).ok())
+                            .collect();
+                        if items.len() > 1 {
+                            return Some(items);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let values: Vec<Value> = serde_json::Deserializer::from_str(trimmed)
+            .into_iter::<Value>()
+            .filter_map(|r| r.ok())
+            .collect();
+        if values.len() > 1 {
+            let items: Vec<String> = values
+                .into_iter()
+                .filter_map(|v| serde_json::to_string(&v).ok())
+                .collect();
+            if items.len() > 1 {
+                return Some(items);
+            }
+        }
+        return None;
+    }
+    let lines: Vec<String> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    (lines.len() > 1).then_some(lines)
+}
+
+fn build_http_client_for_proxy(proxy_url: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30));
+    match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => {
+            let mut proxy = reqwest::Proxy::all(url)
+                .map_err(|e| AppError::invalid(format!("代理地址格式无效：{e}")))?;
+            if let Some(no_proxy) =
+                reqwest::NoProxy::from_string(aetherhub_gateway::outbound::BYPASS_LOCAL)
+            {
+                proxy = proxy.no_proxy(Some(no_proxy));
+            }
+            builder = builder.no_proxy().proxy(proxy);
+        }
+        None => {
+            builder = builder.no_proxy();
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| AppError::internal(format!("初始化 HTTP 客户端失败：{e}")))
+}
+
+fn has_bare_token_lines(text: &str) -> bool {
+    text.lines().any(|raw_line| {
+        let line = raw_line.trim();
+        if line.is_empty() || line.contains('@') {
+            return false;
+        }
+        let cleaned = line
+            .strip_prefix("WorkosCursorSessionToken=")
+            .unwrap_or(line)
+            .trim();
+        aetherhub_accounts::token::normalize_access(cleaned).is_ok()
+            || aetherhub_accounts::token::looks_like_user_api_key(cleaned)
+    })
+}
+
+async fn resolve_email_from_creds(
+    state: &ServerState,
+    refresh_token: Option<&str>,
+    access_token: Option<&str>,
+    api_key: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<String> {
+    let http = build_http_client_for_proxy(proxy_url)?;
+    for cand in [access_token, refresh_token].into_iter().flatten() {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() {
+            if let Ok(email) =
+                aetherhub_accounts::token::resolve_email_from_token(&http, trimmed).await
+            {
+                return Ok(email);
+            }
+        }
+    }
+    if let Some(key) = api_key
+        .map(str::trim)
+        .filter(|s| aetherhub_accounts::token::looks_like_user_api_key(s))
+    {
+        let jwt = aetherhub_accounts::token::exchange_api_key(&http, key).await?;
+        if let Some(uid) = aetherhub_accounts::token::extract_user_id(&jwt) {
+            if let Ok(existing) = state.accounts.repo.list() {
+                if let Some(found) = existing
+                    .into_iter()
+                    .find(|a| a.workos_user_id.as_deref() == Some(uid.as_str()))
+                {
+                    return Ok(found.email);
+                }
+            }
+            return Ok(format!("{uid}@cursor.api"));
+        }
+    }
+    Err(AppError::invalid(
+        "未能从凭证中自动识别邮箱，请检查 Token 是否有效或手动填写邮箱。",
+    ))
+}
+
+async fn enrich_bare_token_lines(
+    state: &ServerState,
+    text: &str,
+    proxy_url: Option<&str>,
+) -> Result<String> {
+    if !has_bare_token_lines(text) {
+        return Ok(text.to_string());
+    }
+    let _ = build_http_client_for_proxy(proxy_url)?;
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.contains('@') {
+            out.push(raw_line.to_string());
+            continue;
+        }
+        let cleaned = line
+            .strip_prefix("WorkosCursorSessionToken=")
+            .unwrap_or(line)
+            .trim();
+        let is_token = aetherhub_accounts::token::normalize_access(cleaned).is_ok();
+        let is_key = aetherhub_accounts::token::looks_like_user_api_key(cleaned);
+        if is_token || is_key {
+            let resolved = if is_key {
+                resolve_email_from_creds(state, None, None, Some(cleaned), proxy_url).await
+            } else {
+                resolve_email_from_creds(state, None, Some(cleaned), None, proxy_url).await
+            };
+            if let Ok(email) = resolved {
+                out.push(format!("{email}----{cleaned}"));
+                continue;
+            }
+        }
+        out.push(raw_line.to_string());
+    }
+    Ok(out.join("\n"))
 }
 
 fn owner_tag(identity: &AuthIdentity) -> Option<String> {
@@ -371,7 +672,7 @@ pub async fn dispatch_with_identity(
         }
         "bundle_export" => {
             let opts: aetherhub_gateway::BundleExportOptions =
-                serde_json::from_value(args).unwrap_or_default();
+                opt_arg(&args, "options")?.unwrap_or_default();
             let res = state.gateway.export_bundle(opts)?;
             activity::warn(
                 &state.db,
@@ -726,6 +1027,143 @@ pub async fn dispatch_with_identity(
             ok(state.gateway.mint_cursor_jwt(sub_key_id.as_deref())?)
         }
 
+        // ── Kimi Code RFC 8628 设备码 OAuth ─────────────────────────────────
+        "kimicode_oauth_start" => {
+            let realm: Option<String> = opt_arg(&args, "realm")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let (resolved_node_id, proxy_url) =
+                resolve_login_proxy(&state, proxy_node_id, "发起 Kimi Code 设备授权")?;
+            let started = aetherhub_gateway::provider::kimicode::start_device_oauth(
+                realm.as_deref().unwrap_or("cn"),
+                proxy_url.as_deref(),
+            )
+            .await
+            .map_err(AppError::upstream)?;
+            remember_device_oauth_proxy(
+                "kimicode",
+                &started.session_id,
+                resolved_node_id,
+                started.expires_in,
+            );
+            ok(started)
+        }
+        "kimicode_oauth_poll" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            let account_name: Option<String> = opt_arg(&args, "accountName")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
+            let res = aetherhub_gateway::provider::kimicode::poll_device_oauth(
+                &state.db,
+                state.secrets.as_ref(),
+                &session_id,
+                account_name.as_deref(),
+            )
+            .await
+            .map_err(AppError::upstream)?;
+            if res.status == "completed" {
+                let resolved_node = resolve_device_oauth_poll_node(
+                    "kimicode",
+                    &session_id,
+                    proxy_node_id.as_deref(),
+                    true,
+                );
+                if let (Some(pid), Some(name)) = (res.provider_id.as_deref(), res.name.as_deref()) {
+                    let _ = state.gateway.apply_account_isolation(
+                        "kimicode",
+                        pid,
+                        name,
+                        resolved_node.as_deref(),
+                        auto_pin_machine_id.unwrap_or(true),
+                    );
+                    state.gateway.platform_forget("kimicode", name);
+                    state.gateway.platform_forget("provider", name);
+                    activity::info(
+                        &state.db,
+                        "accounts",
+                        Some(name),
+                        "已通过设备授权登录导入 Kimi Code 账号",
+                    );
+                }
+            } else if res.status != "pending" {
+                clear_device_oauth_proxy("kimicode", &session_id);
+            }
+            ok(res)
+        }
+        "kimicode_oauth_cancel" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            clear_device_oauth_proxy("kimicode", &session_id);
+            ok(aetherhub_gateway::provider::kimicode::cancel_device_oauth(
+                &session_id,
+            ))
+        }
+
+        // ── 通义 Qwen Code RFC 8628 设备码 OAuth ────────────────────────────
+        "qwencode_oauth_start" => {
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let (resolved_node_id, proxy_url) =
+                resolve_login_proxy(&state, proxy_node_id, "发起 Qwen Code 设备授权")?;
+            let started =
+                aetherhub_gateway::provider::qwen_code::start_device_oauth(proxy_url.as_deref())
+                    .await
+                    .map_err(AppError::upstream)?;
+            remember_device_oauth_proxy(
+                "qwen-code",
+                &started.session_id,
+                resolved_node_id,
+                started.expires_in,
+            );
+            ok(started)
+        }
+        "qwencode_oauth_poll" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            let account_name: Option<String> = opt_arg(&args, "accountName")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
+            let res = aetherhub_gateway::provider::qwen_code::poll_device_oauth(
+                &state.db,
+                state.secrets.as_ref(),
+                &session_id,
+                account_name.as_deref(),
+            )
+            .await
+            .map_err(AppError::upstream)?;
+            if res.status == "completed" {
+                let resolved_node = resolve_device_oauth_poll_node(
+                    "qwen-code",
+                    &session_id,
+                    proxy_node_id.as_deref(),
+                    true,
+                );
+                if let (Some(pid), Some(name)) = (res.provider_id.as_deref(), res.name.as_deref()) {
+                    let _ = state.gateway.apply_account_isolation(
+                        "qwen-code",
+                        pid,
+                        name,
+                        resolved_node.as_deref(),
+                        auto_pin_machine_id.unwrap_or(true),
+                    );
+                    state.gateway.platform_forget("qwen-code", name);
+                    state.gateway.platform_forget("provider", name);
+                    activity::info(
+                        &state.db,
+                        "accounts",
+                        Some(name),
+                        "已通过设备授权登录导入 Qwen Code 账号",
+                    );
+                }
+            } else if res.status != "pending" {
+                clear_device_oauth_proxy("qwen-code", &session_id);
+            }
+            ok(res)
+        }
+        "qwencode_oauth_cancel" => {
+            let session_id: String = arg(&args, "sessionId")?;
+            clear_device_oauth_proxy("qwen-code", &session_id);
+            ok(aetherhub_gateway::provider::qwen_code::cancel_device_oauth(
+                &session_id,
+            ))
+        }
+
         // ── Cursor 账号池 ───────────────────────────────────────────────────
         "accounts_list" => ok(state.accounts.repo.list_all()?),
         "accounts_set_archived" => {
@@ -761,15 +1199,43 @@ pub async fn dispatch_with_identity(
             let api_key: Option<String> = opt_arg(&args, "apiKey")?;
             let note: Option<String> = opt_arg(&args, "note")?;
             let tag: Option<String> = opt_arg(&args, "tag")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
+            let cleaned_access = access_token.map(|s| {
+                s.trim()
+                    .strip_prefix("WorkosCursorSessionToken=")
+                    .unwrap_or(s.trim())
+                    .to_string()
+            });
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let needs_online_email = email.trim().is_empty();
+            let (resolved_node_id, proxy_url) = if wants_proxy || needs_online_email {
+                resolve_login_proxy(&state, raw_proxy_node.clone(), "添加 Cursor 账号")?
+            } else {
+                (None, None)
+            };
+            let resolved_email = if needs_online_email {
+                resolve_email_from_creds(
+                    &state,
+                    refresh_token.as_deref(),
+                    cleaned_access.as_deref(),
+                    api_key.as_deref(),
+                    proxy_url.as_deref(),
+                )
+                .await?
+            } else {
+                email
+            };
             let tags = tag
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
                 .map(|t| vec![t])
                 .unwrap_or_default();
             let account = state.accounts.repo.upsert(NewAccount {
-                email,
+                email: resolved_email,
                 refresh_token,
-                access_token,
+                access_token: cleaned_access,
                 cursor_password,
                 email_password,
                 recovery_email,
@@ -778,22 +1244,57 @@ pub async fn dispatch_with_identity(
                 source: None,
                 tags,
             })?;
+            if resolved_node_id.is_some() || wants_proxy || auto_pin_machine_id == Some(true) {
+                let _ = state.gateway.apply_account_isolation(
+                    "cursor",
+                    account.id.as_str(),
+                    &account.email,
+                    resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+                    auto_pin_machine_id.unwrap_or(true),
+                );
+            }
             activity::info(&state.db, "accounts", Some(&account.email), "已添加账号");
             ok(account)
         }
         "accounts_parse_dump" => {
             let text: String = arg(&args, "text")?;
-            ok(aetherhub_accounts::preview_import(&text).1)
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let _auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let (_, proxy_url) = if raw_proxy_node.is_some() || has_bare_token_lines(&text) {
+                resolve_login_proxy(&state, raw_proxy_node, "解析 Cursor 凭证")?
+            } else {
+                (None, None)
+            };
+            let enriched = enrich_bare_token_lines(&state, &text, proxy_url.as_deref()).await?;
+            ok(aetherhub_accounts::preview_import(&enriched).1)
         }
         "accounts_import_dump" => {
             let text: String = arg(&args, "text")?;
             let tag: Option<String> = opt_arg(&args, "tag")?;
-            let (accepted, report) = aetherhub_accounts::preview_import(&text);
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let (resolved_node_id, proxy_url) = if wants_proxy || has_bare_token_lines(&text) {
+                resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 Cursor 凭证")?
+            } else {
+                (None, None)
+            };
+            let enriched = enrich_bare_token_lines(&state, &text, proxy_url.as_deref()).await?;
+            let (accepted, report) = aetherhub_accounts::preview_import(&enriched);
             let mut imported = 0u32;
             let skipped = report.rejected_count;
             let mut failures = Vec::new();
             let mut ids = Vec::new();
             let tag = tag.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+            let node_for_isolation = if raw_proxy_node.as_deref() == Some("__auto__") {
+                Some("__auto__")
+            } else {
+                resolved_node_id.as_deref()
+            };
+            let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+            let auto_pin = auto_pin_machine_id.unwrap_or(true);
             for parsed in accepted {
                 let email = parsed.email.clone();
                 let mut new_account: NewAccount = parsed.into();
@@ -802,6 +1303,15 @@ pub async fn dispatch_with_identity(
                 }
                 match state.accounts.repo.upsert(new_account) {
                     Ok(account) => {
+                        if should_isolate {
+                            let _ = state.gateway.apply_account_isolation(
+                                "cursor",
+                                account.id.as_str(),
+                                &account.email,
+                                node_for_isolation,
+                                auto_pin,
+                            );
+                        }
                         imported += 1;
                         ids.push(account.id.to_string());
                     }
@@ -1035,6 +1545,9 @@ pub async fn dispatch_with_identity(
         }
         "accounts_start_oauth" => {
             let email: String = arg(&args, "email")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let (resolved_node_id, proxy_url) =
+                resolve_login_proxy(&state, proxy_node_id, "发起 Cursor 授权")?;
             let session = Arc::new(OauthSession::start());
             let handle = session.handle();
             state
@@ -1048,9 +1561,10 @@ pub async fn dispatch_with_identity(
                 let http = state_bg.accounts.http().clone();
                 let hub = state_bg.events.clone();
                 let result = session
-                    .poll(
+                    .poll_with_proxy(
                         &http,
                         aetherhub_accounts::DEFAULT_TIMEOUT,
+                        proxy_url.as_deref(),
                         &|st: OauthState| {
                             hub.emit(events::OAUTH_STATE, st);
                         },
@@ -1058,8 +1572,21 @@ pub async fn dispatch_with_identity(
                     .await;
                 state_bg.oauth.lock().expect("oauth lock").remove(&uuid);
                 match result {
-                    Ok(tokens) => match state_bg.accounts.complete_oauth(&email, &tokens).await {
+                    Ok(tokens) => match state_bg
+                        .accounts
+                        .complete_oauth_with_proxy(&email, &tokens, proxy_url.as_deref())
+                        .await
+                    {
                         Ok(account) => {
+                            if resolved_node_id.is_some() {
+                                let _ = state_bg.gateway.apply_account_isolation(
+                                    "cursor",
+                                    account.id.as_str(),
+                                    &account.email,
+                                    resolved_node_id.as_deref(),
+                                    true,
+                                );
+                            }
                             activity::info(
                                 &state_bg.db,
                                 "accounts",
@@ -1236,10 +1763,17 @@ pub async fn dispatch_with_identity(
         }
         "chatgpt_login_start" => {
             let note: Option<String> = opt_arg(&args, "note")?;
-            let handle = state.chatgpt.start_login(note).await?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let (resolved_node_id, proxy_url) =
+                resolve_login_proxy(&state, proxy_node_id, "发起 ChatGPT 授权")?;
+            let handle = state
+                .chatgpt
+                .start_login_with_proxy(note, proxy_url)
+                .await?;
             activity::info(&state.db, "chatgpt", None, "发起 ChatGPT 授权");
             if handle.callback_listening {
                 let chatgpt = state.chatgpt.clone();
+                let gateway = state.gateway.clone();
                 let db = state.db.clone();
                 let hub = state.events.clone();
                 let session_id = handle.session_id.clone();
@@ -1250,6 +1784,15 @@ pub async fn dispatch_with_identity(
                         })
                         .await;
                     if let Ok(up) = result {
+                        if resolved_node_id.is_some() {
+                            let _ = gateway.apply_account_isolation(
+                                "chatgpt",
+                                up.account.id.as_str(),
+                                &up.account.label(),
+                                resolved_node_id.as_deref(),
+                                true,
+                            );
+                        }
                         activity::info(
                             &db,
                             "chatgpt",
@@ -1265,7 +1808,26 @@ pub async fn dispatch_with_identity(
         "chatgpt_login_complete" => {
             let session_id: String = arg(&args, "sessionId")?;
             let callback: String = arg(&args, "callback")?;
-            let up = state.chatgpt.complete_login(&session_id, &callback).await?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let (resolved_node_id, proxy_url) = if raw_proxy_node.is_some() {
+                resolve_login_proxy(&state, raw_proxy_node, "完成 ChatGPT 授权")?
+            } else {
+                (None, None)
+            };
+            let up = state
+                .chatgpt
+                .complete_login_with_proxy(&session_id, &callback, proxy_url.as_deref())
+                .await?;
+            if resolved_node_id.is_some() {
+                let _ = state.gateway.apply_account_isolation(
+                    "chatgpt",
+                    up.account.id.as_str(),
+                    &up.account.label(),
+                    resolved_node_id.as_deref(),
+                    true,
+                );
+            }
             activity::info(
                 &state.db,
                 "chatgpt",
@@ -1285,11 +1847,32 @@ pub async fn dispatch_with_identity(
             Ok(Value::Null)
         }
         "chatgpt_import_codex_cli" => {
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let (resolved_node_id, proxy_url) = if wants_proxy {
+                resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 Codex CLI 账号")?
+            } else {
+                (None, None)
+            };
             let home = std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| state.home_dir.join(".codex"));
-            let up = state.chatgpt.import_codex_cli(&home).await?;
+            let up = state
+                .chatgpt
+                .import_codex_cli_with_proxy(&home, proxy_url.as_deref())
+                .await?;
+            if resolved_node_id.is_some() || wants_proxy || auto_pin_machine_id == Some(true) {
+                let _ = state.gateway.apply_account_isolation(
+                    "chatgpt",
+                    up.account.id.as_str(),
+                    &up.account.label(),
+                    resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+                    auto_pin_machine_id.unwrap_or(true),
+                );
+            }
             activity::info(
                 &state.db,
                 "chatgpt",
@@ -1301,7 +1884,148 @@ pub async fn dispatch_with_identity(
         "chatgpt_import_text" => {
             let text: String = arg(&args, "text")?;
             let note: Option<String> = opt_arg(&args, "note")?;
-            let out = state.chatgpt.import_dump(&text, note.as_deref()).await?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+            let auto_pin = auto_pin_machine_id.unwrap_or(true);
+            let out = if raw_proxy_node.as_deref() == Some("__auto__") {
+                if let Some(items) = split_multi_items(&text) {
+                    let mut combined = aetherhub_chatgpt::ImportOutcome {
+                        created: 0,
+                        updated: 0,
+                        failed: 0,
+                        errors: Vec::new(),
+                    };
+                    for item in &items {
+                        let (resolved_node_id, proxy_url) = resolve_login_proxy(
+                            &state,
+                            raw_proxy_node.clone(),
+                            "导入 ChatGPT 凭证",
+                        )?;
+                        match state
+                            .chatgpt
+                            .import_text_with_proxy(item, note.as_deref(), proxy_url.as_deref())
+                            .await
+                        {
+                            Ok(up) => {
+                                if up.created {
+                                    combined.created += 1;
+                                } else {
+                                    combined.updated += 1;
+                                }
+                                if should_isolate || resolved_node_id.is_some() {
+                                    let _ = state.gateway.apply_account_isolation(
+                                        "chatgpt",
+                                        up.account.id.as_str(),
+                                        &up.account.label(),
+                                        resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+                                        auto_pin,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                combined.failed += 1;
+                                combined.errors.push(err.message);
+                            }
+                        }
+                    }
+                    if combined.accepted() == 0 {
+                        let detail = combined
+                            .errors
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "没有可用的凭证。".into());
+                        return Err(AppError::invalid(format!("一个都没导进去。{detail}")).with_hint(
+                            "检查是不是 OAuth 的 auth.json / refresh token；Agent Identity 和 session cookie 进不来。",
+                        ));
+                    }
+                    combined
+                } else {
+                    let (resolved_node_id, proxy_url) =
+                        resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 ChatGPT 凭证")?;
+                    let before: HashMap<String, String> = state
+                        .chatgpt
+                        .list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|a| (a.id.as_str().to_string(), a.updated_at))
+                        .collect();
+                    let out = state
+                        .chatgpt
+                        .import_dump_with_proxy(&text, note.as_deref(), proxy_url.as_deref())
+                        .await?;
+                    if should_isolate && out.accepted() > 0 {
+                        let node_for_isolation = if out.accepted() > 1 {
+                            Some("__auto__")
+                        } else {
+                            resolved_node_id.as_deref()
+                        };
+                        if let Ok(after) = state.chatgpt.list() {
+                            for acct in after {
+                                let id_str = acct.id.as_str();
+                                let is_touched = match before.get(id_str) {
+                                    None => true,
+                                    Some(prev_updated) => prev_updated != &acct.updated_at,
+                                };
+                                if is_touched {
+                                    let _ = state.gateway.apply_account_isolation(
+                                        "chatgpt",
+                                        id_str,
+                                        &acct.label(),
+                                        node_for_isolation,
+                                        auto_pin,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    out
+                }
+            } else {
+                let (resolved_node_id, proxy_url) = if wants_proxy {
+                    resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 ChatGPT 凭证")?
+                } else {
+                    (None, None)
+                };
+                let before: HashMap<String, String> = if should_isolate {
+                    state
+                        .chatgpt
+                        .list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|a| (a.id.as_str().to_string(), a.updated_at))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+                let out = state
+                    .chatgpt
+                    .import_dump_with_proxy(&text, note.as_deref(), proxy_url.as_deref())
+                    .await?;
+                if should_isolate && out.accepted() > 0 {
+                    if let Ok(after) = state.chatgpt.list() {
+                        for acct in after {
+                            let id_str = acct.id.as_str();
+                            let is_touched = match before.get(id_str) {
+                                None => true,
+                                Some(prev_updated) => prev_updated != &acct.updated_at,
+                            };
+                            if is_touched {
+                                let _ = state.gateway.apply_account_isolation(
+                                    "chatgpt",
+                                    id_str,
+                                    &acct.label(),
+                                    resolved_node_id.as_deref(),
+                                    auto_pin,
+                                );
+                            }
+                        }
+                    }
+                }
+                out
+            };
             activity::info(
                 &state.db,
                 "chatgpt",
@@ -1397,8 +2121,13 @@ pub async fn dispatch_with_identity(
         "kiro_social_start" => {
             let provider: Option<String> = opt_arg(&args, "provider")?;
             let note: Option<String> = opt_arg(&args, "note")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
             let prov = provider.unwrap_or_else(|| "Google".to_string());
-            let handle = state.kiro.start_social_login(&prov, note)?;
+            let (_resolved_node_id, proxy_url) =
+                resolve_login_proxy(&state, proxy_node_id, "发起 Kiro 社交授权")?;
+            let handle = state
+                .kiro
+                .start_social_login_with_proxy(&prov, note, proxy_url)?;
             activity::info(
                 &state.db,
                 "kiro",
@@ -1410,10 +2139,26 @@ pub async fn dispatch_with_identity(
         "kiro_social_complete" => {
             let session_id: String = arg(&args, "sessionId")?;
             let callback: String = arg(&args, "callback")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let (resolved_node_id, proxy_url) = if raw_proxy_node.is_some() {
+                resolve_login_proxy(&state, raw_proxy_node, "完成 Kiro 社交授权")?
+            } else {
+                (None, None)
+            };
             let up = state
                 .kiro
-                .complete_social_login(&session_id, &callback)
+                .complete_social_login_with_proxy(&session_id, &callback, proxy_url.as_deref())
                 .await?;
+            if resolved_node_id.is_some() {
+                let _ = state.gateway.apply_account_isolation(
+                    "kiro",
+                    up.account.id.as_str(),
+                    &up.account.label(),
+                    resolved_node_id.as_deref(),
+                    true,
+                );
+            }
             activity::info(
                 &state.db,
                 "kiro",
@@ -1429,9 +2174,13 @@ pub async fn dispatch_with_identity(
         }
         "kiro_login_start" => {
             let note: Option<String> = opt_arg(&args, "note")?;
-            let handle = state.kiro.start_login(note).await?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let (resolved_node_id, proxy_url) =
+                resolve_login_proxy(&state, proxy_node_id, "发起 Kiro 授权")?;
+            let handle = state.kiro.start_login_with_proxy(note, proxy_url).await?;
             activity::info(&state.db, "kiro", None, "发起 Kiro 设备码授权");
             let kiro = state.kiro.clone();
+            let gateway = state.gateway.clone();
             let db = state.db.clone();
             let hub = state.events.clone();
             let session_id = handle.session_id.clone();
@@ -1442,6 +2191,15 @@ pub async fn dispatch_with_identity(
                     })
                     .await
                 {
+                    if resolved_node_id.is_some() {
+                        let _ = gateway.apply_account_isolation(
+                            "kiro",
+                            up.account.id.as_str(),
+                            &up.account.label(),
+                            resolved_node_id.as_deref(),
+                            true,
+                        );
+                    }
                     activity::info(&db, "kiro", Some(&up.account.label()), "已添加 Kiro 账号");
                 }
             });
@@ -1453,13 +2211,34 @@ pub async fn dispatch_with_identity(
             Ok(Value::Null)
         }
         "kiro_import_cli" => {
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let (resolved_node_id, proxy_url) = if wants_proxy {
+                resolve_login_proxy(&state, raw_proxy_node.clone(), "从本机导入 Kiro 账号")?
+            } else {
+                (None, None)
+            };
             let path = state
                 .home_dir
                 .join(".aws")
                 .join("sso")
                 .join("cache")
                 .join("kiro-auth-token.json");
-            let up = state.kiro.import_kiro_cli(&path).await?;
+            let up = state
+                .kiro
+                .import_kiro_cli_with_proxy(&path, proxy_url.as_deref())
+                .await?;
+            if resolved_node_id.is_some() || wants_proxy || auto_pin_machine_id == Some(true) {
+                let _ = state.gateway.apply_account_isolation(
+                    "kiro",
+                    up.account.id.as_str(),
+                    &up.account.label(),
+                    resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+                    auto_pin_machine_id.unwrap_or(true),
+                );
+            }
             activity::info(
                 &state.db,
                 "kiro",
@@ -1471,7 +2250,97 @@ pub async fn dispatch_with_identity(
         "kiro_import_text" => {
             let text: String = arg(&args, "text")?;
             let note: Option<String> = opt_arg(&args, "note")?;
-            let report = state.kiro.import_dump(&text, note.as_deref()).await?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let (resolved_node_id, proxy_url) = if wants_proxy {
+                resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 Kiro 凭证")?
+            } else {
+                (None, None)
+            };
+            let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+            let auto_pin = auto_pin_machine_id.unwrap_or(true);
+            let trimmed = text.trim();
+            if proxy_url.is_some() && (trimmed.starts_with("kiro://") || trimmed.contains("code="))
+            {
+                if let Ok(up) = state
+                    .kiro
+                    .complete_social_login_with_proxy("", trimmed, proxy_url.as_deref())
+                    .await
+                {
+                    if should_isolate {
+                        let _ = state.gateway.apply_account_isolation(
+                            "kiro",
+                            up.account.id.as_str(),
+                            &up.account.label(),
+                            resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+                            auto_pin,
+                        );
+                    }
+                    activity::info(
+                        &state.db,
+                        "kiro",
+                        Some(&up.account.label()),
+                        "已导入 Kiro 账号",
+                    );
+                    return ok(up.account);
+                }
+            }
+            let before: HashMap<String, String> = if should_isolate {
+                state
+                    .kiro
+                    .list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|a| (a.id.as_str().to_string(), a.updated_at))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            let report = state
+                .kiro
+                .import_dump_with_proxy(&text, note.as_deref(), proxy_url.as_deref())
+                .await?;
+            let node_for_isolation =
+                if raw_proxy_node.as_deref() == Some("__auto__") && report.accepted > 1 {
+                    Some("__auto__")
+                } else {
+                    resolved_node_id.as_deref()
+                };
+            if should_isolate {
+                let mut isolated_report_acct = false;
+                if let Ok(after) = state.kiro.list() {
+                    for acct in after {
+                        let id_str = acct.id.as_str();
+                        let is_touched = match before.get(id_str) {
+                            None => true,
+                            Some(prev_updated) => prev_updated != &acct.updated_at,
+                        };
+                        if is_touched {
+                            if id_str == report.account.id.as_str() {
+                                isolated_report_acct = true;
+                            }
+                            let _ = state.gateway.apply_account_isolation(
+                                "kiro",
+                                id_str,
+                                &acct.label(),
+                                node_for_isolation,
+                                auto_pin,
+                            );
+                        }
+                    }
+                }
+                if !isolated_report_acct {
+                    let _ = state.gateway.apply_account_isolation(
+                        "kiro",
+                        report.account.id.as_str(),
+                        &report.account.label(),
+                        node_for_isolation,
+                        auto_pin,
+                    );
+                }
+            }
             activity::info(
                 &state.db,
                 "kiro",
@@ -1528,8 +2397,36 @@ pub async fn dispatch_with_identity(
         })),
         "zcode_import_client" => {
             let note: Option<String> = opt_arg(&args, "note")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
             let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let (resolved_node_id, _proxy_url) = if wants_proxy {
+                resolve_login_proxy(&state, raw_proxy_node.clone(), "从本机导入 ZCode 账号")?
+            } else {
+                (None, None)
+            };
             let report = state.zcode.import_from_client(note.as_deref())?;
+            let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+            if should_isolate {
+                let node_for_isolation =
+                    if raw_proxy_node.as_deref() == Some("__auto__") && report.accounts.len() > 1 {
+                        Some("__auto__")
+                    } else {
+                        resolved_node_id.as_deref().or(raw_proxy_node.as_deref())
+                    };
+                let auto_pin = auto_pin_machine_id.unwrap_or(true);
+                for a in &report.accounts {
+                    let _ = state.gateway.apply_account_isolation(
+                        "zcode",
+                        a.id.as_str(),
+                        &a.label(),
+                        node_for_isolation,
+                        auto_pin,
+                    );
+                }
+            }
             for a in &report.accounts {
                 activity::info(
                     &state.db,
@@ -1544,12 +2441,40 @@ pub async fn dispatch_with_identity(
             let text: String = arg(&args, "text")?;
             let provider: Option<String> = opt_arg(&args, "provider")?;
             let note: Option<String> = opt_arg(&args, "note")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
             let provider = provider
                 .as_deref()
                 .map(ZcodeProvider::parse)
                 .unwrap_or(ZcodeProvider::Zai);
             let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let (resolved_node_id, _proxy_url) = if wants_proxy {
+                resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 ZCode 凭证")?
+            } else {
+                (None, None)
+            };
             let report = state.zcode.import_text(&text, provider, note.as_deref())?;
+            let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+            if should_isolate {
+                let node_for_isolation =
+                    if raw_proxy_node.as_deref() == Some("__auto__") && report.accounts.len() > 1 {
+                        Some("__auto__")
+                    } else {
+                        resolved_node_id.as_deref().or(raw_proxy_node.as_deref())
+                    };
+                let auto_pin = auto_pin_machine_id.unwrap_or(true);
+                for a in &report.accounts {
+                    let _ = state.gateway.apply_account_isolation(
+                        "zcode",
+                        a.id.as_str(),
+                        &a.label(),
+                        node_for_isolation,
+                        auto_pin,
+                    );
+                }
+            }
             for a in &report.accounts {
                 activity::info(&state.db, "zcode", Some(&a.label()), "已导入 ZCode 账号");
             }
@@ -1596,19 +2521,100 @@ pub async fn dispatch_with_identity(
             let text: String = arg(&args, "text")?;
             let backend: Option<String> = opt_arg(&args, "backend")?;
             let note: Option<String> = opt_arg(&args, "note")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
             let backend = backend
                 .as_deref()
                 .map(QoderBackend::parse)
                 .unwrap_or(QoderBackend::Global);
             let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            let report = state
-                .qoder
-                .import_text(&text, backend, note.as_deref())
-                .await?;
-            for a in &report.accounts {
-                activity::info(&state.db, "qoder", Some(&a.label()), "已导入 Qoder 账号");
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+            let auto_pin = auto_pin_machine_id.unwrap_or(true);
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .collect();
+            if lines.is_empty() {
+                let report = state
+                    .qoder
+                    .import_text_with_proxy(&text, backend, note.as_deref(), None)
+                    .await?;
+                return ok(report);
             }
-            ok(report)
+            let mut combined = aetherhub_qoder::service::ImportReport {
+                accounts: Vec::new(),
+                created: 0,
+                updated: 0,
+                skipped: Vec::new(),
+            };
+            for line in &lines {
+                let (resolved_node_id, proxy_url) = if wants_proxy {
+                    resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 Qoder PAT")?
+                } else {
+                    (None, None)
+                };
+                match state
+                    .qoder
+                    .import_text_with_proxy(line, backend, note.as_deref(), proxy_url.as_deref())
+                    .await
+                {
+                    Ok(part) => {
+                        combined.created += part.created;
+                        combined.updated += part.updated;
+                        for a in part.accounts {
+                            if should_isolate || resolved_node_id.is_some() {
+                                let _ = state.gateway.apply_account_isolation(
+                                    "qoder",
+                                    a.id.as_str(),
+                                    &a.label(),
+                                    resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+                                    auto_pin,
+                                );
+                            }
+                            activity::info(
+                                &state.db,
+                                "qoder",
+                                Some(&a.label()),
+                                "已导入 Qoder 账号",
+                            );
+                            combined.accounts.push(a);
+                        }
+                        for why in part.skipped {
+                            activity::warn(
+                                &state.db,
+                                "qoder",
+                                None,
+                                format!("有一条没导进来：{why}"),
+                            );
+                            combined.skipped.push(why);
+                        }
+                    }
+                    Err(err) => {
+                        if lines.len() == 1 {
+                            return Err(err);
+                        }
+                        activity::warn(
+                            &state.db,
+                            "qoder",
+                            None,
+                            format!("有一条没导进来：{}", err.message),
+                        );
+                        combined.skipped.push(err.message);
+                    }
+                }
+            }
+            if combined.accounts.is_empty() {
+                let why = combined.skipped.join("；");
+                return Err(AppError::invalid(if why.is_empty() {
+                    "没有导入到任何 Qoder 账号。".to_string()
+                } else {
+                    format!("没有导入到任何 Qoder 账号：{why}")
+                }));
+            }
+            ok(combined)
         }
         "qoder_remove" => {
             let id = QoderAccountId::from_raw(arg::<String>(&args, "id")?);
@@ -1649,11 +2655,15 @@ pub async fn dispatch_with_identity(
         "claude_list" => ok(state.claude.list()?),
         "claude_login_start" => {
             let note: Option<String> = opt_arg(&args, "note")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
             let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            let started = state.claude.start_login(note).await?;
+            let (resolved_node_id, proxy_url) =
+                resolve_login_proxy(&state, proxy_node_id, "发起 Claude 授权")?;
+            let started = state.claude.start_login_with_proxy(note, proxy_url).await?;
             activity::info(&state.db, "claude", None, "发起 Claude 授权");
             if started.callback_listening {
                 let claude = state.claude.clone();
+                let gateway = state.gateway.clone();
                 let db = state.db.clone();
                 let hub = state.events.clone();
                 let session_id = started.login_id.clone();
@@ -1664,6 +2674,15 @@ pub async fn dispatch_with_identity(
                         })
                         .await
                     {
+                        if resolved_node_id.is_some() {
+                            let _ = gateway.apply_account_isolation(
+                                "claude",
+                                account.id.as_str(),
+                                &account.label,
+                                resolved_node_id.as_deref(),
+                                true,
+                            );
+                        }
                         activity::info(
                             &db,
                             "claude",
@@ -1682,9 +2701,90 @@ pub async fn dispatch_with_identity(
         "claude_import_text" => {
             let text: String = arg(&args, "text")?;
             let note: Option<String> = opt_arg(&args, "note")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
             let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            let report = state.claude.import_text(&text, note.as_deref()).await?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+            let auto_pin = auto_pin_machine_id.unwrap_or(true);
+            if raw_proxy_node.as_deref() == Some("__auto__") {
+                if let Some(items) = split_multi_items(&text) {
+                    let mut combined = aetherhub_claude::ImportReport {
+                        accounts: Vec::new(),
+                        skipped: Vec::new(),
+                    };
+                    for item in &items {
+                        let (resolved_node_id, proxy_url) = resolve_login_proxy(
+                            &state,
+                            raw_proxy_node.clone(),
+                            "导入 Claude 凭证",
+                        )?;
+                        match state
+                            .claude
+                            .import_text_with_proxy(item, note.as_deref(), proxy_url.as_deref())
+                            .await
+                        {
+                            Ok(part) => {
+                                for a in part.accounts {
+                                    if should_isolate || resolved_node_id.is_some() {
+                                        let _ = state.gateway.apply_account_isolation(
+                                            "claude",
+                                            a.id.as_str(),
+                                            &a.label,
+                                            resolved_node_id
+                                                .as_deref()
+                                                .or(raw_proxy_node.as_deref()),
+                                            auto_pin,
+                                        );
+                                    }
+                                    activity::info(
+                                        &state.db,
+                                        "claude",
+                                        Some(&a.label),
+                                        "已添加 Claude 账号",
+                                    );
+                                    combined.accounts.push(a);
+                                }
+                                combined.skipped.extend(part.skipped);
+                            }
+                            Err(err) => {
+                                combined.skipped.push(err.message);
+                            }
+                        }
+                    }
+                    if combined.accounts.is_empty() {
+                        let detail = combined.skipped.first().cloned().unwrap_or_default();
+                        return Err(AppError::invalid(format!("Claude 凭证导入失败：{detail}")));
+                    }
+                    return ok(combined);
+                }
+            }
+            let (resolved_node_id, proxy_url) = if wants_proxy {
+                resolve_login_proxy(&state, raw_proxy_node.clone(), "导入 Claude 凭证")?
+            } else {
+                (None, None)
+            };
+            let report = state
+                .claude
+                .import_text_with_proxy(&text, note.as_deref(), proxy_url.as_deref())
+                .await?;
+            let node_for_isolation =
+                if raw_proxy_node.as_deref() == Some("__auto__") && report.accounts.len() > 1 {
+                    Some("__auto__")
+                } else {
+                    resolved_node_id.as_deref()
+                };
             for a in &report.accounts {
+                if should_isolate {
+                    let _ = state.gateway.apply_account_isolation(
+                        "claude",
+                        a.id.as_str(),
+                        &a.label,
+                        node_for_isolation,
+                        auto_pin,
+                    );
+                }
                 activity::info(&state.db, "claude", Some(&a.label), "已添加 Claude 账号");
             }
             ok(report)
@@ -1692,9 +2792,38 @@ pub async fn dispatch_with_identity(
         "claude_probe_local" => ok(state.claude.probe_local()),
         "claude_import_local" => {
             let note: Option<String> = opt_arg(&args, "note")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
             let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            let report = state.claude.import_local(note.as_deref()).await?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let (resolved_node_id, proxy_url) = if wants_proxy {
+                resolve_login_proxy(&state, raw_proxy_node.clone(), "从本机导入 Claude 账号")?
+            } else {
+                (None, None)
+            };
+            let report = state
+                .claude
+                .import_local_with_proxy(note.as_deref(), proxy_url.as_deref())
+                .await?;
+            let node_for_isolation =
+                if raw_proxy_node.as_deref() == Some("__auto__") && report.accounts.len() > 1 {
+                    Some("__auto__")
+                } else {
+                    resolved_node_id.as_deref().or(raw_proxy_node.as_deref())
+                };
+            let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+            let auto_pin = auto_pin_machine_id.unwrap_or(true);
             for a in &report.accounts {
+                if should_isolate {
+                    let _ = state.gateway.apply_account_isolation(
+                        "claude",
+                        a.id.as_str(),
+                        &a.label,
+                        node_for_isolation,
+                        auto_pin,
+                    );
+                }
                 activity::info(
                     &state.db,
                     "claude",
@@ -1743,8 +2872,14 @@ pub async fn dispatch_with_identity(
         "antigravity_list" => ok(state.antigravity.list()?),
         "antigravity_login_start" => {
             let note: Option<String> = opt_arg(&args, "note")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
             let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            let started = state.antigravity.start_login(note).await?;
+            let (resolved_node_id, proxy_url) =
+                resolve_login_proxy(&state, proxy_node_id, "发起 Antigravity 授权")?;
+            let started = state
+                .antigravity
+                .start_login_with_proxy(note, proxy_url)
+                .await?;
             activity::info(
                 &state.db,
                 "antigravity",
@@ -1753,6 +2888,7 @@ pub async fn dispatch_with_identity(
             );
             if started.callback_listening {
                 let antigravity = state.antigravity.clone();
+                let gateway = state.gateway.clone();
                 let db = state.db.clone();
                 let hub = state.events.clone();
                 let session_id = started.login_id.clone();
@@ -1763,6 +2899,15 @@ pub async fn dispatch_with_identity(
                         })
                         .await
                     {
+                        if resolved_node_id.is_some() {
+                            let _ = gateway.apply_account_isolation(
+                                "antigravity",
+                                account.id.as_str(),
+                                &account.label,
+                                resolved_node_id.as_deref(),
+                                true,
+                            );
+                        }
                         activity::info(
                             &db,
                             "antigravity",
@@ -1781,21 +2926,86 @@ pub async fn dispatch_with_identity(
         "antigravity_import_text" => {
             let text: String = arg(&args, "text")?;
             let note: Option<String> = opt_arg(&args, "note")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
             let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            let account = state.antigravity.import_text(&text, note).await?;
-            activity::info(
-                &state.db,
-                "antigravity",
-                Some(&account.label),
-                "已添加 Google Antigravity 账号",
-            );
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let should_isolate = wants_proxy || auto_pin_machine_id == Some(true);
+            let auto_pin = auto_pin_machine_id.unwrap_or(true);
+            let accounts = state
+                .antigravity
+                .import_text_batch_with_proxy(
+                    &text,
+                    note,
+                    || {
+                        if wants_proxy {
+                            resolve_login_proxy(
+                                &state,
+                                raw_proxy_node.clone(),
+                                "导入 Antigravity 凭证",
+                            )
+                        } else {
+                            Ok((None, None))
+                        }
+                    },
+                    |account, resolved_node_id| {
+                        if should_isolate || resolved_node_id.is_some() {
+                            let _ = state.gateway.apply_account_isolation(
+                                "antigravity",
+                                account.id.as_str(),
+                                &account.label,
+                                resolved_node_id.or(raw_proxy_node.as_deref()),
+                                auto_pin,
+                            );
+                        }
+                        activity::info(
+                            &state.db,
+                            "antigravity",
+                            Some(&account.label),
+                            "已添加 Google Antigravity 账号",
+                        );
+                    },
+                )
+                .await?;
+            let account = accounts.into_iter().last().ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "未导入到任何 Google Antigravity 账号",
+                )
+            })?;
             ok(account)
         }
         "antigravity_probe_local" => ok(state.antigravity.probe_local().await?),
         "antigravity_import_local" => {
             let note: Option<String> = opt_arg(&args, "note")?;
+            let proxy_node_id: Option<String> = opt_arg(&args, "proxyNodeId")?;
+            let auto_pin_machine_id: Option<bool> = opt_arg(&args, "autoPinMachineId")?;
             let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            let account = state.antigravity.import_local(note).await?;
+            let raw_proxy_node = clean_opt_str(proxy_node_id);
+            let wants_proxy = raw_proxy_node.is_some();
+            let (resolved_node_id, proxy_url) = if wants_proxy {
+                resolve_login_proxy(
+                    &state,
+                    raw_proxy_node.clone(),
+                    "从本机导入 Antigravity 账号",
+                )?
+            } else {
+                (None, None)
+            };
+            let account = state
+                .antigravity
+                .import_local_with_proxy(note, proxy_url.as_deref())
+                .await?;
+            if resolved_node_id.is_some() || wants_proxy || auto_pin_machine_id == Some(true) {
+                let _ = state.gateway.apply_account_isolation(
+                    "antigravity",
+                    account.id.as_str(),
+                    &account.label,
+                    resolved_node_id.as_deref().or(raw_proxy_node.as_deref()),
+                    auto_pin_machine_id.unwrap_or(true),
+                );
+            }
             activity::info(
                 &state.db,
                 "antigravity",
@@ -1895,8 +3105,14 @@ pub async fn dispatch_with_identity(
             let saved = key_providers::save(&state.db, state.secrets.as_ref(), input)?;
             if let Some(old) = &before {
                 state.gateway.platform_forget("provider", &old.name);
+                if let Some(pool_id) = old.api_format.builtin_pool_id() {
+                    state.gateway.platform_forget(pool_id, &old.name);
+                }
             }
             state.gateway.platform_forget("provider", &saved.name);
+            if let Some(pool_id) = saved.api_format.builtin_pool_id() {
+                state.gateway.platform_forget(pool_id, &saved.name);
+            }
             activity::info(
                 &state.db,
                 "provider",
@@ -1914,15 +3130,21 @@ pub async fn dispatch_with_identity(
             let enabled: bool = arg(&args, "enabled")?;
             let saved = key_providers::set_enabled(&state.db, &id, enabled)?;
             state.gateway.platform_forget("provider", &saved.name);
+            if let Some(pool_id) = saved.api_format.builtin_pool_id() {
+                state.gateway.platform_forget(pool_id, &saved.name);
+            }
             ok(saved)
         }
         "key_providers_delete" => {
             let id: String = arg(&args, "id")?;
-            let name = key_providers::get(&state.db, &id).map(|p| p.name).ok();
+            let before = key_providers::get(&state.db, &id).ok();
+            let name = before.as_ref().map(|p| p.name.clone());
             key_providers::delete(&state.db, state.secrets.as_ref(), &id)?;
-            state
-                .gateway
-                .forget_account("provider", &id, name.as_deref().unwrap_or(""));
+            let label = name.as_deref().unwrap_or("");
+            state.gateway.forget_account("provider", &id, label);
+            if let Some(pool_id) = before.as_ref().and_then(|p| p.api_format.builtin_pool_id()) {
+                state.gateway.forget_account(pool_id, &id, label);
+            }
             activity::info(
                 &state.db,
                 "provider",

@@ -161,14 +161,14 @@ async fn respond(stream: &mut TcpStream, status: u16, text: &str) -> std::io::Re
         _ => "Not Found",
     };
     let body = format!(
-        "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>Nexus</title>\
+        "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>AetherHub</title>\
          <style>body{{font:15px/1.6 -apple-system,system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#0f1115;color:#e6e6e6}}\
          main{{max-width:28em;padding:2em;text-align:center}}h1{{font-size:18px;margin:0 0 .5em}}</style></head>\
          <body><main><h1>{}</h1><p>{}</p></main></body></html>",
         if status == 200 {
-            "Nexus · Claude 授权"
+            "AetherHub · Claude 授权"
         } else {
-            "Nexus"
+            "AetherHub"
         },
         html_escape(text)
     );

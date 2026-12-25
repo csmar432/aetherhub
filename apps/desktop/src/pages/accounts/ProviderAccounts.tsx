@@ -1,8 +1,8 @@
 /**
- * 账号页的品牌化号源视图：承载 10 大内置协议号池（Amazon Quick / Trae IDE / Loomy / QuWork /
- * 商汤小浣熊 / 华为 CodeArts / Kimi Code / 美团 CatPaw / WorkBuddy / 豆包）与 API 渠道（15 预设）。
+ * 账号页的品牌化号源视图：承载 12 大内置协议号池（Amazon Quick / Trae IDE / Loomy / QuWork /
+ * 商汤小浣熊 / 华为 CodeArts / Kimi Code / 美团 CatPaw / WorkBuddy / 豆包 / 通义 Qwen Code / 心流 iFlow）与 API 渠道（21 预设）。
  *
- * - 每个内置号池顶部提供能力驱动的标准化引导条（一键同步本机客户端 / 豆包内置扫码 / 折叠批量粘贴）；
+ * - 每个内置号池顶部提供能力驱动的标准化引导条（一键同步本机客户端 / 扫码与设备码登录 / 折叠批量粘贴）；
  * - 实时按对应通道读取网关接力状态（冷却 / 当前主用 / 耗尽）；
  * - 每张号卡页脚内联展示专属代理线路与固定机器码风控标签（含强隔离未绑线路拦截预警）。
  */
@@ -20,6 +20,7 @@ import type {
   KeyProvider,
   KimiCodeDeviceStart,
   LoomyWechatQrStart,
+  QwenCodeDeviceStart,
   RaccoonQrStart,
   WebviewLoginStatusView,
 } from "../../ipc/types";
@@ -74,8 +75,10 @@ type FormatFilter = "all" | ApiFormat;
 type DoubaoLoginTab = "webview" | "qr" | "sms";
 type LoomyLoginTab = "wechat_qr" | "sms" | "webview";
 type RaccoonLoginTab = "webview" | "wechat_qr";
+type DeviceOauthPlatform = "kimicode" | "qwen-code";
+type DeviceOauthSession = KimiCodeDeviceStart | QwenCodeDeviceStart;
 
-/** 支持「官方隔离窗口登录」直捕入池的内置号池（豆包已有专属三模登录面板，Kimi Code 走原生设备码授权）。 */
+/** 支持「官方隔离窗口登录」直捕入池的内置号池（豆包已有专属三模登录面板，Kimi Code / Qwen Code 走原生设备码授权）。 */
 const WEBVIEW_POOL_CATEGORIES = new Set<BuiltinPoolCategory>([
   "catpaw",
   "raccoon",
@@ -85,6 +88,7 @@ const WEBVIEW_POOL_CATEGORIES = new Set<BuiltinPoolCategory>([
   "trae",
   "codearts",
   "amazon-quick",
+  "iflow",
 ]);
 
 /** 支持积分/额度只读同步的内置号池。 */
@@ -97,6 +101,8 @@ const QUOTA_CAPABLE_POOLS = new Set<BuiltinPoolCategory>([
   "doubao",
   "codearts",
   "kimicode",
+  "qwen-code",
+  "iflow",
 ]);
 
 /** 支持每日签到/福利领取的内置号池（Kimi Code 仅支持额度同步，无每日签到接口）。 */
@@ -245,6 +251,18 @@ const BRAND_PASTE_META: Record<BuiltinPoolCategory, BrandPasteMeta> = {
     pasteHint:
       "提取路径：推荐直接用上方「隔离窗口 / 扫码登录」或「一键同步本机」；手动提取可在 doubao.com 开发者工具 Network 复制含 sessionid 与 ttwid 的 Cookie。",
   },
+  "qwen-code": {
+    subtitle: "支持免装 CLI 直接设备码授权（二维码扫码 / 隔离窗口 / 无痕浏览器）、实时额度同步与一键同步本机 ~/.qwen 凭证。",
+    pastePlaceholder: 'qwen-1----{"access_token":"...","refresh_token":"..."}\n或直接粘贴 ~/.qwen/oauth_creds.json / 裸 Token',
+    pasteHint:
+      "提取路径：推荐直接用上方「设备码登录（免装 CLI）」或「一键同步本机 ~/.qwen」；手动提取可读取 ~/.qwen/oauth_creds.json，支持 备注----Token 或整段 JSON。",
+  },
+  iflow: {
+    subtitle: "支持官方隔离窗口自动捕获 BXAuth 会话换取 API Key、一键同步本机 ~/.iflow 凭证，以及批量粘贴 API Key / Cookie。",
+    pastePlaceholder: "iflow-1----sk-...\niflow-2----BXAuth=...\n或直接粘贴 ~/.iflow/settings.json",
+    pasteHint:
+      "推荐使用上方「官方隔离窗口登录」（自动捕获 BXAuth）或「一键同步本机 ~/.iflow」；手动粘贴支持 sk-... API Key、BXAuth=... Cookie、Netscape Cookie 行或 ~/.iflow/settings.json。",
+  },
 };
 
 function categoryOf(p: KeyProvider): ProviderCategory {
@@ -285,11 +303,13 @@ export function ProviderAccounts({
   const brandPasteMeta: BrandPasteMeta | null = isBuiltinPool ? BRAND_PASTE_META[category] : null;
   const regionOptions = metaEntry?.regionOptions;
   const canLocalHarvest = Boolean(metaEntry?.capabilities.localHarvest);
-  const hasQr = Boolean(metaEntry?.capabilities.qrLogin);
+  const hasDoubaoQr = category === "doubao" && Boolean(metaEntry?.capabilities.qrLogin);
   const hasWebviewPool = isBuiltinPool && WEBVIEW_POOL_CATEGORIES.has(category);
   const isQuotaCapable = isBuiltinPool && QUOTA_CAPABLE_POOLS.has(category);
   const isCheckinCapable = isBuiltinPool && CHECKIN_CAPABLE_POOLS.has(category);
-  const isKimiCode = category === "kimicode";
+  const isQwenCode = category === "qwen-code";
+  const isDeviceOauthPool = category === "kimicode" || isQwenCode;
+  const deviceOauthLabel = isQwenCode ? "Qwen Code" : "Kimi Code";
 
   const [view, setView] = useState<View>("all");
   const [query, setQuery] = useState("");
@@ -368,19 +388,21 @@ export function ProviderAccounts({
   const [raccoonQrStatus, setRaccoonQrStatus] = useState<string>("idle");
   const [raccoonQrMessage, setRaccoonQrMessage] = useState("");
 
-  // Kimi Code 原生设备码 OAuth 状态（免装 CLI）
-  const [kimiOpen, setKimiOpen] = useState(false);
-  const [kimiName, setKimiName] = useState("");
-  const [kimiBusy, setKimiBusy] = useState(false);
-  const [kimiSession, setKimiSession] = useState<KimiCodeDeviceStart | null>(null);
-  const [kimiStatus, setKimiStatus] = useState<string>("idle");
-  const [kimiMessage, setKimiMessage] = useState("");
-  const kimiSessionRef = useRef<KimiCodeDeviceStart | null>(null);
-  kimiSessionRef.current = kimiSession;
-  const kimiNameRef = useRef(kimiName);
-  kimiNameRef.current = kimiName;
-  const kimiProxyRef = useRef<string | null>(null);
-  const kimiWvSessionRef = useRef<string | null>(null);
+  // Kimi Code / Qwen Code 原生设备码 OAuth 状态（免装 CLI，支持扫码 + 隔离窗口）
+  const [deviceOpen, setDeviceOpen] = useState(false);
+  const [deviceName, setDeviceName] = useState("");
+  const [deviceBusy, setDeviceBusy] = useState(false);
+  const [deviceSession, setDeviceSession] = useState<DeviceOauthSession | null>(null);
+  const [deviceStatus, setDeviceStatus] = useState<string>("idle");
+  const [deviceMessage, setDeviceMessage] = useState("");
+  const deviceSessionRef = useRef<DeviceOauthSession | null>(null);
+  deviceSessionRef.current = deviceSession;
+  const devicePlatformRef = useRef<DeviceOauthPlatform | null>(null);
+  const deviceGenRef = useRef(0);
+  const deviceNameRef = useRef(deviceName);
+  deviceNameRef.current = deviceName;
+  const deviceProxyRef = useRef<string | null>(null);
+  const deviceWvSessionRef = useRef<string | null>(null);
   const poolRiskRef = useRef(poolRisk);
   poolRiskRef.current = poolRisk;
   const loomyNameRef = useRef(loomyName);
@@ -412,20 +434,27 @@ export function ProviderAccounts({
     setQrStatus("idle");
   }, []);
 
-  const cancelActiveKimi = useCallback(() => {
-    const active = kimiSessionRef.current;
+  const cancelActiveDeviceOauth = useCallback(() => {
+    deviceGenRef.current += 1;
+    const active = deviceSessionRef.current;
+    const activePlat = devicePlatformRef.current;
     if (active?.sessionId) {
-      kimiSessionRef.current = null;
-      void gateway.kimicodeOauthCancel(active.sessionId).catch(() => {});
+      deviceSessionRef.current = null;
+      const cancelCall =
+        activePlat === "qwen-code"
+          ? gateway.qwencodeOauthCancel(active.sessionId)
+          : gateway.kimicodeOauthCancel(active.sessionId);
+      void cancelCall.catch(() => {});
     }
-    if (kimiWvSessionRef.current) {
-      const wvId = kimiWvSessionRef.current;
-      kimiWvSessionRef.current = null;
+    devicePlatformRef.current = null;
+    if (deviceWvSessionRef.current) {
+      const wvId = deviceWvSessionRef.current;
+      deviceWvSessionRef.current = null;
       void gateway.webviewLoginCancel(wvId).catch(() => {});
     }
-    kimiProxyRef.current = null;
-    setKimiSession(null);
-    setKimiStatus("idle");
+    deviceProxyRef.current = null;
+    setDeviceSession(null);
+    setDeviceStatus("idle");
   }, []);
 
   const resetLoomyQrState = useCallback((opts?: { keepMessage?: boolean }) => {
@@ -450,18 +479,24 @@ export function ProviderAccounts({
     raccoonQrProxyRef.current = null;
   }, []);
 
-  // 组件卸载时确保清理残留的豆包扫码与 Kimi Code 设备码会话
+  // 组件卸载时确保清理残留的豆包扫码与设备码 OAuth 会话
   useEffect(() => () => {
+    deviceGenRef.current += 1;
     const active = qrSessionRef.current;
     if (active?.sessionId) {
       void gateway.cancelDoubaoQrLogin(active.sessionId).catch(() => {});
     }
-    const kimiActive = kimiSessionRef.current;
-    if (kimiActive?.sessionId) {
-      void gateway.kimicodeOauthCancel(kimiActive.sessionId).catch(() => {});
+    const deviceActive = deviceSessionRef.current;
+    const devicePlat = devicePlatformRef.current;
+    if (deviceActive?.sessionId) {
+      const cancelCall =
+        devicePlat === "qwen-code"
+          ? gateway.qwencodeOauthCancel(deviceActive.sessionId)
+          : gateway.kimicodeOauthCancel(deviceActive.sessionId);
+      void cancelCall.catch(() => {});
     }
-    if (kimiWvSessionRef.current) {
-      void gateway.webviewLoginCancel(kimiWvSessionRef.current).catch(() => {});
+    if (deviceWvSessionRef.current) {
+      void gateway.webviewLoginCancel(deviceWvSessionRef.current).catch(() => {});
     }
   }, []);
 
@@ -510,16 +545,16 @@ export function ProviderAccounts({
     setWebviewOpen(false);
     setRegionKey(channelMeta(category)?.regionOptions?.[0]?.value ?? "cn");
     cancelActiveQr();
-    cancelActiveKimi();
+    cancelActiveDeviceOauth();
     resetLoomyQrState();
     resetRaccoonQrState();
     setQrOpen(false);
     setDoubaoAutoLaunchNonce(0);
     setDoubaoTab("webview");
     setQrMessage("");
-    setKimiOpen(false);
-    setKimiName("");
-    setKimiMessage("");
+    setDeviceOpen(false);
+    setDeviceName("");
+    setDeviceMessage("");
     setSmsSessionId(null);
     setSmsCode("");
     setSmsMessage("");
@@ -534,7 +569,7 @@ export function ProviderAccounts({
     setLoomySmsMessage("");
     setRaccoonTab("webview");
     setRaccoonName("");
-  }, [category, cancelActiveQr, cancelActiveKimi, resetLoomyQrState, resetRaccoonQrState]);
+  }, [category, cancelActiveQr, cancelActiveDeviceOauth, resetLoomyQrState, resetRaccoonQrState]);
 
   const reloadStatus = useCallback(async () => {
     try {
@@ -978,80 +1013,116 @@ export function ProviderAccounts({
     };
   }, [qrOpen, doubaoTab, qrSession, qrStatus, load, triggerProviderModelSync, triggerCatalogRefresh, triggerSilentQuotaSync]);
 
-  // Kimi Code 设备码发起与自动轮询（串行 setTimeout + Ref，输入备注不重置定时器、慢代理不叠发）
-  async function startKimiDeviceOauth() {
-    cancelActiveKimi();
-    setKimiBusy(true);
-    setKimiStatus("loading");
-    setKimiMessage("正在向 Kimi Code 官方申请设备授权码…");
+  // Kimi Code / Qwen Code 设备码发起与自动轮询（串行 setTimeout + Ref，输入备注不重置定时器、慢代理不叠发）
+  async function startDeviceOauth() {
+    if (!isDeviceOauthPool) return;
+    const targetPlatform: DeviceOauthPlatform = isQwenCode ? "qwen-code" : "kimicode";
+    const targetLabel = targetPlatform === "qwen-code" ? "Qwen Code" : "Kimi Code";
+    cancelActiveDeviceOauth();
+    const gen = deviceGenRef.current;
+    setDeviceBusy(true);
+    setDeviceStatus("loading");
+    setDeviceMessage(`正在向 ${targetLabel} 官方申请设备授权码…`);
     try {
       const chosenNode = poolRiskRef.current.proxyNodeId.trim() || null;
-      const started = await gateway.kimicodeOauthStart(regionKey, chosenNode);
-      kimiProxyRef.current = chosenNode;
-      setKimiSession(started);
-      kimiSessionRef.current = started;
-      setKimiStatus("pending");
-      setKimiMessage("请在隔离窗口或无痕浏览器中打开授权页并确认授权，完成后将自动写入 Kimi Code 号池。");
+      const started =
+        targetPlatform === "qwen-code"
+          ? await gateway.qwencodeOauthStart(chosenNode)
+          : await gateway.kimicodeOauthStart(regionKey, chosenNode);
+      if (deviceGenRef.current !== gen) {
+        const cancelCall =
+          targetPlatform === "qwen-code"
+            ? gateway.qwencodeOauthCancel(started.sessionId)
+            : gateway.kimicodeOauthCancel(started.sessionId);
+        void cancelCall.catch(() => {});
+        return;
+      }
+      devicePlatformRef.current = targetPlatform;
+      deviceProxyRef.current = chosenNode;
+      setDeviceSession(started);
+      deviceSessionRef.current = started;
+      setDeviceStatus("pending");
+      setDeviceMessage(`请使用手机扫码或在隔离窗口 / 无痕浏览器确认授权，完成后将自动写入 ${targetLabel} 号池。`);
     } catch (err) {
+      if (deviceGenRef.current !== gen) return;
       const detail = errorText(err);
-      kimiProxyRef.current = null;
-      setKimiStatus("error");
-      setKimiMessage(detail);
-      toast.error("发起 Kimi Code 设备码授权失败", { detail });
+      devicePlatformRef.current = null;
+      deviceProxyRef.current = null;
+      setDeviceStatus("error");
+      setDeviceMessage(detail);
+      toast.error(`发起 ${targetLabel} 设备码授权失败`, { detail });
     } finally {
-      setKimiBusy(false);
+      if (deviceGenRef.current === gen) setDeviceBusy(false);
     }
   }
 
-  async function openKimiInWebview() {
-    if (!kimiSession) return;
+  async function openDeviceInWebview() {
+    if (!deviceSession) return;
+    const gen = deviceGenRef.current;
+    const targetPlatform: DeviceOauthPlatform = devicePlatformRef.current ?? (isQwenCode ? "qwen-code" : "kimicode");
+    const targetLabel = targetPlatform === "qwen-code" ? "Qwen Code" : "Kimi Code";
     try {
-      if (kimiWvSessionRef.current) {
-        await gateway.webviewLoginCancel(kimiWvSessionRef.current).catch(() => {});
-        kimiWvSessionRef.current = null;
+      if (deviceWvSessionRef.current) {
+        const prevWvId = deviceWvSessionRef.current;
+        deviceWvSessionRef.current = null;
+        await gateway.webviewLoginCancel(prevWvId).catch(() => {});
+        if (deviceGenRef.current !== gen) return;
       }
       const wv = await gateway.webviewLoginStart({
-        platform: "kimicode",
-        authorizeUrl: kimiSession.verificationUriComplete,
-        proxyNodeId: kimiProxyRef.current ?? (poolRiskRef.current.proxyNodeId.trim() || null),
+        platform: targetPlatform,
+        authorizeUrl: deviceSession.verificationUriComplete,
+        proxyNodeId: deviceProxyRef.current ?? (poolRiskRef.current.proxyNodeId.trim() || null),
         autoPinMachineId: poolRiskRef.current.autoPinMachineId,
-        oauthSessionId: kimiSession.sessionId,
+        oauthSessionId: deviceSession.sessionId,
       });
-      kimiWvSessionRef.current = wv.sessionId;
+      if (deviceGenRef.current !== gen) {
+        void gateway.webviewLoginCancel(wv.sessionId).catch(() => {});
+        return;
+      }
+      deviceWvSessionRef.current = wv.sessionId;
     } catch (err) {
-      toast.error("打开 Kimi Code 隔离窗口失败", { detail: errorText(err) });
+      if (deviceGenRef.current !== gen) return;
+      toast.error(`打开 ${targetLabel} 隔离窗口失败`, { detail: errorText(err) });
     }
   }
 
   useEffect(() => {
-    if (!kimiOpen || !kimiSession?.sessionId) return;
+    if (!deviceOpen || !deviceSession?.sessionId) return;
     let alive = true;
     let timerId: number | null = null;
-    const sid = kimiSession.sessionId;
-    let delaySecs = Math.max(2, kimiSession.interval || 5);
+    const sid = deviceSession.sessionId;
+    const activePlat: DeviceOauthPlatform = devicePlatformRef.current ?? "kimicode";
+    const activeLabel = activePlat === "qwen-code" ? "Qwen Code" : "Kimi Code";
+    let delaySecs = Math.max(2, deviceSession.interval || 5);
 
     const pollOnce = async () => {
       try {
-        const res = await gateway.kimicodeOauthPoll({
+        const pollInput = {
           sessionId: sid,
-          accountName: kimiNameRef.current.trim() || null,
-          proxyNodeId: kimiProxyRef.current ?? (poolRiskRef.current.proxyNodeId.trim() || null),
+          accountName: deviceNameRef.current.trim() || null,
+          proxyNodeId: deviceProxyRef.current ?? (poolRiskRef.current.proxyNodeId.trim() || null),
           autoPinMachineId: poolRiskRef.current.autoPinMachineId,
-        });
+        };
+        const res =
+          activePlat === "qwen-code"
+            ? await gateway.qwencodeOauthPoll(pollInput)
+            : await gateway.kimicodeOauthPoll(pollInput);
         if (!alive) return;
         if (res.interval && res.interval > delaySecs) {
           delaySecs = res.interval;
         }
-        if (res.message) setKimiMessage(res.message);
+        if (res.message) setDeviceMessage(res.message);
         if (res.status === "completed") {
-          kimiSessionRef.current = null;
-          kimiProxyRef.current = null;
-          setKimiSession(null);
-          setKimiStatus("completed");
-          setKimiName("");
-          if (kimiWvSessionRef.current) {
-            const wvId = kimiWvSessionRef.current;
-            kimiWvSessionRef.current = null;
+          deviceSessionRef.current = null;
+          devicePlatformRef.current = null;
+          deviceProxyRef.current = null;
+          setDeviceSession(null);
+          setDeviceStatus("completed");
+          setDeviceMessage("");
+          setDeviceName("");
+          if (deviceWvSessionRef.current) {
+            const wvId = deviceWvSessionRef.current;
+            deviceWvSessionRef.current = null;
             void gateway.webviewLoginCancel(wvId).catch(() => {});
           }
           await load();
@@ -1060,33 +1131,35 @@ export function ProviderAccounts({
           const syncedId = res.provider?.id ?? res.providerId;
           if (syncedId) {
             triggerProviderModelSync(syncedId);
-            triggerSilentQuotaSync("kimicode", syncedId);
+            triggerSilentQuotaSync(activePlat, syncedId);
           } else {
             triggerCatalogRefresh();
-            triggerSilentQuotaSync("kimicode");
+            triggerSilentQuotaSync(activePlat);
           }
           toast.ok(
             res.name
-              ? `已通过设备码授权导入 Kimi Code 账号「${res.name}」`
-              : res.message || "Kimi Code 设备码授权成功，已入池",
+              ? `已通过设备码授权导入 ${activeLabel} 账号「${res.name}」`
+              : res.message || `${activeLabel} 设备码授权成功，已入池`,
           );
-          setKimiOpen(false);
+          setDeviceOpen(false);
           return;
         }
         if (res.status === "expired" || res.status === "error") {
-          kimiSessionRef.current = null;
-          kimiProxyRef.current = null;
-          setKimiSession(null);
-          setKimiStatus(res.status);
+          deviceSessionRef.current = null;
+          devicePlatformRef.current = null;
+          deviceProxyRef.current = null;
+          setDeviceSession(null);
+          setDeviceStatus(res.status);
           return;
         }
       } catch (err) {
         if (!alive) return;
-        kimiSessionRef.current = null;
-        kimiProxyRef.current = null;
-        setKimiStatus("error");
-        setKimiMessage(errorText(err));
-        setKimiSession(null);
+        deviceSessionRef.current = null;
+        devicePlatformRef.current = null;
+        deviceProxyRef.current = null;
+        setDeviceStatus("error");
+        setDeviceMessage(errorText(err));
+        setDeviceSession(null);
         return;
       }
       if (alive) {
@@ -1099,7 +1172,7 @@ export function ProviderAccounts({
       alive = false;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [kimiOpen, kimiSession?.sessionId, kimiSession?.interval, load, triggerProviderModelSync, triggerCatalogRefresh, triggerSilentQuotaSync]);
+  }, [deviceOpen, deviceSession?.sessionId, deviceSession?.interval, load, triggerProviderModelSync, triggerCatalogRefresh, triggerSilentQuotaSync]);
 
   // ── Loomy 原生微信扫码 & 手机验证码登录 ───────────────────────────────────
   const startLoomyWechatQr = useCallback(
@@ -1932,7 +2005,11 @@ export function ProviderAccounts({
       ? "一键同步本机客户端 / Outpost"
       : category === "quwork"
         ? "一键同步本机客户端"
-        : "一键同步本机";
+        : category === "qwen-code"
+          ? "一键同步本机 ~/.qwen"
+          : category === "iflow"
+            ? "一键同步本机 ~/.iflow"
+            : "一键同步本机";
   const webviewButtonLabel =
     category === "loomy"
       ? webviewOpen
@@ -1981,7 +2058,7 @@ export function ProviderAccounts({
             )}
           </div>
           <div className="prov-brand-bar-acts">
-            {hasQr ? (
+            {hasDoubaoQr ? (
               <button
                 type="button"
                 className="ti-key is-sm is-ink"
@@ -2001,23 +2078,24 @@ export function ProviderAccounts({
                 <span>{qrOpen ? "收起登录" : "隔离窗口 / 扫码登录"}</span>
               </button>
             ) : null}
-            {isKimiCode ? (
+            {isDeviceOauthPool ? (
               <button
                 type="button"
                 className="ti-key is-sm is-ink"
-                aria-expanded={kimiOpen}
+                aria-expanded={deviceOpen}
                 onClick={() => {
-                  if (kimiOpen) {
-                    cancelActiveKimi();
-                    setKimiOpen(false);
+                  if (deviceOpen) {
+                    cancelActiveDeviceOauth();
+                    setDeviceOpen(false);
                   } else {
                     setQuickOpen(false);
-                    setKimiOpen(true);
+                    setDeviceMessage("");
+                    setDeviceOpen(true);
                   }
                 }}
               >
-                <Icon name="key" size={13} />
-                <span>{kimiOpen ? "收起设备码登录" : "设备码登录（免装 CLI）"}</span>
+                <Icon name="qr" size={13} />
+                <span>{deviceOpen ? "收起设备码登录" : "设备码登录（免装 CLI）"}</span>
               </button>
             ) : null}
             {hasWebviewPool ? (
@@ -2043,7 +2121,7 @@ export function ProviderAccounts({
             {canLocalHarvest ? (
               <button
                 type="button"
-                className={`ti-key is-sm${preferLocalSyncPrimary || (!hasQr && !isKimiCode && !hasWebviewPool) ? " is-ink" : ""}`}
+                className={`ti-key is-sm${preferLocalSyncPrimary || (!hasDoubaoQr && !isDeviceOauthPool && !hasWebviewPool) ? " is-ink" : ""}`}
                 disabled={syncingLocal || (category === "doubao" && probingDoubao)}
                 onClick={() => void syncLocalClient()}
               >
@@ -2059,12 +2137,12 @@ export function ProviderAccounts({
                 const next = !quickOpen;
                 if (next) {
                   cancelActiveQr();
-                  cancelActiveKimi();
+                  cancelActiveDeviceOauth();
                   resetLoomyQrState();
                   resetRaccoonQrState();
                   setDoubaoAutoLaunchNonce(0);
                   setQrOpen(false);
-                  setKimiOpen(false);
+                  setDeviceOpen(false);
                   setWebviewOpen(false);
                 }
                 setQuickOpen(next);
@@ -2373,43 +2451,43 @@ export function ProviderAccounts({
           </div>
         ) : null}
 
-        {isKimiCode && kimiOpen ? (
-          <div className="prov-doubao-login" aria-label="Kimi Code 设备码登录">
+        {isDeviceOauthPool && deviceOpen ? (
+          <div className="prov-doubao-login" aria-label={`${deviceOauthLabel} 设备码登录`}>
             <div className="prov-doubao-login-head">
               {regionOptions ? (
                 <Segmented<string>
                   size="sm"
-                  label="Kimi Code 站点版本"
+                  label={`${deviceOauthLabel} 站点版本`}
                   value={regionKey}
                   onChange={(next) => {
-                    cancelActiveKimi();
+                    cancelActiveDeviceOauth();
                     setRegionKey(next);
                   }}
                   items={regionOptions.map((opt) => ({
                     value: opt.value,
                     label: opt.label,
-                    disabled: kimiBusy,
+                    disabled: deviceBusy,
                   }))}
                 />
               ) : null}
               <input
                 type="text"
                 className="input prov-doubao-name-input"
-                value={kimiName}
-                onChange={(e) => setKimiName(e.target.value)}
+                value={deviceName}
+                onChange={(e) => setDeviceName(e.target.value)}
                 placeholder="可选：账号备注名（留空自动命名）"
-                disabled={kimiBusy}
+                disabled={deviceBusy}
                 spellCheck={false}
               />
               <button
                 type="button"
                 className="ti-key is-sm is-icon is-quiet"
                 style={{ marginLeft: "auto" }}
-                aria-label="关闭 Kimi Code 设备码登录面板"
+                aria-label={`关闭 ${deviceOauthLabel} 设备码登录面板`}
                 title="关闭"
                 onClick={() => {
-                  cancelActiveKimi();
-                  setKimiOpen(false);
+                  cancelActiveDeviceOauth();
+                  setDeviceOpen(false);
                 }}
               >
                 <Icon name="close" size={12} />
@@ -2421,14 +2499,20 @@ export function ProviderAccounts({
               onChange={setPoolRisk}
               nodes={proxyNodes}
               strictIsolation={strictIsolation}
-              disabled={kimiBusy || Boolean(kimiSession)}
+              disabled={deviceBusy || Boolean(deviceSession)}
               compact
               title="登录出口与风控锁定"
             />
 
-            <div className="prov-doubao-sms" style={{ gap: 10 }}>
-              {kimiSession && kimiStatus === "pending" ? (
-                <>
+            {deviceSession && deviceStatus === "pending" ? (
+              <div className="prov-doubao-qr">
+                <div className="prov-doubao-qr-box">
+                  <QrVisual
+                    url={deviceSession.verificationUriComplete}
+                    alt={`${deviceOauthLabel} 设备码授权二维码`}
+                  />
+                </div>
+                <div className="prov-doubao-qr-body">
                   <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
                     <Spinner />
                     <span className="faint tiny">设备授权码：</span>
@@ -2441,18 +2525,18 @@ export function ProviderAccounts({
                         color: "var(--color-ink)",
                       }}
                     >
-                      {kimiSession.userCode}
+                      {deviceSession.userCode}
                     </code>
-                    <CopyButton value={kimiSession.userCode} label="复制设备码" />
+                    <CopyButton value={deviceSession.userCode} label="复制设备码" />
                   </div>
                   <p className="prov-quick-hint" style={{ margin: 0 }}>
-                    {kimiMessage || "正在等待浏览器完成授权确认，通过后自动入库并绑定所选代理节点。"}
+                    {deviceMessage || "正在等待手机扫码或浏览器确认授权，通过后自动入库并绑定所选代理节点。"}
                   </p>
                   <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
                     <button
                       type="button"
                       className="ti-key is-sm is-ink"
-                      onClick={() => void openKimiInWebview()}
+                      onClick={() => void openDeviceInWebview()}
                     >
                       <Icon name="external" size={12} />
                       <span>在隔离窗口打开授权页</span>
@@ -2462,46 +2546,48 @@ export function ProviderAccounts({
                       className="ti-key is-sm"
                       onClick={() =>
                         void accountsApi
-                          .openUrlIncognito(kimiSession.verificationUriComplete)
+                          .openUrlIncognito(deviceSession.verificationUriComplete)
                           .catch((err) => toast.error("打开无痕浏览器失败", { detail: errorText(err) }))
                       }
                     >
                       <Icon name="external" size={12} />
                       <span>在无痕浏览器打开</span>
                     </button>
-                    <CopyButton value={kimiSession.verificationUriComplete} label="复制授权链接" />
+                    <CopyButton value={deviceSession.verificationUriComplete} label="复制授权链接" />
                     <button
                       type="button"
                       className="ti-key is-sm is-quiet"
                       onClick={() => {
-                        cancelActiveKimi();
-                        setKimiMessage("已取消本次设备码授权。");
+                        cancelActiveDeviceOauth();
+                        setDeviceMessage("已取消本次设备码授权。");
                       }}
                     >
                       <span>取消授权</span>
                     </button>
                   </div>
-                </>
-              ) : (
-                <>
-                  <p className="prov-quick-hint" style={{ margin: 0 }}>
-                    {kimiMessage ||
-                      "无需安装 Kimi CLI：直接向 Kimi Code 官方申请 RFC 8628 设备码，在隔离代理窗口或无痕浏览器确认后自动轮询入池并支持多号隔离。"}
-                  </p>
-                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                    <button
-                      type="button"
-                      className="ti-key is-sm is-ink"
-                      disabled={kimiBusy}
-                      onClick={() => void startKimiDeviceOauth()}
-                    >
-                      {kimiBusy ? <Spinner /> : <Icon name="key" size={12} />}
-                      <span>{kimiBusy ? "正在申请设备码…" : "获取设备授权码"}</span>
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
+                </div>
+              </div>
+            ) : (
+              <div className="prov-doubao-sms" style={{ gap: 10 }}>
+                <p className="prov-quick-hint" style={{ margin: 0 }}>
+                  {deviceMessage ||
+                    (isQwenCode
+                      ? "无需安装 Qwen Code CLI：直接向通义官方申请 RFC 8628 设备码，手机扫码或在隔离代理窗口确认后自动轮询入池并支持多号隔离。"
+                      : "无需安装 Kimi CLI：直接向 Kimi Code 官方申请 RFC 8628 设备码，在隔离代理窗口或无痕浏览器确认后自动轮询入池并支持多号隔离。")}
+                </p>
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="ti-key is-sm is-ink"
+                    disabled={deviceBusy}
+                    onClick={() => void startDeviceOauth()}
+                  >
+                    {deviceBusy ? <Spinner /> : <Icon name="qr" size={12} />}
+                    <span>{deviceBusy ? "正在申请设备码…" : "获取设备授权码"}</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         ) : null}
 
@@ -3056,19 +3142,23 @@ export function ProviderAccounts({
             <div className="prov-pool-empty-copy">
               <strong className="prov-pool-empty-title">还没有 {brandLabel} 账号</strong>
               <p className="prov-quick-hint" style={{ margin: 0 }}>
-                {hasQr
+                {hasDoubaoQr
                   ? "推荐使用官方隔离窗口完成扫码或手机验证码登录（独立代理防 2046），也可一键同步本机豆包客户端。"
-                  : isKimiCode
-                    ? "推荐使用免装 CLI 设备码授权登录（兼容国内/国际站与额度同步），也可一键同步本机凭证或批量粘贴。"
-                    : category === "amazon-quick"
-                      ? `推荐优先使用「一键同步本机客户端 / Outpost」自动导入本机 ${brandLabel} 登录态，亦支持官方隔离窗口或批量粘贴凭证。`
-                      : category === "quwork"
-                        ? "推荐优先使用「一键同步本机客户端」自动导入本机微服 QuWork 桌面端会话，亦支持官方隔离窗口或批量粘贴凭证。"
-                        : category === "loomy"
-                          ? "推荐使用原生微信扫码或手机验证码登录入池，也可一键同步本机 Loomy 客户端或批量粘贴凭证。"
-                          : category === "raccoon"
-                            ? "推荐使用官方桌面回环授权窗口或原生微信扫码登录入池，也可一键同步本机客户端或批量粘贴。"
-                            : "推荐使用官方隔离窗口登录直捕凭证入池，也可一键同步本机客户端或批量粘贴多号凭证。"}
+                  : isQwenCode
+                    ? "推荐使用免装 CLI 设备码扫码授权登录（支持二维码与实时额度同步），也可一键同步本机 ~/.qwen 凭证或批量粘贴。"
+                    : isDeviceOauthPool
+                      ? "推荐使用免装 CLI 设备码授权登录（兼容国内/国际站与额度同步），也可一键同步本机凭证或批量粘贴。"
+                      : category === "iflow"
+                        ? "推荐使用官方隔离窗口自动捕获 BXAuth 会话换取 API Key，也可一键同步本机 ~/.iflow 凭证或批量粘贴。"
+                        : category === "amazon-quick"
+                          ? `推荐优先使用「一键同步本机客户端 / Outpost」自动导入本机 ${brandLabel} 登录态，亦支持官方隔离窗口或批量粘贴凭证。`
+                          : category === "quwork"
+                            ? "推荐优先使用「一键同步本机客户端」自动导入本机微服 QuWork 桌面端会话，亦支持官方隔离窗口或批量粘贴凭证。"
+                            : category === "loomy"
+                              ? "推荐使用原生微信扫码或手机验证码登录入池，也可一键同步本机 Loomy 客户端或批量粘贴凭证。"
+                              : category === "raccoon"
+                                ? "推荐使用官方桌面回环授权窗口或原生微信扫码登录入池，也可一键同步本机客户端或批量粘贴。"
+                                : "推荐使用官方隔离窗口登录直捕凭证入池，也可一键同步本机客户端或批量粘贴多号凭证。"}
               </p>
             </div>
             <div className="prov-pool-empty-acts">
@@ -3083,7 +3173,7 @@ export function ProviderAccounts({
                   <span>{syncingLocal ? "同步中…" : localSyncButtonLabel}</span>
                 </button>
               ) : null}
-              {hasQr ? (
+              {hasDoubaoQr ? (
                 <button
                   type="button"
                   className="ti-key is-sm is-ink"
@@ -3095,16 +3185,16 @@ export function ProviderAccounts({
                   <Icon name="external" size={13} />
                   <span>隔离窗口 / 扫码登录</span>
                 </button>
-              ) : isKimiCode ? (
+              ) : isDeviceOauthPool ? (
                 <button
                   type="button"
                   className="ti-key is-sm is-ink"
                   onClick={() => {
                     setQuickOpen(false);
-                    setKimiOpen(true);
+                    setDeviceOpen(true);
                   }}
                 >
-                  <Icon name="key" size={13} />
+                  <Icon name="qr" size={13} />
                   <span>设备码登录（免装 CLI）</span>
                 </button>
               ) : hasWebviewPool ? (
@@ -3128,7 +3218,7 @@ export function ProviderAccounts({
                   onClick={() => void syncLocalClient()}
                 >
                   {syncingLocal ? <Spinner /> : <Icon name="download" size={13} />}
-                  <span>{syncingLocal ? "同步中…" : "一键同步本机"}</span>
+                  <span>{syncingLocal ? "同步中…" : localSyncButtonLabel}</span>
                 </button>
               ) : null}
             </div>

@@ -366,6 +366,8 @@ function ChannelsMainView({
       cursor: "Cursor IDE",
       claude: "Claude Code",
       codex: "Codex CLI",
+      gemini: "Gemini CLI",
+      qwencode: "Qwen Code",
       opencode: "OpenCode",
       grok: "Grok CLI",
       pi: "Pi",

@@ -1310,7 +1310,7 @@ async fn cmd_connect(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
         "apply" => {
             if args.is_empty() {
                 return Err(AppError::invalid(
-                    "用法: aetherhubd connect apply <claude|codex|opencode|grok|pi|dsh> --model <通道/模型>",
+                    "用法: aetherhubd connect apply <claude|codex|opencode|grok|pi|dsh|gemini|qwencode> --model <通道/模型>",
                 ));
             }
             let tool = args.remove(0);

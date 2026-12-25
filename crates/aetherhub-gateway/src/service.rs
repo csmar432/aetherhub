@@ -2200,6 +2200,8 @@ impl GatewayService {
                 channel::GROKBOT => "Grok Bot",
                 channel::WORKBUDDY => "WorkBuddy",
                 channel::DOUBAO => "豆包",
+                channel::QWEN_CODE => "通义",
+                channel::IFLOW => "心流",
                 channel::COPILOT => "GitHub",
                 channel::KIRO => "Amazon",
                 channel::ZCODE => "智谱",
@@ -2948,7 +2950,7 @@ impl GatewayService {
             });
         }
 
-        // 3. 内置独立格式号池（全部 11 个内置号池统一由 BUILTIN_POOL_SPECS 驱动，用 key_providers.enabled 控制参战）
+        // 3. 内置独立格式号池（全部 13 个内置号池统一由 BUILTIN_POOL_SPECS 驱动，用 key_providers.enabled 控制参战）
         let all_providers = aetherhub_store::key_providers::list(&self.db).unwrap_or_default();
         for spec in provider::BUILTIN_POOL_SPECS {
             let plat = spec.id;
@@ -4338,6 +4340,8 @@ async fn refresh_all_catalogs_with(
                 | ApiFormat::Codearts
                 | ApiFormat::Kimicode
                 | ApiFormat::Catpaw
+                | ApiFormat::QwenCode
+                | ApiFormat::Iflow
                 | ApiFormat::Copilot
         ) {
             continue;

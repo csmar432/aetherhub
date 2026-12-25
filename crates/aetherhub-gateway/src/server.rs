@@ -479,6 +479,7 @@ fn dialect_name(d: Dialect) -> &'static str {
         Dialect::OpenAiChat => "openai",
         Dialect::AnthropicMessages => "anthropic",
         Dialect::OpenAiResponses => "responses",
+        Dialect::GeminiGenerateContent => "gemini",
     }
 }
 
@@ -845,7 +846,7 @@ fn log_unserved(gw: &Gateway, ctx: &Ctx, channel: &str, e: &UpstreamError) {
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
-const CORS_ALLOW_HEADERS: &str = "authorization, x-api-key, content-type, accept, \
+const CORS_ALLOW_HEADERS: &str = "authorization, x-api-key, x-goog-api-key, content-type, accept, \
 anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, \
 openai-beta, openai-organization, openai-project, x-stainless-arch, x-stainless-lang, \
 x-stainless-os, x-stainless-package-version, x-stainless-runtime, \
@@ -932,6 +933,7 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
         .route("/messages/count_tokens", post(count_tokens))
         .route("/responses", post(responses))
         .route("/responses/compact", post(responses_compact))
+        .route("/embeddings", post(embeddings))
         .route("/images/generations", post(image_generations))
         .route("/images/edits", post(image_edits))
         .route("/videos/generations", post(video_generations))
@@ -947,6 +949,7 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
         .route("/v1/messages/count_tokens", post(count_tokens))
         .route("/v1/responses", post(responses))
         .route("/v1/responses/compact", post(responses_compact))
+        .route("/v1/embeddings", post(embeddings))
         .route("/v1/images/generations", post(image_generations))
         .route("/v1/images/edits", post(image_edits))
         .route("/v1/videos/generations", post(video_generations))
@@ -956,6 +959,14 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
         .route("/v1/videos/{request_id}/content", get(video_content))
         .route("/v1/models", get(models))
         .route("/v1/models/{*model_id}", get(model_retrieve))
+        .layer(Extension(scope))
+        .with_state(gw)
+}
+
+fn v1beta_routes(gw: Shared, scope: Scope) -> Router {
+    Router::new()
+        .route("/models", get(gemini_models))
+        .route("/models/{*model_action}", post(gemini_model_action))
         .layer(Extension(scope))
         .with_state(gw)
 }
@@ -974,13 +985,14 @@ fn verify_cursor_route_auth(
         return Ok(());
     }
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
     let headers = req.headers();
     let force_auth = !loopback_only || is_reverse_proxied(headers);
-    let carries_nexus = KeyRing::carries_nexus_credential(headers);
+    let carries_nexus = KeyRing::carries_nexus_credential_with_query(headers, query.as_deref());
     if !force_auth && !carries_nexus {
         return Ok(());
     }
-    match authenticate_principal(gw, headers, force_auth) {
+    match authenticate_principal(gw, headers, query.as_deref(), force_auth) {
         Ok(principal) => {
             if let Some(sk) = principal.sub_key() {
                 let is_billable = crate::cursor::control_plane::is_billable_inference_path(&path);
@@ -1062,19 +1074,31 @@ pub fn router_for_bind(gw: Shared, loopback_only: bool) -> Router {
             }
         }),
     );
+    let v1beta = v1beta_routes(gw.clone(), Scope(None));
+    let root_embeddings = Router::new()
+        .route("/embeddings", post(embeddings))
+        .layer(Extension(Scope(None)))
+        .with_state(gw.clone());
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .merge(root_embeddings)
         .nest("/cursor", cursor)
         .nest("/v1", v1.clone())
         .nest("/openai/v1", v1.clone())
-        .nest("/anthropic/v1", v1);
+        .nest("/anthropic/v1", v1)
+        .nest("/v1beta", v1beta);
     // 每个客户端一组口。客户端名是固定的几个，逐个挂比在路径里取参数简单：作用域在进 handler
     // 之前就定了，handler 不用再解析路径。
     for client in routes::CLIENTS {
-        app = app.nest(
-            &format!("/client/{client}/v1"),
-            v1_routes(gw.clone(), Scope(Some(client))),
-        );
+        app = app
+            .nest(
+                &format!("/client/{client}/v1"),
+                v1_routes(gw.clone(), Scope(Some(client))),
+            )
+            .nest(
+                &format!("/client/{client}/v1beta"),
+                v1beta_routes(gw.clone(), Scope(Some(client))),
+            );
     }
     // 零补丁 `--test-backend-url=http://localhost:<port>` 模式下，Cursor 会直接请求根路径下的
     // `/aiserver.v1.*`、`/agent.v1.*`、`/auth/*`：在 fallback 里识别并交给双轨路由器（非 Connect 请求仍原样回 404）。
@@ -1086,7 +1110,9 @@ pub fn router_for_bind(gw: Shared, loopback_only: bool) -> Router {
 }
 
 fn dialect_for_path(path: &str) -> Dialect {
-    if path.contains("/messages") {
+    if path.contains("/v1beta") {
+        Dialect::GeminiGenerateContent
+    } else if path.contains("/messages") {
         Dialect::AnthropicMessages
     } else if path.contains("/responses") {
         Dialect::OpenAiResponses
@@ -1126,7 +1152,8 @@ async fn rewrite_payload_too_large(req: Request, next: Next) -> Response {
             404,
             &format!(
                 "本机网关没有这个接口：{method} {path}。提供的是 /v1/chat/completions、\
-                 /v1/messages、/v1/messages/count_tokens、/v1/responses、/v1/models 和生图生视频接口"
+                 /v1/messages、/v1/messages/count_tokens、/v1/responses、/v1/embeddings、\
+                 /v1/models、/v1beta/models 和生图生视频接口"
             ),
         ),
         StatusCode::METHOD_NOT_ALLOWED if from_axum => {
@@ -1170,14 +1197,19 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 fn authenticate_principal(
     gw: &Gateway,
     headers: &HeaderMap,
+    query: Option<&str>,
     force_auth: bool,
 ) -> Result<AuthPrincipal, AuthError> {
     let ring = gw.keyring.read().expect("keyring");
-    ring.authenticate(headers, gw.api_key.as_deref(), force_auth)
+    ring.authenticate_with_query(headers, query, gw.api_key.as_deref(), force_auth)
 }
 
-fn authenticate_billable(gw: &Gateway, headers: &HeaderMap) -> Result<AuthPrincipal, AuthError> {
-    let principal = authenticate_principal(gw, headers, is_reverse_proxied(headers))?;
+fn authenticate_billable(
+    gw: &Gateway,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Result<AuthPrincipal, AuthError> {
+    let principal = authenticate_principal(gw, headers, query, is_reverse_proxied(headers))?;
     if let Some(sk) = principal.sub_key() {
         sk.enforce_budget(crate::ledger::now_ms())?;
     }
@@ -1334,44 +1366,79 @@ fn sse_response(rx: mpsc::UnboundedReceiver<Result<Bytes, std::convert::Infallib
         .expect("静态响应头")
 }
 
+fn json_array_response(
+    rx: mpsc::UnboundedReceiver<Result<Bytes, std::convert::Infallible>>,
+) -> Response {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(stream))
+        .expect("静态响应头")
+}
+
 async fn chat_completions(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(gw, scope, Dialect::OpenAiChat, headers, body).await
+    handle(gw, scope, Dialect::OpenAiChat, uri.query(), headers, body).await
 }
 
 async fn messages(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(gw, scope, Dialect::AnthropicMessages, headers, body).await
+    handle(
+        gw,
+        scope,
+        Dialect::AnthropicMessages,
+        uri.query(),
+        headers,
+        body,
+    )
+    .await
 }
 
 /// Codex 主用的方言。
 async fn responses(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(gw, scope, Dialect::OpenAiResponses, headers, body).await
+    handle(
+        gw,
+        scope,
+        Dialect::OpenAiResponses,
+        uri.query(),
+        headers,
+        body,
+    )
+    .await
 }
 
 /// Codex 远程上下文压缩（`POST /v1/responses/compact`）：非流式 JSON 转发给支持压缩的上游。
 async fn responses_compact(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let client = scope.0;
     let dialect = Dialect::OpenAiResponses;
-    let principal = match authenticate_billable(&gw, &headers) {
+    let principal = match authenticate_billable(&gw, &headers, uri.query()) {
         Ok(p) => p,
         Err(err) => {
             gw.reject(client, dialect, "", err.status(), err.message());
@@ -1492,6 +1559,11 @@ fn raw_error_frames(dialect: Dialect, e: &UpstreamError) -> Vec<SseFrame> {
             Some("response.failed"),
             &responses_failed_event(e.status, &e.message),
         )],
+        // Gemini SSE 没有 event 行，也不发 `[DONE]`。
+        Dialect::GeminiGenerateContent => vec![SseFrame::json(
+            None,
+            &protocol_error(dialect, e.status, &e.message),
+        )],
     }
 }
 
@@ -1499,11 +1571,12 @@ async fn handle(
     gw: Shared,
     scope: Scope,
     dialect: Dialect,
+    query: Option<&str>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let client = scope.0;
-    let principal = match authenticate_billable(&gw, &headers) {
+    let principal = match authenticate_billable(&gw, &headers, query) {
         Ok(p) => p,
         Err(err) => {
             gw.reject(
@@ -1564,7 +1637,7 @@ async fn handle(
     let conversation = headers
         .get("x-conversation-id")
         .and_then(|v| v.to_str().ok());
-    let mut parsed = match parse_request(dialect, &body, conversation) {
+    let parsed = match parse_request(dialect, &body, conversation) {
         Ok(p) => p,
         Err(e) => {
             let asked = body.get("model").and_then(Value::as_str).unwrap_or("");
@@ -1572,6 +1645,34 @@ async fn handle(
             return err_json(dialect, e.status(), &e.to_string());
         }
     };
+    execute_chat(
+        gw,
+        scope,
+        dialect,
+        principal,
+        body,
+        parsed,
+        responses_turn_input,
+        headers,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_chat(
+    gw: Shared,
+    scope: Scope,
+    dialect: Dialect,
+    principal: AuthPrincipal,
+    body: Value,
+    mut parsed: crate::inbound::ParsedRequest,
+    responses_turn_input: Vec<Value>,
+    headers: HeaderMap,
+    wants_sse: bool,
+) -> Response {
+    let client = scope.0;
+    let principal_id = principal.partition_id();
     let requested = parsed.request.model.clone();
     let reg = gw.registry();
     let policy = reg.routing_policy();
@@ -1666,22 +1767,40 @@ async fn handle(
 
     let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, std::convert::Infallible>>();
     // 流出第一个字之前的结局。响应头只能在首字节之前定，所以 handler 先等这一声：
-    // 开始出字了就照常回 200 + SSE（透传通道顺带挂上上游的响应头）；一个字没出就失败了，
+    // 开始出字了就照常回 200 + SSE / JSON 数组（透传通道顺带挂上上游的响应头）；一个字没出就失败了，
     // 该用真实 HTTP 状态说的（见 `early_http_status`）就不开流。
     let (early_tx, early_rx) = tokio::sync::oneshot::channel::<Early>();
     tokio::spawn(async move {
-        // 首字节之前先发一条注释保活：上游 TTFT 动辄两三秒、带思考的模型更久，
-        // 有客户端等不了那么久的空白。SSE 解析器会忽略注释行。
-        let _ = tx.send(Ok(Bytes::from(SseFrame::comment("keepalive"))));
+        // SSE 模式下首字节之前先发一条注释保活：上游 TTFT 动辄两三秒、带思考的模型更久，
+        // 有客户端等不了那么久的空白。JSON 数组模式下不能写 SSE 注释，否则会破坏 JSON 语法。
+        if wants_sse {
+            let _ = tx.send(Ok(Bytes::from(SseFrame::comment("keepalive"))));
+        }
         // 客户端断开（Claude Code / Codex 里按 Esc、或连接被掐）时，axum 丢弃 `rx`，这个克隆的
         // `closed()` 随之完成。拿它和 relay 赛跑：一断开就丢掉 relay future，在途的上游连接随之
         // 关闭，并由 `StreamProgress` 补结已发出的增量 token 与费用。
         let disconnect = tx.clone();
-        let push = |tx: &mpsc::UnboundedSender<_>, frames: Vec<SseFrame>| {
-            for f in frames {
-                let _ = tx.send(Ok(Bytes::from(f.to_wire())));
-            }
-        };
+        let mut array_started = false;
+        let push_frames =
+            |tx: &mpsc::UnboundedSender<_>, array_started: &mut bool, frames: Vec<SseFrame>| {
+                for f in frames {
+                    if wants_sse {
+                        let _ = tx.send(Ok(Bytes::from(f.to_wire())));
+                    } else {
+                        let payload = f.data.trim();
+                        if payload.is_empty() || payload == "[DONE]" {
+                            continue;
+                        }
+                        let chunk = if *array_started {
+                            format!(",{payload}")
+                        } else {
+                            *array_started = true;
+                            format!("[{payload}")
+                        };
+                        let _ = tx.send(Ok(Bytes::from(chunk)));
+                    }
+                }
+            };
         let progress = Arc::new(StreamProgress::default());
         let mut early_tx = Some(early_tx);
         // 上游最近一次给的响应头（会话状态印、额度）。换号重来时以真正出字的那个号为准。
@@ -1712,7 +1831,7 @@ async fn handle(
                             raw_completed = extract_completed_response(&v);
                         }
                     }
-                    // OpenAI Chat 的帧没有 event 行，原样就是只有 data。
+                    // OpenAI Chat / Gemini 的帧没有 event 行，原样就是只有 data。
                     vec![if event.is_empty() {
                         SseFrame::data(data)
                     } else {
@@ -1720,7 +1839,15 @@ async fn handle(
                     }]
                 }
             };
-            if !frames.is_empty() {
+            let has_emittable = if wants_sse {
+                !frames.is_empty()
+            } else {
+                frames.iter().any(|f| {
+                    let payload = f.data.trim();
+                    !payload.is_empty() && payload != "[DONE]"
+                })
+            };
+            if has_emittable {
                 if let Some(signal) = early_tx.take() {
                     let _ = signal.send(Early::Started(
                         std::mem::take(&mut upstream_headers),
@@ -1728,7 +1855,7 @@ async fn handle(
                     ));
                 }
             }
-            push(&tx, frames);
+            push_frames(&tx, &mut array_started, frames);
         };
         let result = tokio::select! {
             r = relay(&gw, &ctx, &principal, &request, Some(&progress), &mut on_delta) => r,
@@ -1778,13 +1905,24 @@ async fn handle(
                 gw.response_cache.put(principal_id, resp_id, acc);
             }
         }
-        push(&tx, frames);
+        push_frames(&tx, &mut array_started, frames);
+        if !wants_sse {
+            let tail = if array_started { "]" } else { "[]" };
+            let _ = tx.send(Ok(Bytes::from(tail)));
+        }
         // tx 在这里 drop，流随之结束。
     });
+    let make_stream_res = |rx| {
+        if wants_sse {
+            sse_response(rx)
+        } else {
+            json_array_response(rx)
+        }
+    };
     match tokio::time::timeout(FIRST_BYTE_PATIENCE, early_rx).await {
         Ok(Ok(Early::Failed(e))) => error_response(dialect, early_status(&e), &e),
         Ok(Ok(Early::Started(headers, is_passthrough))) => {
-            let mut res = sse_response(rx);
+            let mut res = make_stream_res(rx);
             // ChatGPT / Grok 透传：按最终出字的通道决定是否挂载上游响应头，Codex 靠它续会话、读额度。
             if is_passthrough {
                 attach_headers(&mut res, &headers);
@@ -1792,7 +1930,7 @@ async fn handle(
             res
         }
         // 首字太慢等不及，或任务没留话就走了：照常开流，结局在流里说。
-        _ => sse_response(rx),
+        _ => make_stream_res(rx),
     }
 }
 
@@ -2246,11 +2384,12 @@ fn settle_media<T>(
 async fn image_generations(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let dialect = Dialect::OpenAiChat;
-    let principal = match authenticate_billable(&gw, &headers) {
+    let principal = match authenticate_billable(&gw, &headers, uri.query()) {
         Ok(p) => p,
         Err(err) => return err_json(dialect, err.status(), err.message()),
     };
@@ -2271,7 +2410,7 @@ async fn image_edits(
     req: axum::extract::Request,
 ) -> Response {
     let dialect = Dialect::OpenAiChat;
-    let principal = match authenticate_billable(&gw, req.headers()) {
+    let principal = match authenticate_billable(&gw, req.headers(), req.uri().query()) {
         Ok(p) => p,
         Err(err) => return err_json(dialect, err.status(), err.message()),
     };
@@ -2425,14 +2564,16 @@ async fn run_images(
 async fn count_tokens(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let dialect = Dialect::AnthropicMessages;
-    let principal = match authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
-        Ok(p) => p,
-        Err(err) => return err_json(dialect, err.status(), err.message()),
-    };
+    let principal =
+        match authenticate_principal(&gw, &headers, uri.query(), is_reverse_proxied(&headers)) {
+            Ok(p) => p,
+            Err(err) => return err_json(dialect, err.status(), err.message()),
+        };
     let body: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return err_json(dialect, 400, &format!("invalid JSON body: {e}")),
@@ -2713,12 +2854,14 @@ fn collect_models_data(gw: &Gateway, scope: Scope, principal: &AuthPrincipal) ->
 async fn models(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
-        Ok(p) => p,
-        Err(err) => return err_json(Dialect::OpenAiChat, err.status(), err.message()),
-    };
+    let principal =
+        match authenticate_principal(&gw, &headers, uri.query(), is_reverse_proxied(&headers)) {
+            Ok(p) => p,
+            Err(err) => return err_json(Dialect::OpenAiChat, err.status(), err.message()),
+        };
     let (data, _) = collect_models_data(&gw, scope, &principal);
     let first_id = data.first().and_then(|m| m.get("id")).cloned();
     let last_id = data.last().and_then(|m| m.get("id")).cloned();
@@ -2747,12 +2890,14 @@ async fn model_retrieve(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
     axum::extract::Path(model_id): axum::extract::Path<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
-        Ok(p) => p,
-        Err(err) => return err_json(Dialect::OpenAiChat, err.status(), err.message()),
-    };
+    let principal =
+        match authenticate_principal(&gw, &headers, uri.query(), is_reverse_proxied(&headers)) {
+            Ok(p) => p,
+            Err(err) => return err_json(Dialect::OpenAiChat, err.status(), err.message()),
+        };
     let wanted = model_id.trim_start_matches('/').trim();
     if wanted.is_empty() {
         return err_json(Dialect::OpenAiChat, 404, "model not found");
@@ -2835,44 +2980,949 @@ fn codex_catalog_model(slug: &str, display_name: &str, priority: i64) -> Value {
     })
 }
 
+// ---------- 原生 Gemini `/v1beta` 接口 ----------
+
+/// 从右侧按 `:` 切分 `{model}:{action}`，确保带 `/` 的通道前缀模型（如
+/// `qwen-code/qwen3-coder-plus:streamGenerateContent`）及带 `:` 的本地模型名（如 `qwen3:8b:generateContent`）
+/// 都能无损解析，并剥离可选前导 `models/`。
+fn parse_gemini_model_action(model_action: &str) -> Option<(&str, &str)> {
+    let trimmed = model_action.trim_start_matches('/').trim();
+    let (raw_model, action) = trimmed.rsplit_once(':')?;
+    let raw_model = raw_model.trim_start_matches('/').trim();
+    let model = match raw_model.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("models/") => raw_model[7..].trim(),
+        _ => raw_model,
+    };
+    let action = action.trim();
+    if model.is_empty() || action.is_empty() {
+        return None;
+    }
+    Some((model, action))
+}
+
+fn gemini_wants_sse(query: Option<&str>, headers: &HeaderMap) -> bool {
+    if crate::sub_keys::extract_query_param(query, "alt")
+        .is_some_and(|v| v.eq_ignore_ascii_case("sse"))
+    {
+        return true;
+    }
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/event-stream"))
+}
+
+async fn gemini_models(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let dialect = Dialect::GeminiGenerateContent;
+    let principal =
+        match authenticate_principal(&gw, &headers, uri.query(), is_reverse_proxied(&headers)) {
+            Ok(p) => p,
+            Err(err) => return err_json(dialect, err.status(), err.message()),
+        };
+    let (data, _) = collect_models_data(&gw, scope, &principal);
+    let models: Vec<Value> = data
+        .into_iter()
+        .filter_map(|item| {
+            let id = item.get("id")?.as_str()?;
+            Some(json!({
+                "name": format!("models/{id}"),
+                "version": "v1beta",
+                "displayName": id,
+                "supportedGenerationMethods": [
+                    "generateContent",
+                    "streamGenerateContent",
+                    "countTokens",
+                ],
+            }))
+        })
+        .collect();
+    Json(json!({ "models": models })).into_response()
+}
+
+async fn gemini_model_action(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    axum::extract::Path(model_action): axum::extract::Path<String>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let client = scope.0;
+    let dialect = Dialect::GeminiGenerateContent;
+    let query = uri.query();
+    let principal = match authenticate_principal(&gw, &headers, query, is_reverse_proxied(&headers))
+    {
+        Ok(p) => p,
+        Err(err) => {
+            gw.reject(
+                client,
+                dialect,
+                "",
+                err.status(),
+                if err.status() == 401 {
+                    "口令不对：客户端配置里的 key 和网关现在的口令不一致（换过口令的话要重新接入）"
+                } else {
+                    err.message()
+                },
+            );
+            return err_json(dialect, err.status(), err.message());
+        }
+    };
+    let Some((raw_model, action)) = parse_gemini_model_action(&model_action) else {
+        let msg = "invalid Gemini model action path: expected /v1beta/models/{model}:{action}";
+        gw.reject(client, dialect, "", 400, msg);
+        return err_json(dialect, 400, msg);
+    };
+    match action {
+        "countTokens" => gemini_count_tokens(gw, scope, raw_model, principal, body).await,
+        "generateContent" => {
+            if let Some(sk) = principal.sub_key() {
+                if let Err(err) = sk.enforce_budget(crate::ledger::now_ms()) {
+                    gw.reject(client, dialect, raw_model, err.status(), err.message());
+                    return err_json(dialect, err.status(), err.message());
+                }
+            }
+            handle_parsed_gemini(gw, scope, raw_model, false, false, principal, headers, body).await
+        }
+        "streamGenerateContent" => {
+            if let Some(sk) = principal.sub_key() {
+                if let Err(err) = sk.enforce_budget(crate::ledger::now_ms()) {
+                    gw.reject(client, dialect, raw_model, err.status(), err.message());
+                    return err_json(dialect, err.status(), err.message());
+                }
+            }
+            let wants_sse = gemini_wants_sse(query, &headers);
+            handle_parsed_gemini(
+                gw, scope, raw_model, true, wants_sse, principal, headers, body,
+            )
+            .await
+        }
+        other => {
+            let msg = format!(
+                "unsupported Gemini action ':{other}' (supported: generateContent, streamGenerateContent, countTokens)"
+            );
+            gw.reject(client, dialect, raw_model, 404, &msg);
+            err_json(dialect, 404, &msg)
+        }
+    }
+}
+
+async fn gemini_count_tokens(
+    gw: Shared,
+    scope: Scope,
+    raw_model: &str,
+    principal: AuthPrincipal,
+    body: Bytes,
+) -> Response {
+    let dialect = Dialect::GeminiGenerateContent;
+    let client = scope.0;
+    let parsed = match crate::inbound::parse_gemini_request(raw_model, false, &body) {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = e.to_string();
+            gw.reject(client, dialect, raw_model, e.status(), &msg);
+            return err_json(dialect, e.status(), &msg);
+        }
+    };
+    let requested = if parsed.request.model.trim().is_empty() {
+        raw_model
+    } else {
+        parsed.request.model.as_str()
+    };
+    let reg = gw.registry();
+    let policy = reg.routing_policy();
+    let aliased_requested = policy.apply_alias(requested);
+    let target = gw.scoped_model_for(&principal, client, aliased_requested);
+    let (channel, _, _) =
+        resolve_for_capability(&reg, &target, aliased_requested, Capability::Chat);
+    if let Some(sk) = principal.sub_key() {
+        if !sk.allows_channel(channel.id) {
+            let msg = format!("sub-key is not allowed to access channel '{}'", channel.id);
+            gw.reject(client, dialect, requested, 403, &msg);
+            return err_json(dialect, 403, &msg);
+        }
+    }
+    Json(json!({ "totalTokens": estimate_request_input_tokens(&parsed.request) })).into_response()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_parsed_gemini(
+    gw: Shared,
+    scope: Scope,
+    raw_model: &str,
+    stream: bool,
+    wants_sse: bool,
+    principal: AuthPrincipal,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let client = scope.0;
+    let dialect = Dialect::GeminiGenerateContent;
+    let mut parsed = match crate::inbound::parse_gemini_request(raw_model, stream, &body) {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = e.to_string();
+            gw.reject(client, dialect, raw_model, e.status(), &msg);
+            return err_json(dialect, e.status(), &msg);
+        }
+    };
+    if parsed.request.model.trim().is_empty() {
+        parsed.request.model = raw_model.to_string();
+    }
+    let raw_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    execute_chat(
+        gw,
+        scope,
+        dialect,
+        principal,
+        raw_body,
+        parsed,
+        Vec::new(),
+        headers,
+        wants_sse,
+    )
+    .await
+}
+
+// ---------- OpenAI `/v1/embeddings` 透明透传 ----------
+
+fn is_openai_compatible_format(fmt: aetherhub_store::key_providers::ApiFormat) -> bool {
+    matches!(
+        fmt,
+        aetherhub_store::key_providers::ApiFormat::OpenaiChat
+            | aetherhub_store::key_providers::ApiFormat::OpenaiResponses
+    )
+}
+
+fn looks_like_embedding_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("embed") || lower.contains("bge") || lower.contains("e5-")
+}
+
+/// 选择承载 `/v1/embeddings` 的已启用 OpenAI 兼容供应商，返回 `(provider, upstream_model)`。
+fn pick_embedding_provider<'a>(
+    providers: &'a [aetherhub_store::key_providers::KeyProvider],
+    requested: &str,
+) -> Option<(&'a aetherhub_store::key_providers::KeyProvider, String)> {
+    let compat: Vec<&aetherhub_store::key_providers::KeyProvider> = providers
+        .iter()
+        .filter(|p| p.enabled && is_openai_compatible_format(p.api_format))
+        .collect();
+    if compat.is_empty() {
+        return None;
+    }
+    let req = requested.trim();
+    let stripped = req
+        .split_once('/')
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(crate::channel::PROVIDER))
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(req);
+
+    // 1. `{provider_name}/{bare_model}` 精确前缀匹配。
+    if let Some((prefix, rest)) = stripped.split_once('/') {
+        let prefix = prefix.trim();
+        let rest = rest.trim();
+        if !prefix.is_empty() && !rest.is_empty() {
+            if let Some(p) = compat
+                .iter()
+                .copied()
+                .find(|p| p.name.eq_ignore_ascii_case(prefix))
+            {
+                return Some((p, rest.to_string()));
+            }
+        }
+    }
+
+    // 2. 模型清单精确匹配（大小写不敏感）。
+    if !stripped.is_empty() {
+        if let Some(p) = compat.iter().copied().find(|p| p.serves(stripped)) {
+            return Some((p, stripped.to_string()));
+        }
+    }
+
+    // 3. 仅有一家兼容供应商时直接回退给它。
+    let fallback_model = |p: &aetherhub_store::key_providers::KeyProvider| -> String {
+        if stripped.is_empty() {
+            p.models
+                .iter()
+                .find(|m| looks_like_embedding_model(m))
+                .cloned()
+                .or_else(|| p.models.first().cloned())
+                .unwrap_or_default()
+        } else {
+            stripped.to_string()
+        }
+    };
+    if compat.len() == 1 {
+        let p = compat[0];
+        return Some((p, fallback_model(p)));
+    }
+
+    // 4. 多家兼容供应商时优先选声明了 embedding 模型的供应商，否则回退第一家。
+    let chosen = compat
+        .iter()
+        .copied()
+        .find(|p| p.models.iter().any(|m| looks_like_embedding_model(m)))
+        .unwrap_or(compat[0]);
+    Some((chosen, fallback_model(chosen)))
+}
+
+fn embeddings_url(base_url: &str) -> String {
+    let models_url = aetherhub_store::key_providers::endpoint(
+        base_url,
+        aetherhub_store::key_providers::ApiFormat::OpenaiChat,
+        aetherhub_store::key_providers::Endpoint::Models,
+    );
+    let base = models_url
+        .strip_suffix("/models")
+        .unwrap_or(models_url.as_str())
+        .trim_end_matches('/');
+    format!("{base}/embeddings")
+}
+
+const EMBEDDINGS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn strip_channel_id_prefix<'a>(model: &'a str, channel_id: &str) -> Option<&'a str> {
+    let m = model.trim();
+    let need = channel_id.len() + 1;
+    let head = m.get(..need)?;
+    if head.as_bytes()[channel_id.len()] == b'/'
+        && head[..channel_id.len()].eq_ignore_ascii_case(channel_id)
+    {
+        Some(m[need..].trim())
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_embedding_error(
+    gw: &Gateway,
+    client: Option<&'static str>,
+    channel_id: &str,
+    requested: &str,
+    upstream_model: &str,
+    account: Option<&str>,
+    status: u16,
+    kind: &str,
+    error: &str,
+    started: std::time::Instant,
+) {
+    if let Some(log) = &gw.log {
+        log.push(LogEntry {
+            client: client.map(str::to_string),
+            dialect: "embeddings".to_string(),
+            stream: false,
+            requested: requested.to_string(),
+            target: (!upstream_model.is_empty() && upstream_model != requested)
+                .then(|| qualify(channel_id, upstream_model)),
+            channel: Some(channel_id.to_string()),
+            account: account.map(str::to_string),
+            ok: false,
+            status,
+            kind: Some(kind.to_string()),
+            error: Some(error.to_string()),
+            duration_ms: started.elapsed().as_millis() as u64,
+            attempt: 1,
+            ..LogEntry::default()
+        });
+    }
+}
+
+async fn embeddings(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let started = std::time::Instant::now();
+    let client = scope.0;
+    let dialect = Dialect::OpenAiChat;
+    let principal = match authenticate_billable(&gw, &headers, uri.query()) {
+        Ok(p) => p,
+        Err(err) => {
+            log_embedding_error(
+                &gw,
+                client,
+                crate::channel::PROVIDER,
+                "",
+                "",
+                None,
+                err.status(),
+                match err.status() {
+                    401 | 403 => "auth",
+                    429 => "rate_limit",
+                    _ => "quota",
+                },
+                err.message(),
+                started,
+            );
+            return err_json(dialect, err.status(), err.message());
+        }
+    };
+    let reg = gw.registry();
+    let provider_channels: Vec<&Channel> = reg
+        .iter()
+        .filter(|c| c.platform == crate::channel::PROVIDER)
+        .collect();
+    let mut allowed_channel_ids: Vec<crate::channel::ChannelId> = if provider_channels.is_empty() {
+        if principal
+            .sub_key()
+            .is_some_and(|sk| !sk.allows_channel(crate::channel::PROVIDER))
+        {
+            let msg = "sub-key is not allowed to access channel 'provider'";
+            log_embedding_error(
+                &gw,
+                client,
+                crate::channel::PROVIDER,
+                "",
+                "",
+                None,
+                403,
+                "auth",
+                msg,
+                started,
+            );
+            return err_json(dialect, 403, msg);
+        }
+        Vec::new()
+    } else {
+        let allowed: Vec<crate::channel::ChannelId> = provider_channels
+            .iter()
+            .filter(|c| principal.sub_key().is_none_or(|sk| sk.allows_channel(c.id)))
+            .map(|c| c.id)
+            .collect();
+        if allowed.is_empty() {
+            let msg = "sub-key is not allowed to access any provider channel";
+            log_embedding_error(
+                &gw,
+                client,
+                crate::channel::PROVIDER,
+                "",
+                "",
+                None,
+                403,
+                "auth",
+                msg,
+                started,
+            );
+            return err_json(dialect, 403, msg);
+        }
+        allowed
+    };
+    let mut req_body: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("invalid JSON body: {e}");
+            log_embedding_error(
+                &gw,
+                client,
+                crate::channel::PROVIDER,
+                "",
+                "",
+                None,
+                400,
+                "bad_request",
+                &msg,
+                started,
+            );
+            return err_json(dialect, 400, &msg);
+        }
+    };
+    let Some(obj) = req_body.as_object_mut() else {
+        let msg = "invalid JSON body: expected object";
+        log_embedding_error(
+            &gw,
+            client,
+            crate::channel::PROVIDER,
+            "",
+            "",
+            None,
+            400,
+            "bad_request",
+            msg,
+            started,
+        );
+        return err_json(dialect, 400, msg);
+    };
+    let requested = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if obj.get("input").is_none_or(Value::is_null) {
+        let msg = "input is required";
+        log_embedding_error(
+            &gw,
+            client,
+            crate::channel::PROVIDER,
+            &requested,
+            "",
+            None,
+            400,
+            "bad_request",
+            msg,
+            started,
+        );
+        return err_json(dialect, 400, msg);
+    }
+
+    // 若请求显式指定了某个 provider 平台通道前缀（如 team-2/model），严格校验子密钥 ACL 并收窄候选通道。
+    let mut lookup_model = requested.clone();
+    if let Some((ch, rest)) = provider_channels
+        .iter()
+        .find_map(|c| strip_channel_id_prefix(&requested, c.id).map(|r| (*c, r)))
+    {
+        if principal
+            .sub_key()
+            .is_some_and(|sk| !sk.allows_channel(ch.id))
+        {
+            let msg = format!("sub-key is not allowed to access channel '{}'", ch.id);
+            log_embedding_error(
+                &gw, client, ch.id, &requested, "", None, 403, "auth", &msg, started,
+            );
+            return err_json(dialect, 403, &msg);
+        }
+        allowed_channel_ids = vec![ch.id];
+        lookup_model = rest.to_string();
+    }
+
+    let Some(sub_keys_store) = gw.sub_keys.as_ref() else {
+        let msg = "未找到可用于 /v1/embeddings 的已启用 OpenAI 兼容供应商（网关未挂载存储）。请在「账号 → API 供应商」中添加 OpenAI Chat / Responses 兼容供应商。";
+        log_embedding_error(
+            &gw,
+            client,
+            crate::channel::PROVIDER,
+            &requested,
+            "",
+            None,
+            404,
+            "not_found",
+            msg,
+            started,
+        );
+        return err_json(dialect, 404, msg);
+    };
+    let all_providers = match aetherhub_store::key_providers::list(sub_keys_store.db()) {
+        Ok(list) => list,
+        Err(e) => {
+            let msg = format!("failed to list API key providers: {e}");
+            log_embedding_error(
+                &gw,
+                client,
+                crate::channel::PROVIDER,
+                &requested,
+                "",
+                None,
+                500,
+                "upstream",
+                &msg,
+                started,
+            );
+            return err_json(dialect, 500, &msg);
+        }
+    };
+    let allowed_stored: Option<Vec<crate::channel_store::StoredChannel>> =
+        if allowed_channel_ids.is_empty() {
+            None
+        } else {
+            gw.channel_store.as_ref().map(|store| {
+                store
+                    .list()
+                    .into_iter()
+                    .filter(|ch| {
+                        ch.platform == crate::channel::PROVIDER
+                            && allowed_channel_ids.iter().any(|id| *id == ch.id)
+                    })
+                    .collect()
+            })
+        };
+    let providers: Vec<aetherhub_store::key_providers::KeyProvider> = match allowed_stored.as_ref()
+    {
+        Some(channels) => all_providers
+            .into_iter()
+            .filter(|p| channels.iter().any(|ch| ch.members.contains_id(&p.id)))
+            .collect(),
+        None => all_providers,
+    };
+    let Some((prov, upstream_model)) = pick_embedding_provider(&providers, &lookup_model) else {
+        let msg = "未找到可用于 /v1/embeddings 的已启用 OpenAI 兼容供应商。请在「账号 → API 供应商」中添加 OpenAI Chat / Responses 兼容供应商（如 OpenAI、DeepSeek、Ollama、硅基流动等）并确保已启用。";
+        let ch_id = allowed_channel_ids
+            .first()
+            .copied()
+            .unwrap_or(crate::channel::PROVIDER);
+        log_embedding_error(
+            &gw,
+            client,
+            ch_id,
+            &requested,
+            "",
+            None,
+            404,
+            "not_found",
+            msg,
+            started,
+        );
+        return err_json(dialect, 404, msg);
+    };
+    let prov_id = prov.id.clone();
+    let prov_name = prov.name.clone();
+    let prov_base_url = prov.base_url.clone();
+    let chosen_channel_id = allowed_stored
+        .as_ref()
+        .and_then(|channels| {
+            channels
+                .iter()
+                .find(|ch| ch.members.contains_id(&prov_id))
+                .map(|ch| ch.id.clone())
+        })
+        .unwrap_or_else(|| {
+            allowed_channel_ids
+                .first()
+                .copied()
+                .unwrap_or(crate::channel::PROVIDER)
+                .to_string()
+        });
+
+    let secret =
+        match aetherhub_store::key_providers::load_key(sub_keys_store.secrets().as_ref(), &prov_id)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("failed to load API key for provider '{prov_name}': {e}");
+                log_embedding_error(
+                    &gw,
+                    client,
+                    &chosen_channel_id,
+                    &requested,
+                    &upstream_model,
+                    Some(&prov_name),
+                    502,
+                    "auth",
+                    &msg,
+                    started,
+                );
+                return err_json(dialect, 502, &msg);
+            }
+        };
+    if !upstream_model.is_empty() {
+        obj.insert("model".to_string(), Value::String(upstream_model.clone()));
+    }
+
+    let url = embeddings_url(&prov_base_url);
+    let http_client = crate::outbound::http_client_for_account(&format!("provider:{prov_id}"));
+    let deadline = tokio::time::Instant::now() + EMBEDDINGS_TIMEOUT;
+    let mut resp = match tokio::time::timeout_at(
+        deadline,
+        http_client
+            .post(&url)
+            .bearer_auth(secret.expose().trim())
+            .json(&req_body)
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let msg = format!("embeddings upstream request failed ({prov_name}): {e}");
+            log_embedding_error(
+                &gw,
+                client,
+                &chosen_channel_id,
+                &requested,
+                &upstream_model,
+                Some(&prov_name),
+                502,
+                "upstream",
+                &msg,
+                started,
+            );
+            return err_json(dialect, 502, &msg);
+        }
+        Err(_) => {
+            let msg = format!(
+                "embeddings upstream request timed out ({prov_name}) after {}s",
+                EMBEDDINGS_TIMEOUT.as_secs()
+            );
+            log_embedding_error(
+                &gw,
+                client,
+                &chosen_channel_id,
+                &requested,
+                &upstream_model,
+                Some(&prov_name),
+                502,
+                "upstream",
+                &msg,
+                started,
+            );
+            return err_json(dialect, 502, &msg);
+        }
+    };
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .cloned();
+    let mut buf = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+                    let msg = format!(
+                        "embeddings upstream response exceeded {MAX_BODY_BYTES} bytes limit"
+                    );
+                    log_embedding_error(
+                        &gw,
+                        client,
+                        &chosen_channel_id,
+                        &requested,
+                        &upstream_model,
+                        Some(&prov_name),
+                        502,
+                        "upstream",
+                        &msg,
+                        started,
+                    );
+                    return err_json(dialect, 502, &msg);
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                let msg = format!("failed to read embeddings upstream response: {e}");
+                log_embedding_error(
+                    &gw,
+                    client,
+                    &chosen_channel_id,
+                    &requested,
+                    &upstream_model,
+                    Some(&prov_name),
+                    502,
+                    "upstream",
+                    &msg,
+                    started,
+                );
+                return err_json(dialect, 502, &msg);
+            }
+            Err(_) => {
+                let msg = format!(
+                    "embeddings upstream response timed out ({prov_name}) after {}s",
+                    EMBEDDINGS_TIMEOUT.as_secs()
+                );
+                log_embedding_error(
+                    &gw,
+                    client,
+                    &chosen_channel_id,
+                    &requested,
+                    &upstream_model,
+                    Some(&prov_name),
+                    502,
+                    "upstream",
+                    &msg,
+                    started,
+                );
+                return err_json(dialect, 502, &msg);
+            }
+        }
+    }
+    let resp_bytes = Bytes::from(buf);
+
+    let elapsed = started.elapsed().as_millis() as u64;
+    let ok = (200..300).contains(&status);
+    let parsed_json = serde_json::from_slice::<Value>(&resp_bytes).ok();
+    let (usage, usage_measured, routed_model) = match parsed_json.as_ref() {
+        Some(v) if ok => {
+            let prompt_tokens = v
+                .pointer("/usage/prompt_tokens")
+                .or_else(|| v.pointer("/usage/input_tokens"))
+                .or_else(|| v.pointer("/usage/total_tokens"))
+                .and_then(Value::as_u64)
+                .map(|n| n.min(u32::MAX as u64) as u32);
+            let total_tokens = v
+                .pointer("/usage/total_tokens")
+                .and_then(Value::as_u64)
+                .map(|n| n.min(u32::MAX as u64) as u32);
+            let in_tok = prompt_tokens.unwrap_or(0);
+            let out_tok = total_tokens.unwrap_or(in_tok).saturating_sub(in_tok);
+            let routed = v
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (
+                Usage {
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                    ..Default::default()
+                },
+                prompt_tokens.is_some() || total_tokens.is_some(),
+                routed,
+            )
+        }
+        _ => (Usage::default(), false, None),
+    };
+    let (base_cost_micros, billed_micros) = if ok {
+        let base = if usage_measured {
+            let priced_model = routed_model.as_deref().unwrap_or(upstream_model.as_str());
+            pricing::chat_cost_micros(
+                priced_model,
+                u64::from(usage.input_tokens),
+                u64::from(usage.output_tokens),
+                0,
+                0,
+            )
+        } else {
+            0
+        };
+        compute_and_charge_billing(&gw, &chosen_channel_id, &principal, base)
+    } else {
+        (0, 0)
+    };
+    if let Some(log) = &gw.log {
+        log.push(LogEntry {
+            client: client.map(str::to_string),
+            dialect: "embeddings".to_string(),
+            stream: false,
+            requested: requested.clone(),
+            target: (!upstream_model.is_empty() && upstream_model != requested)
+                .then(|| qualify(&chosen_channel_id, &upstream_model)),
+            channel: Some(chosen_channel_id.clone()),
+            account: Some(prov_name.clone()),
+            routed: routed_model.clone(),
+            ok,
+            status,
+            kind: (!ok).then(|| "upstream".to_string()),
+            error: (!ok).then(|| {
+                parsed_json
+                    .as_ref()
+                    .and_then(|v| v.pointer("/error/message").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| String::from_utf8_lossy(&resp_bytes).into_owned())
+            }),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            duration_ms: elapsed,
+            attempt: 1,
+            ..LogEntry::default()
+        });
+    }
+    if let Some(ledger) = &gw.ledger {
+        let sk_meta = principal.sub_key();
+        let model_for_ledger = if upstream_model.is_empty() {
+            requested.as_str()
+        } else {
+            upstream_model.as_str()
+        };
+        ledger.record_billed(
+            RequestRecord {
+                channel: &chosen_channel_id,
+                account: &prov_name,
+                model: model_for_ledger,
+                routed: routed_model.as_deref(),
+                dialect: "embeddings",
+                ok,
+                status,
+                kind: (!ok).then_some("upstream"),
+                usage,
+                usage_measured,
+                ttft_ms: None,
+                duration_ms: elapsed,
+            },
+            BillingMeta {
+                sub_key_id: sk_meta.map(|s| s.id.as_str()),
+                sub_key_label: sk_meta.map(|s| s.label.as_str()),
+                client,
+                base_cost_micros,
+                billed_micros,
+            },
+        );
+    }
+
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut res = Response::builder()
+        .status(code)
+        .body(Body::from(resp_bytes))
+        .expect("静态响应");
+    let ct = content_type.unwrap_or_else(|| HeaderValue::from_static("application/json"));
+    res.headers_mut()
+        .insert(axum::http::header::CONTENT_TYPE, ct);
+    res
+}
+
 // ---------- 生视频（异步任务）----------
 
 async fn video_generations(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    start_video(gw, scope.0, headers, body, media::VideoOp::Generate).await
+    start_video(
+        gw,
+        scope.0,
+        uri.query(),
+        headers,
+        body,
+        media::VideoOp::Generate,
+    )
+    .await
 }
 
 async fn video_edits(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    start_video(gw, scope.0, headers, body, media::VideoOp::Edit).await
+    start_video(
+        gw,
+        scope.0,
+        uri.query(),
+        headers,
+        body,
+        media::VideoOp::Edit,
+    )
+    .await
 }
 
 async fn video_extensions(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    start_video(gw, scope.0, headers, body, media::VideoOp::Extend).await
+    start_video(
+        gw,
+        scope.0,
+        uri.query(),
+        headers,
+        body,
+        media::VideoOp::Extend,
+    )
+    .await
 }
 
 async fn start_video(
     gw: Shared,
     client: Option<&'static str>,
+    query: Option<&str>,
     headers: HeaderMap,
     body: Bytes,
     op: media::VideoOp,
 ) -> Response {
     let dialect = Dialect::OpenAiChat;
-    let principal = match authenticate_billable(&gw, &headers) {
+    let principal = match authenticate_billable(&gw, &headers, query) {
         Ok(p) => p,
         Err(err) => return err_json(dialect, err.status(), err.message()),
     };
@@ -2976,10 +4026,13 @@ async fn start_video(
 async fn video_status(
     State(gw): State<Shared>,
     axum::extract::Path(request_id): axum::extract::Path<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Response {
     let dialect = Dialect::OpenAiChat;
-    if let Err(err) = authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+    if let Err(err) =
+        authenticate_principal(&gw, &headers, uri.query(), is_reverse_proxied(&headers))
+    {
         return err_json(dialect, err.status(), err.message());
     }
     let reg = gw.registry();
@@ -3003,10 +4056,13 @@ async fn video_status(
 async fn video_content(
     State(gw): State<Shared>,
     axum::extract::Path(request_id): axum::extract::Path<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Response {
     let dialect = Dialect::OpenAiChat;
-    if let Err(err) = authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+    if let Err(err) =
+        authenticate_principal(&gw, &headers, uri.query(), is_reverse_proxied(&headers))
+    {
         return err_json(dialect, err.status(), err.message());
     }
     let reg = gw.registry();
@@ -5074,6 +6130,9 @@ mod tests {
             "/openai/v1/models",
             "/anthropic/v1/messages",
             "/client/claude/v1/messages",
+            "/v1beta/models",
+            "/v1/embeddings",
+            "/embeddings",
             "/healthz",
         ] {
             let res = http()
@@ -5082,7 +6141,7 @@ mod tests {
                 .header("access-control-request-method", "POST")
                 .header(
                     "access-control-request-headers",
-                    "authorization, anthropic-dangerous-direct-browser-access, x-stainless-os",
+                    "authorization, anthropic-dangerous-direct-browser-access, x-stainless-os, x-goog-api-key",
                 )
                 .send()
                 .await
@@ -5098,6 +6157,7 @@ mod tests {
             assert!(allowed.contains("anthropic-dangerous-direct-browser-access"));
             assert!(allowed.contains("x-stainless-os"));
             assert!(allowed.contains("x-api-key"));
+            assert!(allowed.contains("x-goog-api-key"));
         }
     }
 
@@ -5425,5 +6485,414 @@ mod tests {
         assert!(is_terminal_raw_event("response.failed", "{}"));
         assert!(is_terminal_raw_event("", "[DONE]"));
         assert!(!is_terminal_raw_event("content_block_delta", "{}"));
+    }
+
+    #[test]
+    fn gemini_v1beta_model_action_parser_splits_from_right() {
+        assert_eq!(
+            parse_gemini_model_action("gemini-2.5-pro:generateContent"),
+            Some(("gemini-2.5-pro", "generateContent"))
+        );
+        assert_eq!(
+            parse_gemini_model_action("models/gemini-2.5-pro:countTokens"),
+            Some(("gemini-2.5-pro", "countTokens"))
+        );
+        assert_eq!(
+            parse_gemini_model_action("qwen-code/qwen3-coder-plus:streamGenerateContent"),
+            Some(("qwen-code/qwen3-coder-plus", "streamGenerateContent"))
+        );
+        assert_eq!(
+            parse_gemini_model_action("models/qwen-code/qwen3-coder-plus:0501:generateContent"),
+            Some(("qwen-code/qwen3-coder-plus:0501", "generateContent"))
+        );
+        assert_eq!(parse_gemini_model_action("no-colon"), None);
+        assert_eq!(parse_gemini_model_action(":generateContent"), None);
+        assert_eq!(parse_gemini_model_action("model:"), None);
+    }
+
+    #[tokio::test]
+    async fn gemini_v1beta_routes_auth_models_count_generate_and_stream_modes() {
+        use crate::sub_keys::{SubKeyInput, SubKeyStore};
+        use aetherhub_store::MemorySecrets;
+
+        let db = Arc::new(aetherhub_store::Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn aetherhub_store::SecretStore> =
+            Arc::new(MemorySecrets::durable_for_tests());
+        let log = Arc::new(RequestLog::new());
+        let sk_store = Arc::new(SubKeyStore::load(
+            db.clone(),
+            secrets,
+            Some("nx-master-test".into()),
+        ));
+        let allowed_key = sk_store
+            .create(SubKeyInput {
+                label: "Gemini Allowed".into(),
+                allowed_channels: Some(vec!["cursor".into()]),
+                ..Default::default()
+            })
+            .unwrap()
+            .key;
+        let blocked_key = sk_store
+            .create(SubKeyInput {
+                label: "Gemini Blocked".into(),
+                allowed_channels: Some(vec!["provider".into()]),
+                ..Default::default()
+            })
+            .unwrap()
+            .key;
+
+        let upstream = Arc::new(FakeUpstream::chat(
+            vec![Delta::Text("Hello ".into()), Delta::Text("Gemini".into())],
+            Ok(completion("Hello Gemini", vec![])),
+        ));
+        let gw = Arc::new(Gateway {
+            keyring: sk_store.keyring(),
+            sub_keys: Some(sk_store),
+            log: Some(log.clone()),
+            ..Gateway::single(
+                Arc::new(StaticLane::new(Credential {
+                    label: "c@x".into(),
+                    access_token: "tok_test_1".into(),
+                    identity: DeviceIdentity::derived("tok_test_1"),
+                })),
+                upstream,
+            )
+        });
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, router(gw), std::future::pending()));
+        let base = format!("http://{addr}");
+
+        // 错误 ?key= 返回 401，且错误响应与日志均不回显凭证。
+        let bad = http()
+            .get(format!("{base}/v1beta/models?key=tok_bad_1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 401);
+        let bad_text = bad.text().await.unwrap();
+        assert!(!bad_text.contains("tok_bad_1"));
+
+        // GET /v1beta/models 支持 x-goog-api-key 与 Sub-Key ACL 过滤。
+        let models_ok: Value = http()
+            .get(format!("{base}/v1beta/models"))
+            .header("x-goog-api-key", &allowed_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let list = models_ok["models"].as_array().unwrap();
+        assert!(!list.is_empty());
+        assert!(list[0]["name"].as_str().unwrap().starts_with("models/"));
+        assert_eq!(list[0]["version"], "v1beta");
+        assert!(list[0]["supportedGenerationMethods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "countTokens"));
+
+        let models_blocked: Value = http()
+            .get(format!("{base}/v1beta/models?key={blocked_key}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(models_blocked["models"].as_array().unwrap().is_empty());
+
+        let req_body = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "say hi" }] }]
+        });
+
+        // :countTokens
+        let counted: Value = http()
+            .post(format!("{base}/v1beta/models/cursor/auto:countTokens"))
+            .header("x-goog-api-key", &allowed_key)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(counted["totalTokens"].as_u64().unwrap() >= 1);
+
+        // :generateContent
+        let gen_res = http()
+            .post(format!("{base}/v1beta/models/cursor/auto:generateContent"))
+            .header("x-goog-api-key", &allowed_key)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gen_res.status(), 200);
+        let gen_body: Value = gen_res.json().await.unwrap();
+        assert!(gen_body["candidates"].is_array());
+
+        // :streamGenerateContent?alt=sse&key=...
+        let sse_res = http()
+            .post(format!(
+                "{base}/v1beta/models/cursor/auto:streamGenerateContent?alt=sse&key={allowed_key}"
+            ))
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_res.status(), 200);
+        assert!(sse_res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream"));
+        let sse_text = sse_res.text().await.unwrap();
+        assert!(sse_text.contains("Hello"), "{sse_text}");
+        assert!(!sse_text.contains("[DONE]"), "{sse_text}");
+
+        // :streamGenerateContent（默认无 alt=sse）：返回合法 JSON 数组。
+        let arr_res = http()
+            .post(format!(
+                "{base}/v1beta/models/cursor/auto:streamGenerateContent"
+            ))
+            .header("x-goog-api-key", &allowed_key)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(arr_res.status(), 200);
+        assert!(arr_res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("application/json"));
+        let arr_body: Value = arr_res.json().await.unwrap();
+        assert!(arr_body.as_array().is_some_and(|a| !a.is_empty()));
+
+        // /client/gemini/v1beta/...
+        let scoped_res = http()
+            .post(format!(
+                "{base}/client/gemini/v1beta/models/auto:generateContent"
+            ))
+            .header("x-goog-api-key", &allowed_key)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scoped_res.status(), 200);
+
+        // RequestLog 记录 dialect == "gemini"，且绝不包含查询密钥明文。
+        let entries = log.recent(20);
+        assert!(entries.iter().any(|e| e.dialect == "gemini" && e.ok));
+        let dump = serde_json::to_string(&entries).unwrap();
+        assert!(!dump.contains(&allowed_key));
+        assert!(!dump.contains("tok_bad_1"));
+    }
+
+    #[tokio::test]
+    async fn embeddings_routes_match_provider_forward_bill_and_404_when_unconfigured() {
+        use crate::sub_keys::{SubKeyInput, SubKeyStore};
+        use aetherhub_store::key_providers::{self, ApiFormat, AuthField, KeyProviderInput};
+        use aetherhub_store::MemorySecrets;
+
+        // 单元测试供应商选择优先级。
+        let sample = |id: &str, name: &str, fmt: ApiFormat, enabled: bool, models: Vec<&str>| {
+            key_providers::KeyProvider {
+                id: id.into(),
+                name: name.into(),
+                website: None,
+                base_url: "https://example.invalid/v1".into(),
+                api_format: fmt,
+                auth_field: AuthField::AuthToken,
+                models: models.into_iter().map(str::to_string).collect(),
+                enabled,
+                key_tail: "test".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+        };
+        let list = vec![
+            sample(
+                "p_ant",
+                "anth",
+                ApiFormat::Anthropic,
+                true,
+                vec!["claude-sonnet-5"],
+            ),
+            sample(
+                "p_dis",
+                "off",
+                ApiFormat::OpenaiChat,
+                false,
+                vec!["text-embedding-3-small"],
+            ),
+            sample(
+                "p_chat",
+                "chat-only",
+                ApiFormat::OpenaiChat,
+                true,
+                vec!["gpt-4o"],
+            ),
+            sample(
+                "p_emb",
+                "emb-hub",
+                ApiFormat::OpenaiResponses,
+                true,
+                vec!["text-embedding-3-small"],
+            ),
+        ];
+        assert_eq!(
+            pick_embedding_provider(&list, "text-embedding-3-small")
+                .map(|(p, m)| (p.id.as_str(), m)),
+            Some(("p_emb", "text-embedding-3-small".into()))
+        );
+        assert_eq!(
+            pick_embedding_provider(&list, "chat-only/custom-embed")
+                .map(|(p, m)| (p.id.as_str(), m)),
+            Some(("p_chat", "custom-embed".into()))
+        );
+        assert_eq!(
+            pick_embedding_provider(&list, "provider/emb-hub/bge-m3")
+                .map(|(p, m)| (p.id.as_str(), m)),
+            Some(("p_emb", "bge-m3".into()))
+        );
+        assert_eq!(
+            pick_embedding_provider(&list, "unlisted-model").map(|(p, m)| (p.id.as_str(), m)),
+            Some(("p_emb", "unlisted-model".into()))
+        );
+        assert_eq!(
+            embeddings_url("http://127.0.0.1:11434"),
+            "http://127.0.0.1:11434/v1/embeddings"
+        );
+        assert_eq!(
+            embeddings_url("http://127.0.0.1:11434/v1/"),
+            "http://127.0.0.1:11434/v1/embeddings"
+        );
+
+        // 端到端 mock 上游验证透传、鉴权、ACL、RequestLog 与子密钥扣费。
+        let mock_app = Router::new().route(
+            "/v1/embeddings",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(
+                    headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    Some("Bearer sk_test_123")
+                );
+                Json(json!({
+                    "object": "list",
+                    "model": body["model"],
+                    "data": [{ "object": "embedding", "index": 0, "embedding": [0.1, 0.2] }],
+                    "usage": { "prompt_tokens": 1000, "total_tokens": 1000 }
+                }))
+            }),
+        );
+        let mock_listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(serve(mock_listener, mock_app, std::future::pending()));
+
+        let db = Arc::new(aetherhub_store::Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn aetherhub_store::SecretStore> =
+            Arc::new(MemorySecrets::durable_for_tests());
+        let log = Arc::new(RequestLog::new());
+        let ledger = Arc::new(Ledger::new(db.clone()));
+        let sk_store = Arc::new(SubKeyStore::load(
+            db.clone(),
+            secrets.clone(),
+            Some("nx-master-emb".into()),
+        ));
+        let ok_sub = sk_store
+            .create(SubKeyInput {
+                label: "Emb User".into(),
+                allowed_channels: Some(vec!["provider".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let denied_sub = sk_store
+            .create(SubKeyInput {
+                label: "No Provider".into(),
+                allowed_channels: Some(vec!["cursor".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let gw = Arc::new(Gateway {
+            keyring: sk_store.keyring(),
+            sub_keys: Some(sk_store.clone()),
+            log: Some(log.clone()),
+            ledger: Some(ledger),
+            ..Gateway::single(
+                Arc::new(StaticLane::new(Credential {
+                    label: "c@x".into(),
+                    access_token: "tok_test_1".into(),
+                    identity: DeviceIdentity::derived("tok_test_1"),
+                })),
+                Arc::new(FakeUpstream::chat(vec![], Ok(completion("ok", vec![])))),
+            )
+        });
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, router(gw), std::future::pending()));
+        let base = format!("http://{addr}");
+
+        // 未配置供应商时返回干净的 404 OpenAI 错误 JSON。
+        let missing = http()
+            .post(format!("{base}/v1/embeddings"))
+            .bearer_auth(&ok_sub.key)
+            .json(&json!({ "model": "text-embedding-3-small", "input": "hello" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+        let missing_body: Value = missing.json().await.unwrap();
+        assert!(missing_body["error"]["message"].is_string());
+
+        // 注册 OpenAI 兼容供应商后，四个挂载路径均可透传并计费。
+        key_providers::save(
+            &db,
+            secrets.as_ref(),
+            KeyProviderInput {
+                id: None,
+                name: "local-emb".into(),
+                website: None,
+                base_url: format!("http://{mock_addr}/v1"),
+                api_format: ApiFormat::OpenaiChat,
+                auth_field: AuthField::AuthToken,
+                models: vec!["text-embedding-3-small".into()],
+                enabled: Some(true),
+                api_key: Some("sk_test_123".into()),
+            },
+        )
+        .unwrap();
+
+        for path in [
+            "/embeddings",
+            "/v1/embeddings",
+            "/openai/v1/embeddings",
+            "/client/claude/v1/embeddings",
+        ] {
+            let res = http()
+                .post(format!("{base}{path}"))
+                .bearer_auth(&ok_sub.key)
+                .json(&json!({ "model": "local-emb/text-embedding-3-small", "input": "hello" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200, "{path}");
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body["model"], "text-embedding-3-small");
+            assert_eq!(body["data"][0]["embedding"], json!([0.1, 0.2]));
+        }
+
+        // 无 provider 权限的子密钥被 403 拦截。
+        let denied = http()
+            .post(format!("{base}/v1/embeddings"))
+            .bearer_auth(&denied_sub.key)
+            .json(&json!({ "model": "text-embedding-3-small", "input": "hello" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 403);
+
+        assert!(sk_store.get(&ok_sub.sub_key.id).unwrap().used_micros > 0);
+        let entries = log.recent(10);
+        assert!(entries.iter().any(|e| e.dialect == "embeddings" && e.ok));
     }
 }

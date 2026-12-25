@@ -578,6 +578,47 @@ pub struct KeyRing {
     by_id: HashMap<String, Arc<RuntimeSubKey>>,
 }
 
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 从 URL 查询串（不含或含前导 `?`）读取指定参数值并做百分号解码。
+/// 调用方严禁将返回的凭证值写入 `RequestLog`、错误消息或 tracing 日志。
+pub fn extract_query_param(query: Option<&str>, name: &str) -> Option<String> {
+    let query = query?.trim_start_matches('?');
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == name {
+            let decoded = percent_decode(v).trim().to_string();
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
 impl KeyRing {
     pub fn new(master_key: Option<String>) -> Self {
         Self {
@@ -624,7 +665,7 @@ impl KeyRing {
         }
     }
 
-    /// 提取请求里的凭证字符串（优先 `Authorization: Bearer`，其次 `x-api-key`）。
+    /// 提取请求头里的凭证字符串（优先 `Authorization: Bearer`，其次 `x-api-key`，最后 `x-goog-api-key`）。
     pub fn extract_token(headers: &HeaderMap) -> Option<&str> {
         let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::trim);
         header("authorization")
@@ -635,23 +676,52 @@ impl KeyRing {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| header("x-api-key").filter(|s| !s.is_empty()))
+            .or_else(|| header("x-goog-api-key").filter(|s| !s.is_empty()))
     }
 
-    /// 请求头是否显式携带了 Nexus 口令或 Nexus 签发的 Cursor JWT（供本机回环 `/cursor/*` 判断是否走子密钥管控）。
+    /// 请求头是否显式携带了网关口令或网关签发的 Cursor JWT（供本机回环 `/cursor/*` 判断是否走子密钥管控）。
     pub fn carries_nexus_credential(headers: &HeaderMap) -> bool {
-        let Some(tok) = Self::extract_token(headers) else {
+        Self::carries_nexus_credential_with_query(headers, None)
+    }
+
+    /// 同 [`Self::carries_nexus_credential`]，同时识别 URL `?key=` 凭证（绝不记录原始查询串）。
+    pub fn carries_nexus_credential_with_query(headers: &HeaderMap, query: Option<&str>) -> bool {
+        let query_key = extract_query_param(query, "key");
+        let Some(tok) = Self::extract_token(headers).or(query_key.as_deref()) else {
             return false;
         };
         tok.starts_with("nx-") || tok.starts_with("nxk-") || parse_nexus_jwt(tok).is_some()
     }
 
-    /// 常量时间校验 `nx-…` / `nxk-…` / `eyJ…`（Nexus Cursor JWT）。
+    /// 常量时间校验 `nx-…` / `nxk-…` / `eyJ…`（Cursor JWT），支持 `Authorization`、`x-api-key`、`x-goog-api-key` 及 `?key=`。
     ///
     /// - `fallback_master`：兼容单测里只填了 `Gateway { api_key: Some(...) }` 而未初始化 `KeyRing` 的情形；
     /// - `force_auth`：非回环监听或经过反向代理（`X-Forwarded-*`）时置 `true`，绝不允许匿名放行。
+    pub fn authenticate_with_query(
+        &self,
+        headers: &HeaderMap,
+        query: Option<&str>,
+        fallback_master: Option<&str>,
+        force_auth: bool,
+    ) -> std::result::Result<AuthPrincipal, AuthError> {
+        let query_key = extract_query_param(query, "key");
+        let token = Self::extract_token(headers).or(query_key.as_deref());
+        self.authenticate_token(token, fallback_master, force_auth)
+    }
+
+    /// 常量时间校验请求头凭证（不包含 URL `?key=` 查询参数）。
     pub fn authenticate(
         &self,
         headers: &HeaderMap,
+        fallback_master: Option<&str>,
+        force_auth: bool,
+    ) -> std::result::Result<AuthPrincipal, AuthError> {
+        self.authenticate_token(Self::extract_token(headers), fallback_master, force_auth)
+    }
+
+    fn authenticate_token(
+        &self,
+        token: Option<&str>,
         fallback_master: Option<&str>,
         force_auth: bool,
     ) -> std::result::Result<AuthPrincipal, AuthError> {
@@ -662,7 +732,7 @@ impl KeyRing {
         let has_any_keys = effective_master.is_some() || !self.by_hash.is_empty();
         let now_ms = ledger::now_ms();
 
-        let Some(token) = Self::extract_token(headers) else {
+        let Some(token) = token else {
             if force_auth || has_any_keys {
                 return Err(AuthError::Unauthorized("invalid api key"));
             }
@@ -883,6 +953,14 @@ impl SubKeyStore {
 
     pub fn keyring(&self) -> Arc<RwLock<KeyRing>> {
         self.keyring.clone()
+    }
+
+    pub fn db(&self) -> &Arc<Db> {
+        &self.db
+    }
+
+    pub fn secrets(&self) -> &Arc<dyn SecretStore> {
+        &self.secrets
     }
 
     pub fn set_master_key(&self, master_key: Option<String>) {
@@ -1768,5 +1846,85 @@ mod tests {
             .unwrap()
             .authenticate(&h, None, true)
             .is_ok());
+    }
+
+    #[test]
+    fn google_auth_accepts_x_goog_api_key_and_query_key_without_echoing_secrets() {
+        let (_db, store, _ledger) = setup();
+        let created = store
+            .create(SubKeyInput {
+                label: "Gemini SDK".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ring = store.keyring();
+        let ring = ring.read().unwrap();
+
+        // x-goog-api-key 请求头支持主口令与子密钥。
+        let mut h_master = HeaderMap::new();
+        h_master.insert("x-goog-api-key", "nx-master-secret".parse().unwrap());
+        assert!(matches!(
+            ring.authenticate(&h_master, None, true).unwrap(),
+            AuthPrincipal::Master
+        ));
+        assert!(KeyRing::carries_nexus_credential(&h_master));
+
+        let mut h_sub = HeaderMap::new();
+        h_sub.insert("x-goog-api-key", created.key.parse().unwrap());
+        let p = ring.authenticate(&h_sub, None, true).unwrap();
+        assert_eq!(p.sub_key().unwrap().id, created.sub_key.id);
+
+        // ?key= 查询参数支持（含百分号解码与空值跳过）。
+        let empty_headers = HeaderMap::new();
+        let encoded = created.key.replace('-', "%2D");
+        let q = format!("alt=sse&key=&key={encoded}");
+        let p_q = ring
+            .authenticate_with_query(&empty_headers, Some(&q), None, true)
+            .unwrap();
+        assert_eq!(p_q.sub_key().unwrap().id, created.sub_key.id);
+        assert!(KeyRing::carries_nexus_credential_with_query(
+            &empty_headers,
+            Some(&q)
+        ));
+        assert_eq!(extract_query_param(Some(&q), "alt").as_deref(), Some("sse"));
+        assert_eq!(extract_query_param(Some("?foo=bar"), "missing"), None);
+
+        // Authorization 优先级高于 x-goog-api-key 与 ?key=。
+        let mut h_precedence = HeaderMap::new();
+        h_precedence.insert("authorization", "Bearer tok_bad_1".parse().unwrap());
+        h_precedence.insert("x-goog-api-key", created.key.parse().unwrap());
+        let err = ring
+            .authenticate_with_query(
+                &h_precedence,
+                Some(&format!("key={}", created.key)),
+                None,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), 401);
+        assert!(!err.message().contains("tok_bad_1"));
+
+        // 无效 ?key= 必须 401 且错误消息不包含凭证内容。
+        let err_q = ring
+            .authenticate_with_query(&empty_headers, Some("key=tok_bad_2"), None, true)
+            .unwrap_err();
+        assert_eq!(err_q.status(), 401);
+        assert!(!err_q.message().contains("tok_bad_2"));
+
+        // 无口令本机模式下，非网关前缀的 ?key= 允许匿名，网关前缀错误口令仍拒 401。
+        let open_ring = KeyRing::new(None);
+        assert!(matches!(
+            open_ring
+                .authenticate_with_query(&empty_headers, Some("key=tok_test_1"), None, false)
+                .unwrap(),
+            AuthPrincipal::Anonymous
+        ));
+        assert_eq!(
+            open_ring
+                .authenticate_with_query(&empty_headers, Some("key=nxk-bad_1"), None, false)
+                .unwrap_err()
+                .status(),
+            401
+        );
     }
 }

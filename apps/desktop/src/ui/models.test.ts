@@ -190,4 +190,24 @@ describe("formatModelName and ordering", () => {
     expect(VENDOR_ORDER).toContain("grokbot");
     expect(vendorLabel("grokbot")).toBe("Cursor (Grok Bot)");
   });
+
+  it("includes qwen-code and iflow in vendor order, label mapping, and grouping", () => {
+    expect(VENDOR_ORDER).toContain("qwen-code");
+    expect(VENDOR_ORDER).toContain("iflow");
+    expect(VENDOR_ORDER.indexOf("qwen-code")).toBeLessThan(VENDOR_ORDER.indexOf("provider"));
+    expect(VENDOR_ORDER.indexOf("iflow")).toBeLessThan(VENDOR_ORDER.indexOf("provider"));
+    expect(vendorLabel("qwen-code")).toBe("通义 Qwen Code");
+    expect(vendorLabel("iflow")).toBe("心流 iFlow");
+
+    const list: LocalModel[] = [
+      local({ id: "qwen-code/qwen3-coder-plus", vendor: "qwen-code", vendorLabel: "通义 Qwen Code" }),
+      local({ id: "iflow/qwen3-coder", vendor: "iflow", vendorLabel: "心流 iFlow" }),
+    ];
+    const groups = groupLocal(list);
+    expect(groups.map((g) => g.vendor)).toEqual(["qwen-code", "iflow"]);
+    expect(vendorRail(groups, ALL)).toEqual([
+      { vendor: "qwen-code", label: "通义 Qwen Code", n: 1 },
+      { vendor: "iflow", label: "心流 iFlow", n: 1 },
+    ]);
+  });
 });

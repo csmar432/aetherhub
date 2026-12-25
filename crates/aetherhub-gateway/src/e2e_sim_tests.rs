@@ -3167,3 +3167,576 @@ async fn sim_workbuddy_11140_dual_semantics_and_codearts_concurrent_tm_1041_e2e(
     assert_eq!(ca_err.status, 429);
     assert_eq!(state.ca_hits.load(Ordering::SeqCst), 1);
 }
+
+// ---------------------------------------------------------------------------
+// 12. Wave-4 E2E: qwen-code, iFlow BXAuth exchange, Gemini v1beta & /v1/embeddings
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Wave4MockState {
+    qwen_chat_hits: AtomicUsize,
+    iflow_exchange_hits: AtomicUsize,
+    iflow_chat_hits: AtomicUsize,
+    gemini_chat_hits: AtomicUsize,
+    emb_hits: AtomicUsize,
+    assertions: Mutex<Vec<String>>,
+}
+
+impl Wave4MockState {
+    fn fail(&self, msg: impl Into<String>) {
+        self.assertions.lock().unwrap().push(msg.into());
+    }
+}
+
+#[tokio::test]
+async fn sim_wave4_qwen_code_iflow_gemini_v1beta_and_embeddings() {
+    use crate::channel::{self, ChannelRegistry};
+    use crate::channel_store::ChannelStore;
+    use crate::lane::Member;
+    use crate::ledger::Ledger;
+    use crate::provider::{self, ProviderLane};
+    use crate::reqlog::RequestLog;
+    use crate::server::{self, Gateway};
+    use crate::sub_keys::{SubKeyInput, SubKeyStore};
+
+    let _guard = enter_sim_env().await;
+
+    let state = Arc::new(Wave4MockState::default());
+
+    let mock_app = Router::new()
+        .route(
+            "/qwen/v1/chat/completions",
+            post(
+                |State(st): State<Arc<Wave4MockState>>, headers: HeaderMap| async move {
+                    st.qwen_chat_hits.fetch_add(1, Ordering::SeqCst);
+                    if header_str(&headers, "x-dashscope-authtype") != "qwen-oauth" {
+                        st.fail(format!(
+                            "qwen-code missing X-DashScope-AuthType=qwen-oauth, got {:?}",
+                            header_str(&headers, "x-dashscope-authtype")
+                        ));
+                    }
+                    if header_str(&headers, "authorization") != "Bearer tok_w4_qwen" {
+                        st.fail(format!(
+                            "qwen-code unexpected authorization: {:?}",
+                            header_str(&headers, "authorization")
+                        ));
+                    }
+                    if header_str(&headers, "x-dashscope-cachecontrol") != "enable" {
+                        st.fail("qwen-code missing X-DashScope-CacheControl: enable");
+                    }
+                    if !header_str(&headers, "user-agent").starts_with("QwenCode/") {
+                        st.fail(format!(
+                            "qwen-code unexpected User-Agent: {:?}",
+                            header_str(&headers, "user-agent")
+                        ));
+                    }
+                    if header_str(&headers, "x-device-id").is_empty() {
+                        st.fail("qwen-code missing X-Device-Id");
+                    }
+                    let sse = concat!(
+                        "data: {\"id\":\"q1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                        "data: {\"id\":\"q1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Qwen\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                },
+            ),
+        )
+        .route(
+            "/api/openapi/apikey",
+            get(
+                |State(st): State<Arc<Wave4MockState>>, headers: HeaderMap| async move {
+                    st.iflow_exchange_hits.fetch_add(1, Ordering::SeqCst);
+                    let cookie = header_str(&headers, "cookie");
+                    if !cookie.contains("BXAuth=bx_w4_iflow") {
+                        st.fail(format!(
+                            "iflow exchange expected BXAuth=bx_w4_iflow cookie, got {cookie:?}"
+                        ));
+                    }
+                    Json(json!({
+                        "success": true,
+                        "code": "0",
+                        "data": {
+                            "apiKey": "sk_w4_iflow",
+                            "expireTime": 4_102_444_800i64
+                        }
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/iflow/v1/chat/completions",
+            post(
+                |State(st): State<Arc<Wave4MockState>>, headers: HeaderMap| async move {
+                    st.iflow_chat_hits.fetch_add(1, Ordering::SeqCst);
+                    if header_str(&headers, "authorization") != "Bearer sk_w4_iflow" {
+                        st.fail(format!(
+                            "iflow chat expected Bearer sk_w4_iflow, got {:?}",
+                            header_str(&headers, "authorization")
+                        ));
+                    }
+                    if header_str(&headers, "user-agent") != "iFlow-Cli" {
+                        st.fail(format!(
+                            "iflow chat expected User-Agent iFlow-Cli, got {:?}",
+                            header_str(&headers, "user-agent")
+                        ));
+                    }
+                    if header_str(&headers, "session-id").is_empty() {
+                        st.fail("iflow chat missing session-id");
+                    }
+                    let sse = concat!(
+                        "data: {\"id\":\"i1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                        "data: {\"id\":\"i1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"iFlow\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                },
+            ),
+        )
+        .route(
+            "/gemini-up/v1/chat/completions",
+            post(
+                |State(st): State<Arc<Wave4MockState>>, Json(body): Json<Value>| async move {
+                    st.gemini_chat_hits.fetch_add(1, Ordering::SeqCst);
+                    let has_sys = body
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .is_some_and(|msgs| {
+                            msgs.iter().any(|m| {
+                                m.get("role").and_then(Value::as_str) == Some("system")
+                                    && m.get("content")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|s| s.contains("Be concise W4."))
+                            })
+                        });
+                    if !has_sys {
+                        st.fail(format!(
+                            "gemini upstream missing systemInstruction message: {body}"
+                        ));
+                    }
+                    let sse = concat!(
+                        "data: {\"id\":\"g1\",\"object\":\"chat.completion.chunk\",\"model\":\"w4-gemini\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan step\"}}]}\n\n",
+                        "data: {\"id\":\"g1\",\"object\":\"chat.completion.chunk\",\"model\":\"w4-gemini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"final reply\"}}]}\n\n",
+                        "data: {\"id\":\"g1\",\"object\":\"chat.completion.chunk\",\"model\":\"w4-gemini\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w4\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"rust\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: {\"id\":\"g1\",\"object\":\"chat.completion.chunk\",\"model\":\"w4-gemini\",\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":10,\"total_tokens\":18,\"completion_tokens_details\":{\"reasoning_tokens\":4}}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                },
+            ),
+        )
+        .route(
+            "/emb/v1/embeddings",
+            post(
+                |State(st): State<Arc<Wave4MockState>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let hit = st.emb_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if header_str(&headers, "authorization") != "Bearer sk_w4_emb" {
+                        st.fail(format!(
+                            "embeddings unexpected authorization: {:?}",
+                            header_str(&headers, "authorization")
+                        ));
+                    }
+                    if hit == 1 {
+                        Json(json!({
+                            "object": "list",
+                            "model": body["model"],
+                            "data": [{ "object": "embedding", "index": 0, "embedding": [0.25, 0.5, 0.75] }],
+                            "usage": { "prompt_tokens": 12, "total_tokens": 12 }
+                        }))
+                    } else {
+                        // Omit usage on 2nd hit to verify per_request_micros still bills on HTTP 200.
+                        Json(json!({
+                            "object": "list",
+                            "model": body["model"],
+                            "data": [{ "object": "embedding", "index": 0, "embedding": [0.5, 0.25, 0.0] }]
+                        }))
+                    }
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let origin = spawn_mock_server(mock_app).await;
+
+    // 1. qwen-code headers + SSE streaming
+    let qwen_cred = json!({
+        "access_token": "tok_w4_qwen",
+        "refresh_token": "rt-qwen-0123456789abcdef",
+        "expiry_date": 4_102_444_800_000i64
+    })
+    .to_string();
+    let qwen_target = wire::Target {
+        name: "Qwen Code W4".to_string(),
+        provider_id: None,
+        secrets: None,
+        scope_key: Some("qwen-code:w4_sim".to_string()),
+        base_url: format!("{origin}/qwen/v1"),
+        api_key: qwen_cred,
+        format: ApiFormat::QwenCode,
+        auth: AuthField::AuthToken,
+        upstream_model: "qwen3-coder-plus".to_string(),
+        extra_headers: Vec::new(),
+        claude_oauth: None,
+    };
+    let qwen_req = ChatRequest {
+        model: "qwen3-coder-plus".to_string(),
+        messages: vec![Message::text(Role::User, "ping qwen")],
+        ..Default::default()
+    };
+    let mut qwen_text = String::new();
+    let qwen_done = wire::execute(&qwen_target, &qwen_req, &mut |delta| {
+        if let Delta::Text(chunk) = delta {
+            qwen_text.push_str(&chunk);
+        }
+    })
+    .await
+    .expect("qwen-code streaming must succeed");
+    assert_eq!(state.qwen_chat_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(qwen_text, "Hello Qwen");
+    assert_eq!(qwen_done.text, "Hello Qwen");
+
+    // 2. iFlow BXAuth cookie -> /api/openapi/apikey exchange -> SSE streaming
+    let db = Arc::new(Db::open_in_memory().expect("open in-memory db"));
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::durable_for_tests());
+    let iflow_cred = json!({ "bxAuth": "bx_w4_iflow" }).to_string();
+    let iflow_prov = key_providers::save(
+        &db,
+        secrets.as_ref(),
+        KeyProviderInput {
+            id: None,
+            name: "iFlow W4".to_string(),
+            website: Some(origin.clone()),
+            base_url: format!("{origin}/iflow/v1"),
+            api_format: ApiFormat::Iflow,
+            auth_field: AuthField::AuthToken,
+            api_key: Some(iflow_cred.clone()),
+            models: vec!["qwen3-coder".to_string()],
+            enabled: Some(true),
+        },
+    )
+    .expect("save iflow provider");
+    let iflow_target = wire::Target {
+        name: iflow_prov.name.clone(),
+        provider_id: Some(iflow_prov.id.clone()),
+        secrets: Some(secrets.clone()),
+        scope_key: Some(format!("iflow:{}", iflow_prov.id)),
+        base_url: format!("{origin}/iflow/v1"),
+        api_key: iflow_cred,
+        format: ApiFormat::Iflow,
+        auth: AuthField::AuthToken,
+        upstream_model: "qwen3-coder".to_string(),
+        extra_headers: Vec::new(),
+        claude_oauth: None,
+    };
+    let iflow_req = ChatRequest {
+        model: "qwen3-coder".to_string(),
+        messages: vec![Message::text(Role::User, "ping iflow")],
+        ..Default::default()
+    };
+    let mut iflow_text = String::new();
+    let iflow_done = wire::execute(&iflow_target, &iflow_req, &mut |delta| {
+        if let Delta::Text(chunk) = delta {
+            iflow_text.push_str(&chunk);
+        }
+    })
+    .await
+    .expect("iflow exchange + streaming must succeed");
+    assert_eq!(state.iflow_exchange_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(state.iflow_chat_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(iflow_text, "Hello iFlow");
+    assert_eq!(iflow_done.text, "Hello iFlow");
+    let persisted_iflow = secrets
+        .get(&aetherhub_store::keys::key_provider_secret(&iflow_prov.id))
+        .expect("read persisted iflow secret")
+        .expect("iflow secret present");
+    assert!(
+        persisted_iflow.expose().contains("sk_w4_iflow"),
+        "exchanged iFlow apiKey must be persisted"
+    );
+
+    // 3 & 4. Stand up real Gateway HTTP server for Gemini /v1beta & /v1/embeddings
+    let gem_prov = key_providers::save(
+        &db,
+        secrets.as_ref(),
+        KeyProviderInput {
+            id: None,
+            name: "w4-gem-up".to_string(),
+            website: None,
+            base_url: format!("{origin}/gemini-up/v1"),
+            api_format: ApiFormat::OpenaiChat,
+            auth_field: AuthField::AuthToken,
+            api_key: Some("sk_w4_gem".to_string()),
+            models: vec!["w4-gemini".to_string()],
+            enabled: Some(true),
+        },
+    )
+    .expect("save gemini upstream provider");
+    let emb_prov = key_providers::save(
+        &db,
+        secrets.as_ref(),
+        KeyProviderInput {
+            id: None,
+            name: "w4-emb-up".to_string(),
+            website: None,
+            base_url: format!("{origin}/emb/v1"),
+            api_format: ApiFormat::OpenaiChat,
+            auth_field: AuthField::AuthToken,
+            api_key: Some("sk_w4_emb".to_string()),
+            models: vec!["text-embedding-w4".to_string()],
+            enabled: Some(true),
+        },
+    )
+    .expect("save embeddings provider");
+
+    let ch_store = Arc::new(ChannelStore::load(db.clone()));
+    let stored_prov = ch_store
+        .create(
+            channel::PROVIDER,
+            channel::PROVIDER,
+            "Default Provider",
+            vec![Member {
+                id: gem_prov.id.clone(),
+                label: gem_prov.name.clone(),
+            }],
+        )
+        .expect("create provider channel");
+    let stored_emb = ch_store
+        .create(
+            "emb-team",
+            channel::PROVIDER,
+            "Embedding Team",
+            vec![Member {
+                id: emb_prov.id.clone(),
+                label: emb_prov.name.clone(),
+            }],
+        )
+        .expect("create emb-team channel");
+
+    let prov_lane = Arc::new(ProviderLane::bound(
+        db.clone(),
+        secrets.clone(),
+        stored_prov.members.clone(),
+    ));
+    let prov_ch = provider::provider_channel(prov_lane, db.clone());
+
+    let emb_lane = Arc::new(ProviderLane::bound(
+        db.clone(),
+        secrets.clone(),
+        stored_emb.members.clone(),
+    ));
+    let emb_prefixes = channel::intern_prefixes(&["emb-team/".to_string()]);
+    emb_lane.set_prefixes(emb_prefixes);
+    let mut emb_ch = provider::provider_channel(emb_lane, db.clone());
+    emb_ch.id = channel::intern("emb-team");
+    emb_ch.label = channel::intern("Embedding Team");
+    emb_ch.prefixes = emb_prefixes;
+
+    let reg = ChannelRegistry::new(channel::unavailable_cursor_channel(
+        Arc::new(ProviderLane::new(db.clone(), secrets.clone())),
+        Arc::new(crate::upstream::CursorUpstream::new(Default::default())),
+        None,
+    ))
+    .with(prov_ch)
+    .with(emb_ch);
+
+    let log = Arc::new(RequestLog::new());
+    let ledger = Arc::new(Ledger::new(db.clone()));
+    let sk_store = Arc::new(SubKeyStore::load(
+        db.clone(),
+        secrets.clone(),
+        Some("tok_w4_master".to_string()),
+    ));
+    let gem_sub = sk_store
+        .create(SubKeyInput {
+            label: "W4 Gemini Key".to_string(),
+            allowed_channels: Some(vec![channel::PROVIDER.to_string()]),
+            ..Default::default()
+        })
+        .expect("create gem_sub");
+    let emb_sub = sk_store
+        .create(SubKeyInput {
+            label: "W4 Embeddings Key".to_string(),
+            allowed_channels: Some(vec!["emb-team".to_string()]),
+            per_request_micros: Some(500),
+            ..Default::default()
+        })
+        .expect("create emb_sub");
+
+    let gw = Arc::new(Gateway {
+        channels: reg.into(),
+        api_key: None,
+        keyring: sk_store.keyring(),
+        sub_keys: Some(sk_store.clone()),
+        channel_store: Some(ch_store),
+        ledger: Some(ledger),
+        media_jobs: None,
+        routes: Arc::default(),
+        log: Some(log.clone()),
+        mesh: None,
+        bound_port: None,
+        public_url: Arc::default(),
+        response_cache: Arc::default(),
+        session_affinity: Arc::default(),
+    });
+    let gw_listener = server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    tokio::spawn(server::serve(
+        gw_listener,
+        server::router(gw),
+        std::future::pending(),
+    ));
+    let gw_base = format!("http://{gw_addr}");
+    let client = reqwest::Client::new();
+
+    // Unauthenticated action probe must return 401 before path/action validation.
+    let unauth = client
+        .post(format!("{gw_base}/v1beta/models/bad:unknownAction"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let gem_req_body = json!({
+        "systemInstruction": {
+            "parts": [{ "text": "Be concise W4." }]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": [{ "text": "lookup rust" }]
+        }],
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "lookup",
+                "description": "Lookup",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": { "q": { "type": "STRING" } }
+                }
+            }]
+        }]
+    });
+
+    // 3a. :generateContent via x-goog-api-key
+    let gen_res = client
+        .post(format!(
+            "{gw_base}/v1beta/models/provider/w4-gemini:generateContent"
+        ))
+        .header("x-goog-api-key", &gem_sub.key)
+        .json(&gem_req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gen_res.status(), 200);
+    let gen_json: Value = gen_res.json().await.unwrap();
+    assert_eq!(
+        gen_json["candidates"][0]["content"]["parts"],
+        json!([
+            { "text": "plan step", "thought": true },
+            { "text": "final reply" },
+            { "functionCall": { "name": "lookup", "args": { "q": "rust" } } }
+        ])
+    );
+    assert_eq!(gen_json["usageMetadata"]["promptTokenCount"], 8);
+    assert_eq!(gen_json["usageMetadata"]["candidatesTokenCount"], 6);
+    assert_eq!(gen_json["usageMetadata"]["thoughtsTokenCount"], 4);
+    assert_eq!(gen_json["usageMetadata"]["totalTokenCount"], 18);
+
+    // 3b. :streamGenerateContent?alt=sse&key=...
+    let sse_res = client
+        .post(format!(
+            "{gw_base}/v1beta/models/provider/w4-gemini:streamGenerateContent?alt=sse&key={}",
+            gem_sub.key
+        ))
+        .json(&gem_req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_res.status(), 200);
+    assert!(sse_res.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .contains("text/event-stream"));
+    let sse_body = sse_res.text().await.unwrap();
+    assert!(!sse_body.contains("[DONE]"), "{sse_body}");
+    assert!(sse_body.contains("\"thought\":true"), "{sse_body}");
+    assert!(sse_body.contains("plan step"), "{sse_body}");
+    assert!(sse_body.contains("final reply"), "{sse_body}");
+    assert!(sse_body.contains("\"functionCall\""), "{sse_body}");
+    assert!(sse_body.contains("\"lookup\""), "{sse_body}");
+    assert_eq!(state.gemini_chat_hits.load(Ordering::SeqCst), 2);
+
+    // 4. POST /v1/embeddings with custom provider channel ACL & usage-less billing
+    let emb1 = client
+        .post(format!("{gw_base}/v1/embeddings"))
+        .bearer_auth(&emb_sub.key)
+        .json(&json!({ "model": "text-embedding-w4", "input": "hello w4" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(emb1.status(), 200);
+    let emb1_json: Value = emb1.json().await.unwrap();
+    assert_eq!(emb1_json["data"][0]["embedding"], json!([0.25, 0.5, 0.75]));
+    let used_after_1 = sk_store.get(&emb_sub.sub_key.id).unwrap().used_micros;
+    assert!(
+        used_after_1 >= 500,
+        "expected per_request_micros charge on hit 1, got {used_after_1}"
+    );
+
+    let emb2 = client
+        .post(format!("{gw_base}/v1/embeddings"))
+        .bearer_auth(&emb_sub.key)
+        .json(&json!({ "model": "emb-team/text-embedding-w4", "input": "no usage" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(emb2.status(), 200);
+    let emb2_json: Value = emb2.json().await.unwrap();
+    assert_eq!(emb2_json["data"][0]["embedding"], json!([0.5, 0.25, 0.0]));
+    let used_after_2 = sk_store.get(&emb_sub.sub_key.id).unwrap().used_micros;
+    assert_eq!(
+        used_after_2,
+        used_after_1 + 500,
+        "embeddings 200 OK without usage must still charge per_request_micros"
+    );
+    assert_eq!(state.emb_hits.load(Ordering::SeqCst), 2);
+
+    // Sub-key scoped to "provider" must be 403-blocked from "emb-team".
+    let emb_denied = client
+        .post(format!("{gw_base}/v1/embeddings"))
+        .bearer_auth(&gem_sub.key)
+        .json(&json!({ "model": "emb-team/text-embedding-w4", "input": "denied" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(emb_denied.status(), 403);
+
+    let entries = log.recent(30);
+    assert!(entries.iter().any(|e| e.dialect == "gemini" && e.ok));
+    assert!(entries.iter().any(|e| {
+        e.dialect == "embeddings" && e.ok && e.channel.as_deref() == Some("emb-team")
+    }));
+    let log_dump = serde_json::to_string(&entries).unwrap();
+    assert!(!log_dump.contains(&gem_sub.key));
+    assert!(!log_dump.contains(&emb_sub.key));
+
+    let mock_errors = state.assertions.lock().unwrap();
+    assert!(
+        mock_errors.is_empty(),
+        "Wave-4 mock assertions failed: {mock_errors:?}"
+    );
+}

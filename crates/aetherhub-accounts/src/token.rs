@@ -330,9 +330,11 @@ impl MintedApiKey {
 
 pub fn mask_user_api_key(key: &str) -> String {
     let k = key.trim();
-    match k.len() >= 12 {
-        true => format!("crsr_…{}", &k[k.len() - 4..]),
-        false => "crsr_…".to_string(),
+    if k.chars().count() >= 12 {
+        let start = k.char_indices().rev().nth(3).map_or(0, |(i, _)| i);
+        format!("crsr_…{}", &k[start..])
+    } else {
+        "crsr_…".to_string()
     }
 }
 

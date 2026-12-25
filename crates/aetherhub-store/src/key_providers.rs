@@ -49,6 +49,10 @@ pub enum ApiFormat {
     Catpaw,
     /// Amazon Quick（AWS Quick / QuickWork）双向 WebSocket + AWS EventStream 协议。
     AmazonQuick,
+    /// 阿里通义 Qwen Code CLI 原生协议（OAuth 设备码与 portal.qwen.ai 兼容端点）。
+    QwenCode,
+    /// 心流 iFlow CLI 原生协议（BXAuth 换取 API Key 与 apis.iflow.cn 兼容端点）。
+    Iflow,
 }
 
 impl ApiFormat {
@@ -68,6 +72,8 @@ impl ApiFormat {
             ApiFormat::Trae => "trae",
             ApiFormat::Catpaw => "catpaw",
             ApiFormat::AmazonQuick => "amazon_quick",
+            ApiFormat::QwenCode => "qwen_code",
+            ApiFormat::Iflow => "iflow",
         }
     }
 
@@ -85,6 +91,8 @@ impl ApiFormat {
             ApiFormat::Trae => Some("trae"),
             ApiFormat::Catpaw => Some("catpaw"),
             ApiFormat::AmazonQuick => Some("amazon-quick"),
+            ApiFormat::QwenCode => Some("qwen-code"),
+            ApiFormat::Iflow => Some("iflow"),
             ApiFormat::Anthropic | ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses => None,
         }
     }
@@ -105,6 +113,8 @@ impl ApiFormat {
             "trae" => Ok(ApiFormat::Trae),
             "catpaw" => Ok(ApiFormat::Catpaw),
             "amazon_quick" | "amazon-quick" => Ok(ApiFormat::AmazonQuick),
+            "qwen_code" | "qwen-code" | "qwencode" => Ok(ApiFormat::QwenCode),
+            "iflow" | "iflow-cli" => Ok(ApiFormat::Iflow),
             other => Err(AppError::internal(format!("未知的 API 格式：{other}"))),
         }
     }
@@ -342,6 +352,26 @@ pub fn endpoint(base_url: &str, format: ApiFormat, kind: Endpoint) -> String {
             Endpoint::Chat => format!("{root}/streaming/quickwork-chat-bidirectional-stream"),
             Endpoint::Models => format!("{root}/integration/quick-work/user-info"),
         },
+        ApiFormat::QwenCode | ApiFormat::Iflow => {
+            let root = if root.is_empty() {
+                match format {
+                    ApiFormat::QwenCode => "https://portal.qwen.ai/v1",
+                    ApiFormat::Iflow => "https://apis.iflow.cn/v1",
+                    _ => unreachable!(),
+                }
+            } else {
+                root
+            };
+            let base = if has_version_segment(root) {
+                root.to_string()
+            } else {
+                format!("{root}/v1")
+            };
+            match kind {
+                Endpoint::Chat => format!("{base}/chat/completions"),
+                Endpoint::Models => format!("{base}/models"),
+            }
+        }
     }
 }
 
@@ -438,7 +468,9 @@ pub fn save(db: &Db, secrets: &dyn SecretStore, input: KeyProviderInput) -> Resu
         | ApiFormat::Kimicode
         | ApiFormat::Trae
         | ApiFormat::Catpaw
-        | ApiFormat::AmazonQuick => {
+        | ApiFormat::AmazonQuick
+        | ApiFormat::QwenCode
+        | ApiFormat::Iflow => {
             // 这类渠道支持完整 JSON 凭证包（含 refresh_token / device_id / PEM 等），允许换行与空白，上限 32 KiB。
             if api_key.len() > 32 * 1024 {
                 return Err(AppError::invalid("凭证内容过长（上限 32 KiB）。")
@@ -1246,5 +1278,156 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("令牌格式无效"));
+    }
+
+    #[test]
+    fn qwen_code_and_iflow_formats_parse_route_and_store_bundles() {
+        assert_eq!(ApiFormat::QwenCode.as_str(), "qwen_code");
+        assert_eq!(ApiFormat::QwenCode.builtin_pool_id(), Some("qwen-code"));
+        for raw in ["qwen_code", "qwen-code", "qwencode"] {
+            assert_eq!(ApiFormat::parse(raw).unwrap(), ApiFormat::QwenCode);
+        }
+        assert_eq!(
+            serde_json::to_string(&ApiFormat::QwenCode).unwrap(),
+            "\"qwen_code\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ApiFormat>("\"qwen_code\"").unwrap(),
+            ApiFormat::QwenCode
+        );
+
+        assert_eq!(ApiFormat::Iflow.as_str(), "iflow");
+        assert_eq!(ApiFormat::Iflow.builtin_pool_id(), Some("iflow"));
+        for raw in ["iflow", "iflow-cli"] {
+            assert_eq!(ApiFormat::parse(raw).unwrap(), ApiFormat::Iflow);
+        }
+        assert_eq!(
+            serde_json::to_string(&ApiFormat::Iflow).unwrap(),
+            "\"iflow\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ApiFormat>("\"iflow\"").unwrap(),
+            ApiFormat::Iflow
+        );
+
+        assert_eq!(
+            endpoint("", ApiFormat::QwenCode, Endpoint::Chat),
+            "https://portal.qwen.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("", ApiFormat::QwenCode, Endpoint::Models),
+            "https://portal.qwen.ai/v1/models"
+        );
+        assert_eq!(
+            endpoint(
+                "https://portal.qwen.ai",
+                ApiFormat::QwenCode,
+                Endpoint::Chat
+            ),
+            "https://portal.qwen.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint(
+                "https://portal.qwen.ai/v1",
+                ApiFormat::QwenCode,
+                Endpoint::Models
+            ),
+            "https://portal.qwen.ai/v1/models"
+        );
+        assert_eq!(
+            endpoint(
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                ApiFormat::QwenCode,
+                Endpoint::Chat
+            ),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        );
+
+        assert_eq!(
+            endpoint("", ApiFormat::Iflow, Endpoint::Chat),
+            "https://apis.iflow.cn/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("", ApiFormat::Iflow, Endpoint::Models),
+            "https://apis.iflow.cn/v1/models"
+        );
+        assert_eq!(
+            endpoint("https://apis.iflow.cn", ApiFormat::Iflow, Endpoint::Chat),
+            "https://apis.iflow.cn/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint(
+                "https://apis.iflow.cn/v1",
+                ApiFormat::Iflow,
+                Endpoint::Models
+            ),
+            "https://apis.iflow.cn/v1/models"
+        );
+
+        let (db, secrets) = env();
+        let qwen_json = "{\n  \"access_token\": \"tok_test_1\",\n  \"refresh_token\": \"rt-qwen-0123456789abcdef\",\n  \"resource_url\": \"portal.qwen.ai\"\n}";
+        let qwen_saved = save(
+            &db,
+            &secrets,
+            KeyProviderInput {
+                id: None,
+                name: "QwenCode-1".into(),
+                website: Some("https://portal.qwen.ai".into()),
+                base_url: "https://portal.qwen.ai/v1".into(),
+                api_format: ApiFormat::QwenCode,
+                auth_field: AuthField::AuthToken,
+                models: vec!["coder-model".into()],
+                enabled: Some(true),
+                api_key: Some(qwen_json.into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load_key(&secrets, &qwen_saved.id).unwrap().expose(),
+            qwen_json
+        );
+
+        let iflow_json = "{\n  \"apiKey\": \"sk_test_123\",\n  \"bxAuth\": \"bxauth_test_1\"\n}";
+        let iflow_saved = save(
+            &db,
+            &secrets,
+            KeyProviderInput {
+                id: None,
+                name: "iFlow-1".into(),
+                website: Some("https://platform.iflow.cn".into()),
+                base_url: "https://apis.iflow.cn/v1".into(),
+                api_format: ApiFormat::Iflow,
+                auth_field: AuthField::AuthToken,
+                models: vec!["qwen3-coder-plus".into()],
+                enabled: Some(true),
+                api_key: Some(iflow_json.into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load_key(&secrets, &iflow_saved.id).unwrap().expose(),
+            iflow_json
+        );
+
+        let oversized = "x".repeat(32 * 1024 + 1);
+        for fmt in [ApiFormat::QwenCode, ApiFormat::Iflow] {
+            let err = save(
+                &db,
+                &secrets,
+                KeyProviderInput {
+                    id: None,
+                    name: format!("TooBig-{}", fmt.as_str()),
+                    website: None,
+                    base_url: "https://example.com/v1".into(),
+                    api_format: fmt,
+                    auth_field: AuthField::AuthToken,
+                    models: vec!["m1".into()],
+                    enabled: Some(true),
+                    api_key: Some(oversized.clone()),
+                },
+            )
+            .unwrap_err();
+            assert!(err.message.contains("32 KiB"));
+        }
     }
 }

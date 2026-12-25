@@ -59,6 +59,8 @@ const QUOTA_CAPABLE_POOL_IDS = new Set([
   "doubao",
   "codearts",
   "kimicode",
+  "qwen-code",
+  "iflow",
 ]);
 
 const CHECKIN_CAPABLE_POOL_IDS = new Set([

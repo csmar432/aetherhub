@@ -75,8 +75,10 @@ pub fn sha256_hex(input: &[u8]) -> String {
 }
 
 pub fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
         .map(PathBuf::from)
 }
 
@@ -288,6 +290,8 @@ fn matches_local_desktop_prefix(api_format: ApiFormat, name: &str) -> bool {
         ApiFormat::Quwork => n.starts_with(super::quwork::LOCAL_PROVIDER_NAME),
         ApiFormat::Raccoon => n.starts_with(super::raccoon::LOCAL_PROVIDER_NAME),
         ApiFormat::Kimicode => n.starts_with(super::kimicode::LOCAL_PROVIDER_NAME),
+        ApiFormat::QwenCode => n.starts_with(super::qwen_code::LOCAL_PROVIDER_NAME),
+        ApiFormat::Iflow => n.starts_with(super::iflow::LOCAL_PROVIDER_NAME),
         ApiFormat::AmazonQuick => n.starts_with(super::amazon_quick::LOCAL_PROVIDER_NAME),
         ApiFormat::Doubao => n.starts_with("豆包桌面端"),
         _ => false,

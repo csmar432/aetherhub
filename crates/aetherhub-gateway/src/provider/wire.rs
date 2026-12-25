@@ -84,7 +84,9 @@ pub fn dialect_of(format: ApiFormat) -> Dialect {
         | ApiFormat::Kimicode
         | ApiFormat::Trae
         | ApiFormat::Catpaw
-        | ApiFormat::AmazonQuick => Dialect::OpenAiChat,
+        | ApiFormat::AmazonQuick
+        | ApiFormat::QwenCode
+        | ApiFormat::Iflow => Dialect::OpenAiChat,
         ApiFormat::OpenaiResponses => Dialect::OpenAiResponses,
     }
 }
@@ -160,6 +162,9 @@ fn classify_provider_error(target: &Target, status: u16, text: &str) -> Option<U
         ApiFormat::Quwork => super::quwork::classify_quwork_error(&target.name, status, text),
         ApiFormat::Raccoon => super::raccoon::classify_raccoon_error(&target.name, status, text),
         ApiFormat::Kimicode => super::kimicode::classify_kimicode_error(&target.name, status, text),
+        ApiFormat::QwenCode => {
+            super::qwen_code::classify_qwen_code_error(&target.name, status, text)
+        }
         ApiFormat::Codearts => super::codearts::classify_codearts_error(&target.name, status, text),
         ApiFormat::Trae => super::trae::classify_trae_error(&target.name, status, text),
         ApiFormat::Catpaw => super::catpaw::classify_catpaw_error(&target.name, status, text),
@@ -1275,6 +1280,102 @@ async fn send_shared(
                 }
                 r
             }
+            ApiFormat::QwenCode => {
+                let cache_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
+                let (access, eff_base) = if retried_auth {
+                    let failed_access = last_sent_key.as_deref().unwrap_or("");
+                    super::qwen_code::force_refresh_on_401(
+                        &http,
+                        &target.base_url,
+                        cache_key,
+                        &target.api_key,
+                        target.provider_id.as_deref(),
+                        target.secrets.as_deref(),
+                        failed_access,
+                    )
+                    .await?
+                } else {
+                    super::qwen_code::ensure_valid_access_token(
+                        &http,
+                        &target.base_url,
+                        cache_key,
+                        &target.api_key,
+                        target.provider_id.as_deref(),
+                        target.secrets.as_deref(),
+                    )
+                    .await?
+                };
+                last_sent_key = Some(access.clone());
+                let eff_url = key_providers::endpoint(&eff_base, target.format, Endpoint::Chat);
+                let latest_raw = target
+                    .provider_id
+                    .as_deref()
+                    .zip(target.secrets.as_deref())
+                    .and_then(|(pid, sec)| key_providers::load_key(sec, pid).ok())
+                    .map(|s| s.expose().to_string());
+                let mut creds = super::qwen_code::QwenCodeCredentials::parse(
+                    latest_raw.as_deref().unwrap_or(&target.api_key),
+                );
+                creds.access_token = access;
+                let qwen_headers = super::qwen_code::request_headers(&creds, cache_key);
+                let mut r = http.post(&eff_url).json(body);
+                for (k, v) in headers {
+                    if !qwen_headers
+                        .iter()
+                        .any(|(qk, _)| qk.eq_ignore_ascii_case(k))
+                    {
+                        r = r.header(k.as_str(), v.as_str());
+                    }
+                }
+                for (k, v) in qwen_headers {
+                    r = r.header(k, v);
+                }
+                r
+            }
+            ApiFormat::Iflow => {
+                let scope_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
+                let pid = target.provider_id.as_deref().unwrap_or(scope_key);
+                let active_key = if retried_auth {
+                    let failed = last_sent_key.as_deref().unwrap_or("");
+                    super::iflow::force_refresh_on_401(
+                        &http,
+                        pid,
+                        &target.api_key,
+                        Some(&target.base_url),
+                        target.secrets.as_deref(),
+                        failed,
+                    )
+                    .await?
+                } else {
+                    super::iflow::ensure_valid_api_key(
+                        &http,
+                        pid,
+                        &target.api_key,
+                        Some(&target.base_url),
+                        target.secrets.as_deref(),
+                    )
+                    .await?
+                };
+                last_sent_key = Some(active_key.clone());
+                let mut creds = super::iflow::IflowCredentials::parse(&target.api_key);
+                creds.api_key = Some(active_key);
+                let eff_base = super::iflow::effective_base_url(&creds, Some(&target.base_url));
+                let eff_url = key_providers::endpoint(&eff_base, target.format, Endpoint::Chat);
+                let iflow_headers = super::iflow::request_headers(&creds, scope_key);
+                let mut r = http.post(&eff_url).json(body);
+                for (k, v) in headers {
+                    if !iflow_headers
+                        .iter()
+                        .any(|(ik, _)| ik.eq_ignore_ascii_case(k))
+                    {
+                        r = r.header(k.as_str(), v.as_str());
+                    }
+                }
+                for (k, v) in iflow_headers {
+                    r = r.header(k, v);
+                }
+                r
+            }
             _ => {
                 let mut r = http.post(url).json(body);
                 for (k, v) in headers {
@@ -1307,6 +1408,33 @@ async fn send_shared(
         } else {
             false
         };
+        let can_retry_workbuddy = if target.format == ApiFormat::Workbuddy {
+            if let (Some(pid), Some(sec)) =
+                (target.provider_id.as_deref(), target.secrets.as_deref())
+            {
+                let latest_raw = key_providers::load_key(sec, pid)
+                    .ok()
+                    .map(|s| s.expose().to_string());
+                let check_raw = latest_raw
+                    .as_deref()
+                    .or(last_sent_key.as_deref())
+                    .unwrap_or(&target.api_key);
+                super::workbuddy::WorkBuddyCredentials::parse(check_raw).has_refresh_token()
+                    || latest_raw.as_deref().is_some_and(|lr| {
+                        let latest_at =
+                            super::workbuddy::WorkBuddyCredentials::parse(lr).access_token;
+                        let sent_at = super::workbuddy::WorkBuddyCredentials::parse(
+                            last_sent_key.as_deref().unwrap_or(&target.api_key),
+                        )
+                        .access_token;
+                        !latest_at.trim().is_empty() && latest_at != sent_at
+                    })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let can_retry_raccoon = if target.format == ApiFormat::Raccoon {
             let latest_raw = target
                 .provider_id
@@ -1319,6 +1447,28 @@ async fn send_shared(
             )
             .refresh_token
             .is_some()
+        } else {
+            false
+        };
+
+        let can_retry_qwen_code = if target.format == ApiFormat::QwenCode {
+            let latest_raw = target
+                .provider_id
+                .as_deref()
+                .zip(target.secrets.as_deref())
+                .and_then(|(pid, sec)| key_providers::load_key(sec, pid).ok())
+                .map(|s| s.expose().to_string());
+            let parsed_latest = super::qwen_code::QwenCodeCredentials::parse(
+                latest_raw.as_deref().unwrap_or(&target.api_key),
+            );
+            parsed_latest
+                .refresh_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || last_sent_key.as_deref().is_some_and(|sent| {
+                    !parsed_latest.access_token.trim().is_empty()
+                        && parsed_latest.access_token != sent
+                })
         } else {
             false
         };
@@ -1388,33 +1538,33 @@ async fn send_shared(
             return Err(http_err(&target.name, status, &text));
         }
 
+        // Qwen Code HTTP 400 可能携带 `invalid_token` / `invalid_grant`（映射为 `UpstreamKind::Auth`），
+        // 触发 1 次单飞强刷重试；其余 400 直接按分类结果或原始状态码返回。
+        if target.format == ApiFormat::QwenCode && !retried_auth && status == 400 {
+            let text = resp.text().await.unwrap_or_default();
+            let classified =
+                super::qwen_code::classify_qwen_code_error(&target.name, status, &text);
+            let is_auth = classified
+                .as_ref()
+                .is_some_and(|e| e.kind == UpstreamKind::Auth);
+            if is_auth && can_retry_qwen_code {
+                retried_auth = true;
+                tracing::info!(
+                    provider = %target.name,
+                    status,
+                    "Qwen Code 返回 HTTP 400 鉴权错误（invalid_token/invalid_grant），触发 1 次单飞强刷自愈重试"
+                );
+                continue;
+            }
+            if let Some(err) = classified {
+                return Err(err);
+            }
+            return Err(http_err(&target.name, status, &text));
+        }
+
         if !retried_auth && status == 401 {
             let can_retry_auth = match target.format {
-                ApiFormat::Workbuddy => {
-                    if let (Some(pid), Some(sec)) =
-                        (target.provider_id.as_deref(), target.secrets.as_deref())
-                    {
-                        let latest_raw = key_providers::load_key(sec, pid)
-                            .ok()
-                            .map(|s| s.expose().to_string());
-                        let check_raw = latest_raw
-                            .as_deref()
-                            .or(last_sent_key.as_deref())
-                            .unwrap_or(&target.api_key);
-                        super::workbuddy::WorkBuddyCredentials::parse(check_raw).has_refresh_token()
-                            || latest_raw.as_deref().is_some_and(|lr| {
-                                let latest_at =
-                                    super::workbuddy::WorkBuddyCredentials::parse(lr).access_token;
-                                let sent_at = super::workbuddy::WorkBuddyCredentials::parse(
-                                    last_sent_key.as_deref().unwrap_or(&target.api_key),
-                                )
-                                .access_token;
-                                !latest_at.trim().is_empty() && latest_at != sent_at
-                            })
-                    } else {
-                        false
-                    }
-                }
+                ApiFormat::Workbuddy => can_retry_workbuddy,
                 ApiFormat::Raccoon => can_retry_raccoon,
                 ApiFormat::Kimicode => {
                     super::kimicode::KimiCodeCredentials::parse(&target.api_key)
@@ -1425,6 +1575,25 @@ async fn send_shared(
                             .as_deref()
                             .is_some_and(|s| !s.trim().is_empty())
                             && target.secrets.is_some())
+                }
+                ApiFormat::QwenCode => can_retry_qwen_code,
+                ApiFormat::Iflow => {
+                    let latest_raw = target
+                        .provider_id
+                        .as_deref()
+                        .zip(target.secrets.as_deref())
+                        .and_then(|(pid, sec)| key_providers::load_key(sec, pid).ok())
+                        .map(|s| s.expose().to_string());
+                    let parsed_latest = super::iflow::IflowCredentials::parse(
+                        latest_raw.as_deref().unwrap_or(&target.api_key),
+                    );
+                    parsed_latest.effective_bx_auth().is_some()
+                        || last_sent_key.as_deref().is_some_and(|sent| {
+                            parsed_latest
+                                .api_key
+                                .as_deref()
+                                .is_some_and(|k| !k.trim().is_empty() && k != sent)
+                        })
                 }
                 _ => false,
             };
@@ -1445,7 +1614,8 @@ async fn send_shared(
         let should_sniff_200 = status == 200
             && ((target.format == ApiFormat::Codearts
                 && ((!retried_auth && can_retry_codearts) || !retried_codearts_benefit))
-                || (target.format == ApiFormat::Raccoon && !retried_auth && can_retry_raccoon));
+                || (target.format == ApiFormat::Raccoon && !retried_auth && can_retry_raccoon)
+                || (target.format == ApiFormat::Workbuddy && !retried_auth && can_retry_workbuddy));
         if should_sniff_200 {
             while prefix.len() < 2048 {
                 match resp
@@ -1472,6 +1642,15 @@ async fn send_shared(
                             }
                         } else if trimmed.starts_with(b"data:") {
                             if trimmed.contains(&b'\n') {
+                                break;
+                            }
+                        } else if trimmed.starts_with(b"event:") || trimmed.starts_with(b":") {
+                            if trimmed.windows(2).any(|w| w == b"\n\n")
+                                || trimmed
+                                    .windows(6)
+                                    .position(|w| w == b"\ndata:")
+                                    .is_some_and(|idx| trimmed[idx + 1..].contains(&b'\n'))
+                            {
                                 break;
                             }
                         } else {
@@ -1560,6 +1739,18 @@ async fn send_shared(
                         );
                         continue;
                     }
+                } else if target.format == ApiFormat::Workbuddy
+                    && !retried_auth
+                    && can_retry_workbuddy
+                    && super::workbuddy::classify_workbuddy_error(&target.name, 200, &head_text)
+                        .is_some_and(|e| e.kind == UpstreamKind::Auth)
+                {
+                    retried_auth = true;
+                    tracing::info!(
+                        provider = %target.name,
+                        "WorkBuddy 返回 HTTP 200 鉴权业务码（12153 等），触发 1 次单飞强刷自愈重试"
+                    );
+                    continue;
                 }
             }
         }
@@ -1600,7 +1791,9 @@ async fn send_claude(
             | ApiFormat::Kimicode
             | ApiFormat::Trae
             | ApiFormat::Catpaw
-            | ApiFormat::AmazonQuick,
+            | ApiFormat::AmazonQuick
+            | ApiFormat::QwenCode
+            | ApiFormat::Iflow,
             _,
         ) => {
             headers.push(("authorization".into(), format!("Bearer {}", target.api_key)));
@@ -1654,7 +1847,9 @@ fn apply_auth_reqwest(req: reqwest::RequestBuilder, target: &Target) -> reqwest:
             | ApiFormat::Kimicode
             | ApiFormat::Trae
             | ApiFormat::Catpaw
-            | ApiFormat::AmazonQuick,
+            | ApiFormat::AmazonQuick
+            | ApiFormat::QwenCode
+            | ApiFormat::Iflow,
             _,
         ) => req.bearer_auth(&target.api_key),
     }
@@ -1925,7 +2120,9 @@ fn encode(target: &Target, request: &ChatRequest) -> Value {
         | ApiFormat::Kimicode
         | ApiFormat::Trae
         | ApiFormat::Catpaw
-        | ApiFormat::AmazonQuick => encode_chat(target, request),
+        | ApiFormat::AmazonQuick
+        | ApiFormat::QwenCode
+        | ApiFormat::Iflow => encode_chat(target, request),
         ApiFormat::Anthropic => encode_anthropic(target, request),
         ApiFormat::OpenaiResponses => encode_responses(target, request),
         ApiFormat::Doubao => encode_doubao(target, request),
@@ -2782,7 +2979,9 @@ fn apply_piece(
         | ApiFormat::Kimicode
         | ApiFormat::Trae
         | ApiFormat::Catpaw
-        | ApiFormat::AmazonQuick => apply_chat(v, acc, on_delta),
+        | ApiFormat::AmazonQuick
+        | ApiFormat::QwenCode
+        | ApiFormat::Iflow => apply_chat(v, acc, on_delta),
         ApiFormat::Anthropic => apply_anthropic(event, v, acc, on_delta),
         ApiFormat::OpenaiResponses => apply_responses(event, v, acc, on_delta),
         ApiFormat::Doubao => apply_doubao(event, v, acc, on_delta),

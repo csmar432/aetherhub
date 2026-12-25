@@ -48,6 +48,8 @@ import type {
   KeepaliveSweepReport,
   KimiCodeDevicePoll,
   KimiCodeDeviceStart,
+  QwenCodeDevicePoll,
+  QwenCodeDeviceStart,
   LoomySmsSendResult,
   LoomySmsVerifyResult,
   LoomyWechatBindSendResult,
@@ -739,6 +741,24 @@ export const gateway = {
     }),
   kimicodeOauthCancel: (sessionId: string) =>
     call<boolean>("kimicode_oauth_cancel", { sessionId }),
+  qwencodeOauthStart: (proxyNodeId?: string | null) =>
+    call<QwenCodeDeviceStart>("qwencode_oauth_start", {
+      proxyNodeId: proxyNodeId?.trim() || null,
+    }),
+  qwencodeOauthPoll: (input: {
+    sessionId: string;
+    accountName?: string | null;
+    proxyNodeId?: string | null;
+    autoPinMachineId?: boolean;
+  }) =>
+    call<QwenCodeDevicePoll>("qwencode_oauth_poll", {
+      sessionId: input.sessionId,
+      accountName: input.accountName ?? null,
+      proxyNodeId: input.proxyNodeId?.trim() || null,
+      autoPinMachineId: input.autoPinMachineId ?? true,
+    }),
+  qwencodeOauthCancel: (sessionId: string) =>
+    call<boolean>("qwencode_oauth_cancel", { sessionId }),
   /** 一键为指定平台（或全平台 null）的所有未锁定账号生成 64 位独立固定机器码。 */
   autoPinMachineIds: (platform?: string | null) =>
     call<AutoPinOutcome>("gateway_account_auto_pin_machine_ids", {
@@ -1040,7 +1060,7 @@ export const qoder = {
 // ── 一键接入 ─────────────────────────────────────────────────────────────────
 
 /** 有能直接写的配置文件的客户端。 */
-export type ConnectTool = "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh";
+export type ConnectTool = "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "gemini" | "qwencode";
 
 export const connect = {
   /** 这个工具的配置现在指向哪。不改任何东西。 */

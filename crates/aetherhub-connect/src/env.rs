@@ -112,7 +112,202 @@ fn rules(tool: Tool) -> &'static [Rule] {
             "DSH_HOME",
             "DeepSeek Harness 会去读这个目录里的配置和凭证，接入写在 ~/.dsh 的那份不生效。",
         )],
+        Tool::Gemini => &[
+            Rule::Exact(
+                "GOOGLE_API_KEY",
+                "Gemini CLI 可能优先拿 GOOGLE_API_KEY 认证，与 ~/.gemini/.env 里的 GEMINI_API_KEY 冲突。",
+            ),
+            Rule::Exact(
+                "GEMINI_API_KEY",
+                "终端环境变量里的 GEMINI_API_KEY 会覆盖 ~/.gemini/.env 里接入写入的网关口令。",
+            ),
+            Rule::Exact(
+                "GOOGLE_GEMINI_BASE_URL",
+                "终端环境变量里的 GOOGLE_GEMINI_BASE_URL 会覆盖 ~/.gemini/.env 里接入写入的网关地址。",
+            ),
+            Rule::Exact(
+                "GEMINI_MODEL",
+                "终端环境变量里的 GEMINI_MODEL 会覆盖 ~/.gemini/.env 里接入写入的默认模型。",
+            ),
+        ],
+        Tool::QwenCode => &[
+            Rule::Exact(
+                "OPENAI_API_KEY",
+                "终端环境变量里的 OPENAI_API_KEY 会覆盖 ~/.qwen/.env 里接入写入的网关口令。",
+            ),
+            Rule::Exact(
+                "OPENAI_BASE_URL",
+                "终端环境变量里的 OPENAI_BASE_URL 会覆盖 ~/.qwen/.env 里接入写入的网关地址。",
+            ),
+            Rule::Exact(
+                "OPENAI_MODEL",
+                "终端环境变量里的 OPENAI_MODEL 会覆盖 ~/.qwen/.env 里接入写入的默认模型。",
+            ),
+        ],
     }
+}
+
+/// 校验 `.env` 写入值不含换行符，防止注入额外的环境变量行。
+fn ensure_single_line(key: &str, value: &str) -> aetherhub_core::Result<String> {
+    let trimmed = value.trim();
+    if trimmed.contains(['\r', '\n']) {
+        return Err(aetherhub_core::AppError::invalid(format!(
+            "环境变量 `{key}` 的值不能包含换行符。"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn format_dotenv_value(value: &str) -> String {
+    let needs_quote = value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '#' | '"' | '\'' | '\\' | '$'));
+    if !needs_quote {
+        return value.to_string();
+    }
+    if value.contains('$') && !value.contains('\'') {
+        return format!("'{value}'");
+    }
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn unquote_dotenv_value(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                } else {
+                    out.push('\\');
+                }
+            } else if c == '"' {
+                let tail = chars.as_str().trim_start();
+                if tail.is_empty() || tail.starts_with('#') {
+                    return out;
+                }
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+    } else if let Some(rest) = s.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            let tail = rest[end + 1..].trim_start();
+            if tail.is_empty() || tail.starts_with('#') {
+                return rest[..end].to_string();
+            }
+        }
+    }
+    s.split(" #").next().unwrap_or(s).trim().to_string()
+}
+
+fn split_dotenv_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("export ")
+        .unwrap_or(trimmed)
+        .trim_start();
+    let (name, val) = rest.split_once('=')?;
+    let name = name.trim();
+    valid_name(name).then_some((name, val))
+}
+
+/// 读取 `.env` 中指定键的值（按最后一次出现为准，兼容 `export KEY=VAL` 与引号）。
+pub(crate) fn read_dotenv_key(existing: Option<&str>, target_key: &str) -> Option<String> {
+    let text = existing?;
+    let mut found = None;
+    for line in text.lines() {
+        let Some((name, raw_val)) = split_dotenv_line(line) else {
+            continue;
+        };
+        if name == target_key {
+            let v = unquote_dotenv_value(raw_val);
+            found = (!v.is_empty()).then_some(v);
+        }
+    }
+    found
+}
+
+/// 在 `.env` 中原位更新或追加指定键值对，完整保留注释、空行与无关变量，并消除重复键。
+pub(crate) fn upsert_dotenv(
+    existing: Option<&str>,
+    updates: &[(&str, &str)],
+) -> aetherhub_core::Result<String> {
+    let mut validated: Vec<(&str, String)> = Vec::with_capacity(updates.len());
+    for &(k, v) in updates {
+        validated.push((k, ensure_single_line(k, v)?));
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+
+    if let Some(text) = existing {
+        for raw_line in text.lines() {
+            if let Some((name, _)) = split_dotenv_line(raw_line) {
+                if let Some(&(k, ref clean)) = validated.iter().find(|(k, _)| *k == name) {
+                    if !seen.contains(&k) {
+                        out_lines.push(format!("{k}={}", format_dotenv_value(clean)));
+                        seen.push(k);
+                    }
+                    continue;
+                }
+            }
+            out_lines.push(raw_line.to_string());
+        }
+    }
+
+    for &(k, ref clean) in &validated {
+        if !seen.contains(&k) {
+            out_lines.push(format!("{k}={}", format_dotenv_value(clean)));
+        }
+    }
+
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
+/// 从 `.env` 中移除指定键，完整保留注释、空行与无关变量。
+/// 若移除后仅剩空白行，返回 `None`。
+pub(crate) fn strip_dotenv(existing: &str, keys: &[&str]) -> Option<String> {
+    let mut kept: Vec<String> = Vec::new();
+    let mut has_content = false;
+    for raw_line in existing.lines() {
+        if let Some((name, _)) = split_dotenv_line(raw_line) {
+            if keys.contains(&name) {
+                continue;
+            }
+        }
+        if !raw_line.trim().is_empty() {
+            has_content = true;
+        }
+        kept.push(raw_line.to_string());
+    }
+    if !has_content {
+        return None;
+    }
+    let mut out = kept.join("\n");
+    out.push('\n');
+    Some(out)
 }
 
 /// 像钥匙的值只留开头几位。
@@ -473,5 +668,72 @@ mod tests {
         assert_eq!(found[6].name, "endpoints.models_base_url");
         assert_eq!(found[6].value, "https://api.x.ai/v1");
         assert_eq!(found[6].source, "~/.grok/config.toml");
+    }
+
+    #[test]
+    fn gemini_and_qwencode_report_expected_env_conflicts() {
+        let home = tempfile::tempdir().unwrap();
+        let gemini_found = scan(
+            Tool::Gemini,
+            home.path(),
+            vec![
+                ("GOOGLE_API_KEY".to_string(), "sk_test_123456".to_string()),
+                ("GEMINI_API_KEY".to_string(), "sk_test_654321".to_string()),
+                (
+                    "GOOGLE_GEMINI_BASE_URL".to_string(),
+                    "https://generativelanguage.googleapis.com".to_string(),
+                ),
+                ("GEMINI_MODEL".to_string(), "gemini-2.5-pro".to_string()),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(gemini_found.len(), 4);
+        assert_eq!(gemini_found[0].name, "GOOGLE_API_KEY");
+        assert_eq!(gemini_found[1].name, "GEMINI_API_KEY");
+        assert_eq!(gemini_found[2].name, "GOOGLE_GEMINI_BASE_URL");
+        assert_eq!(gemini_found[3].name, "GEMINI_MODEL");
+
+        let qwen_found = scan(
+            Tool::QwenCode,
+            home.path(),
+            vec![
+                ("OPENAI_API_KEY".to_string(), "sk_test_123456".to_string()),
+                (
+                    "OPENAI_BASE_URL".to_string(),
+                    "https://api.openai.com/v1".to_string(),
+                ),
+                ("OPENAI_MODEL".to_string(), "gpt-4.1".to_string()),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(qwen_found.len(), 3);
+        assert_eq!(qwen_found[0].name, "OPENAI_API_KEY");
+        assert_eq!(qwen_found[1].name, "OPENAI_BASE_URL");
+        assert_eq!(qwen_found[2].name, "OPENAI_MODEL");
+    }
+
+    #[test]
+    fn unquote_dotenv_value_handles_quoted_values_with_inline_comments() {
+        assert_eq!(
+            unquote_dotenv_value(r#""sk_test_123" # note"#),
+            "sk_test_123"
+        );
+        assert_eq!(
+            unquote_dotenv_value(r#""a # b \"c\"" # trailing"#),
+            r#"a # b "c""#
+        );
+        assert_eq!(unquote_dotenv_value("'sk_test_123' # note"), "sk_test_123");
+        assert_eq!(unquote_dotenv_value("'a # b' # note"), "a # b");
+        assert_eq!(unquote_dotenv_value("plain_val # note"), "plain_val");
+        let env_text =
+            "GEMINI_API_KEY=\"sk_test_123\" # rotated\nOPENAI_MODEL='qwen3-coder' # def\n";
+        assert_eq!(
+            read_dotenv_key(Some(env_text), "GEMINI_API_KEY").as_deref(),
+            Some("sk_test_123")
+        );
+        assert_eq!(
+            read_dotenv_key(Some(env_text), "OPENAI_MODEL").as_deref(),
+            Some("qwen3-coder")
+        );
     }
 }

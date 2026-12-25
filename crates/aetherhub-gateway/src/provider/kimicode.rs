@@ -1482,15 +1482,11 @@ fn build_device_oauth_client(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| {
-            crate::outbound::current_proxy()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+        .or_else(|| crate::outbound::resolve_proxy_for_scope("kimicode:device-oauth"));
     if let Some(url) = resolved {
         let proxy = reqwest::Proxy::all(&url)
             .map_err(|e| format!("代理节点地址不合法（{url}）：{e}"))?
-            .no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+            .no_proxy(reqwest::NoProxy::from_string(crate::outbound::BYPASS_LOCAL));
         builder = builder.no_proxy().proxy(proxy);
     } else {
         builder = builder.no_proxy();
@@ -1955,8 +1951,8 @@ fn save_device_oauth_provider(
                         (Some(inc), Some(stored)) => {
                             !stored.trim().eq_ignore_ascii_case(inc.trim())
                         }
-                        (None, Some(_)) => true,
-                        _ => false,
+                        (Some(_), None) | (None, Some(_)) => true,
+                        (None, None) => false,
                     }
                 };
                 if !same_conflicts {

@@ -556,18 +556,25 @@ impl PlaygroundService {
                     .with_hint("要带新的图，就重新问一句。"),
             );
         }
-        // 先占位再写库：两次并发的「发送」不能都写进同一个会话。
+        // 先占位再写库：两次并发的「发送」不能都写进同一个会话；Drop 守卫确保被取消/中断时不会泄漏槽位。
+        struct UnregisterGuard<'a> {
+            service: &'a PlaygroundService,
+            request_id: &'a str,
+        }
+        impl Drop for UnregisterGuard<'_> {
+            fn drop(&mut self) {
+                self.service.unregister(self.request_id);
+            }
+        }
         let run = self.register(request_id, thread_id, Kind::Chat)?;
+        let unregister_guard = UnregisterGuard {
+            service: self,
+            request_id,
+        };
 
         // 图片先落盘、再连消息一个事务写库；库没写成就把文件收回，不留孤儿。
         let user_id = new_id();
-        let files = match self.save_attachments(&user_id, &decoded) {
-            Ok(files) => files,
-            Err(e) => {
-                self.unregister(request_id);
-                return Err(e);
-            }
-        };
+        let files = self.save_attachments(&user_id, &decoded)?;
         let turn = prompt.map(|text| Turn {
             id: &user_id,
             text,
@@ -575,16 +582,9 @@ impl PlaygroundService {
         });
         if let Err(e) = self.prepare_turn(thread_id, turn) {
             self.remove_files(&file_names(&files));
-            self.unregister(request_id);
             return Err(e);
         }
-        let history: Vec<ChatMessage> = match self.history(thread_id) {
-            Ok(h) => h,
-            Err(e) => {
-                self.unregister(request_id);
-                return Err(e);
-            }
-        };
+        let history: Vec<ChatMessage> = self.history(thread_id)?;
 
         let started = Instant::now();
         let outcome = if run.is_cancelled() {
@@ -609,7 +609,7 @@ impl PlaygroundService {
                 r = fut => Some(r),
             }
         };
-        self.unregister(request_id);
+        drop(unregister_guard);
 
         let acc = run.state.lock().expect("playground acc lock").clone();
         let error = match outcome {

@@ -1,4 +1,4 @@
-//! 服务端本机客户端配置检测、一键注入与链路自检（Claude Code / Codex / OpenCode / Grok / Pi / DSH）。
+//! 服务端本机客户端配置检测、一键注入与链路自检（Claude Code / Codex / OpenCode / Grok / Pi / DSH / Gemini CLI / Qwen Code）。
 
 use crate::state::ServerState;
 use aetherhub_connect::{
@@ -13,13 +13,15 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-const TOOLS: [Tool; 6] = [
+const TOOLS: [Tool; 8] = [
     Tool::ClaudeCode,
     Tool::Codex,
     Tool::OpenCode,
     Tool::Grok,
     Tool::Pi,
     Tool::Dsh,
+    Tool::Gemini,
+    Tool::QwenCode,
 ];
 
 fn layout(state: &ServerState) -> Layout {
@@ -29,7 +31,7 @@ fn layout(state: &ServerState) -> Layout {
 pub fn tool_of(id: &str) -> Result<Tool> {
     Tool::parse(id).ok_or_else(|| {
         AppError::invalid(format!("「{id}」没有可以直接写的配置文件。")).with_hint(
-            "只有 Claude Code、Codex、OpenCode、Grok CLI、Pi、DeepSeek Harness 有配置文件；其余工具照配置抄进设置面板即可。",
+            "只有 Claude Code、Codex、OpenCode、Grok CLI、Pi、DeepSeek Harness、Gemini CLI、Qwen Code 有配置文件；其余工具照配置抄进设置面板即可。",
         )
     })
 }
@@ -358,13 +360,19 @@ pub async fn test(state: &ServerState, tool: &str, prompt: Option<String>) -> Re
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| "用一句话介绍你自己，并说出你是哪个模型。".into());
-    let root = format!(
-        "{}/client/{}/v1",
+    let client_root = format!(
+        "{}/client/{}",
         running.base_url.trim_end_matches('/'),
         tool.id()
     );
+    let root = format!("{client_root}/v1");
     let requested = match tool {
         Tool::ClaudeCode => sonnet_alias(route.as_ref()),
+        Tool::Gemini => route
+            .as_ref()
+            .map(|r| written_model(&r.model, |h| state.gateway.claims_prefix(h)))
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "auto".into()),
         _ => route
             .as_ref()
             .map(|r| written_model(&r.model, |h| state.gateway.claims_prefix(h)))
@@ -375,13 +383,20 @@ pub async fn test(state: &ServerState, tool: &str, prompt: Option<String>) -> Re
             format!("{root}/messages"),
             json!({ "model": requested, "max_tokens": 256, "messages": [{ "role": "user", "content": prompt }] }),
         ),
-        Tool::OpenCode | Tool::Pi | Tool::Dsh => (
+        Tool::OpenCode | Tool::Pi | Tool::Dsh | Tool::QwenCode => (
             format!("{root}/chat/completions"),
             json!({ "model": requested, "max_tokens": 256, "messages": [{ "role": "user", "content": prompt }] }),
         ),
         Tool::Codex | Tool::Grok => (
             format!("{root}/responses"),
             json!({ "model": requested, "max_output_tokens": 256, "input": prompt, "stream": false }),
+        ),
+        Tool::Gemini => (
+            format!("{client_root}/v1beta/models/{requested}:generateContent"),
+            json!({
+                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+                "generationConfig": { "maxOutputTokens": 256 }
+            }),
         ),
     };
     let started = Instant::now();
@@ -390,11 +405,16 @@ pub async fn test(state: &ServerState, tool: &str, prompt: Option<String>) -> Re
         .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| AppError::internal(format!("HTTP 客户端初始化失败：{e}")))?;
-    let resp = client
-        .post(&url)
-        .bearer_auth(&key)
-        .header("x-api-key", &key)
-        .header("anthropic-version", "2023-06-01")
+    let mut req = client.post(&url);
+    if tool == Tool::Gemini {
+        req = req.header("x-goog-api-key", &key);
+    } else {
+        req = req
+            .bearer_auth(&key)
+            .header("x-api-key", &key)
+            .header("anthropic-version", "2023-06-01");
+    }
+    let resp = req
         .json(&body)
         .send()
         .await
@@ -456,6 +476,19 @@ fn reply_text(v: &Value) -> String {
     {
         return s.to_string();
     }
+    if let Some(parts) = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+    {
+        let text = parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("");
+        if !text.is_empty() {
+            return text;
+        }
+    }
     if let Some(s) = v.get("output_text").and_then(Value::as_str) {
         return s.to_string();
     }
@@ -476,4 +509,34 @@ fn reply_text(v: &Value) -> String {
                 .join("")
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_include_gemini_and_qwencode_and_parse_gemini_replies() {
+        assert_eq!(tool_of("gemini").unwrap(), Tool::Gemini);
+        assert_eq!(tool_of("qwencode").unwrap(), Tool::QwenCode);
+        assert!(TOOLS.contains(&Tool::Gemini));
+        assert!(TOOLS.contains(&Tool::QwenCode));
+        assert!(is_scoped(
+            "http://127.0.0.1:8787/client/gemini",
+            Tool::Gemini
+        ));
+        assert!(is_scoped(
+            "http://127.0.0.1:8787/client/qwencode/v1",
+            Tool::QwenCode
+        ));
+
+        let gemini_resp = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "text": "hello " }, { "text": "gemini" }]
+                }
+            }]
+        });
+        assert_eq!(reply_text(&gemini_resp), "hello gemini");
+    }
 }

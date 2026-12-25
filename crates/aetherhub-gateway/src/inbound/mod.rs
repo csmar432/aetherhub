@@ -1,9 +1,9 @@
 //! 入站方言 ⇄ 统一表示。
 //!
 //! 移植自 `gateway/src/inbound/{parse,serialize}.ts`——那两份是对着真实客户端（Claude Code /
-//! Codex / 各家 SDK / Cursor IDE）磨出来的，字段形状与事件顺序照搬。这里做三种方言：
+//! Codex / Gemini CLI / 各家 SDK / Cursor IDE）磨出来的，字段形状与事件顺序照搬。这里做四种方言：
 //! OpenAI Chat Completions、Anthropic Messages（Cursor IDE local mode 讲的那一种）、
-//! OpenAI Responses（Codex 主用的那一种）。
+//! OpenAI Responses（Codex 主用的那一种）、Google Gemini `generateContent`（`/v1beta`）。
 //!
 //! 序列化器**不做 I/O**：每个动作返回一组 [`SseFrame`]，由 server 层写出去。这样每个事件序列
 //! 都能不起服务就测到。
@@ -11,7 +11,7 @@
 pub mod parse;
 pub mod serialize;
 
-pub use parse::{parse_request, ParseError, ParsedRequest};
+pub use parse::{parse_gemini_request, parse_request, ParseError, ParsedRequest};
 pub use serialize::{protocol_error, responses_failed_event, Serializer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +19,7 @@ pub enum Dialect {
     OpenAiChat,
     AnthropicMessages,
     OpenAiResponses,
+    GeminiGenerateContent,
 }
 
 /// 一帧 SSE。`event` 为 `None` 时只写 `data:`（OpenAI 的写法）；`data` 已经是最终文本

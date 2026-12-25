@@ -486,6 +486,14 @@ pub async fn complete_oauth_callback(
         let mut creds = parse_from_value(&v)
             .filter(CodeArtsCredentials::has_usable_auth)
             .ok_or_else(|| AppError::upstream("CodeArts STS 响应缺少有效的 AK/SK/STS 凭证"))?;
+        if creds.expires_at.is_none() {
+            let data = v
+                .get("data")
+                .or_else(|| v.get("result"))
+                .filter(|n| n.is_object())
+                .unwrap_or(&v);
+            creds.expires_at = parse_expires_in_secs(data, &v);
+        }
         creds.client_id = Some(OAUTH_CLIENT_ID.to_string());
         creds.code_verifier = Some(start.code_verifier.clone());
         creds.dpop_private_key_jwk = Some(start.dpop_private_key_jwk.clone());
@@ -544,6 +552,9 @@ pub async fn complete_oauth_callback(
                         .or_else(|| parse_from_value(&v))
                         .filter(CodeArtsCredentials::has_usable_auth)
                     {
+                        if creds.expires_at.is_none() {
+                            creds.expires_at = parse_expires_in_secs(data, &v);
+                        }
                         if creds.domain_id.is_none() {
                             creds.domain_id = creds
                                 .refresh_token
@@ -621,6 +632,25 @@ struct JsonCreds {
     code_verifier: Option<String>,
     #[serde(alias = "dpopPrivateKeyJwk")]
     dpop_private_key_jwk: Option<Value>,
+}
+
+fn parse_expires_in_secs(data: &Value, root: &Value) -> Option<i64> {
+    data.get("expires_in")
+        .or_else(|| data.get("expiresIn"))
+        .or_else(|| root.get("expires_in"))
+        .or_else(|| root.get("expiresIn"))
+        .and_then(|val| {
+            val.as_i64()
+                .or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok()))
+                .or_else(|| {
+                    val.as_f64()
+                        .filter(|f| f.is_finite())
+                        .map(|f| f.round() as i64)
+                })
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .filter(|&s| s > 0)
+        .map(|s| now_unix_secs().saturating_add(s))
 }
 
 fn parse_expiry_unix_secs(v: &Value) -> Option<i64> {
@@ -980,12 +1010,16 @@ pub async fn refresh_if_due(
     }
     // 锁内重读：若并发进程/请求已完成一次性 RT 轮换（包括 force=true 并发触发 401/APIG.0602），
     // 直接采纳新凭证，防止二次消耗一次性 refresh_token 导致 STS5.1806！
-    if (creds.refresh_token != initial.refresh_token
-        || creds.security_token != initial.security_token)
+    let cred_material_changed = creds.refresh_token != initial.refresh_token
+        || creds.security_token != initial.security_token
+        || creds.access_key != initial.access_key
+        || creds.secret_key != initial.secret_key
+        || creds.auth_token != initial.auth_token;
+    if cred_material_changed
         && creds.has_usable_auth()
         && creds
             .effective_expires_at()
-            .is_none_or(|exp| now_unix_secs().saturating_add(margin_secs) < exp)
+            .is_none_or(|exp| now_unix_secs().saturating_add(30) < exp)
     {
         return Ok(Some(latest_raw));
     }
@@ -1119,14 +1153,7 @@ pub async fn refresh_if_due(
             .as_deref()
             .and_then(extract_refresh_token_user_profile_identity);
     }
-    creds.expires_at = upd.expires_at.or_else(|| {
-        data.get("expires_in")
-            .or_else(|| data.get("expiresIn"))
-            .or_else(|| v.get("expires_in"))
-            .and_then(Value::as_i64)
-            .filter(|&s| s > 0)
-            .map(|s| now_unix_secs().saturating_add(s))
-    });
+    creds.expires_at = upd.expires_at.or_else(|| parse_expires_in_secs(data, &v));
 
     let serialized = serde_json::to_string(&creds)?;
     super::persist_provider_secret(secrets, provider_id, &serialized)?;
@@ -3179,5 +3206,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exact.kind, UpstreamKind::Quota);
+    }
+
+    #[test]
+    fn parse_expires_in_secs_handles_int_and_string_in_data_or_root() {
+        let now = now_unix_secs();
+        let data = json!({ "expires_in": 3600 });
+        let root = json!({});
+        let exp = parse_expires_in_secs(&data, &root).expect("expires_in int");
+        assert!(exp >= now + 3595 && exp <= now + 3605);
+
+        let data_empty = json!({});
+        let root_str = json!({ "expiresIn": "1800" });
+        let exp2 = parse_expires_in_secs(&data_empty, &root_str).expect("expiresIn string");
+        assert!(exp2 >= now + 1795 && exp2 <= now + 1805);
+
+        assert!(parse_expires_in_secs(&json!({ "expires_in": 0 }), &json!({})).is_none());
     }
 }

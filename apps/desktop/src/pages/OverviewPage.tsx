@@ -123,7 +123,7 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
   // 通道：本地就绪的（Cursor 号池须有可用候选才计入）+ 接进来的 Mesh 设备。
   const localReady =
     (g?.channels ?? []).filter((c) => c.ready).length +
-    ((g?.lane?.candidates ?? []).some((c) => c.state && usableCandidate(c)) ? 1 : 0);
+    (!g?.cursorInferenceUnavailableReason && (g?.lane?.candidates ?? []).some((c) => c.state && usableCandidate(c)) ? 1 : 0);
   const remote = snap?.mesh?.peers?.length ?? 0;
 
   // 请求记录里的通道写名字（「Cursor」「ChatGPT」），不写账本里的 id。
@@ -264,7 +264,14 @@ export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void
         onDataLoaded={onUsageLoaded}
       />
 
-      <RequestStreamTable requests={usageData?.recent ?? []} channelLabel={channelLabel} />
+      <RequestStreamTable
+        requests={usageData?.recent ?? []}
+        channelLabel={channelLabel}
+        gatewayBaseUrl={
+          g?.running?.baseUrl ??
+          (g?.settings?.publicUrl?.trim() || `http://127.0.0.1:${g?.settings?.port ?? 8787}`)
+        }
+      />
 
       {gatewayModalOpen ? (
         <GatewayInspectorModal

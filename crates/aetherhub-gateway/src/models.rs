@@ -218,6 +218,10 @@ fn vendor_of(id: &str) -> (&'static str, &'static str) {
         ("google", "Google")
     } else if id.starts_with("grok-") {
         ("xai", "xAI")
+    } else if id.starts_with("qwen") || matches!(id, "coder-model" | "vision-model") {
+        ("alibaba", "阿里")
+    } else if id.starts_with("iflow") {
+        ("iflow", "心流")
     } else {
         ("cursor", "Cursor")
     }
@@ -733,5 +737,13 @@ mod tests {
             split_reasoning_variant("gemini-3.1-flash-lite"),
             ("gemini-3.1-flash-lite".into(), "standard".into())
         );
+    }
+
+    #[test]
+    fn vendor_of_recognizes_qwen_and_iflow_models() {
+        assert_eq!(vendor_of("qwen3-coder-plus"), ("alibaba", "阿里"));
+        assert_eq!(vendor_of("coder-model"), ("alibaba", "阿里"));
+        assert_eq!(vendor_of("vision-model"), ("alibaba", "阿里"));
+        assert_eq!(vendor_of("iflow-rome-30ba3b"), ("iflow", "心流"));
     }
 }

@@ -492,29 +492,31 @@ fn open_url_scheme(url: &str) -> Result<()> {
     // ShellExecuteW 把 URL 当数据而不是命令行文本，不存在这层解析。
     #[cfg(windows)]
     {
-        return shell_execute_url(url);
+        shell_execute_url(url)
     }
 
-    #[allow(unreachable_code)]
-    let result = if cfg!(target_os = "macos") {
-        command("open").arg(url).status()
-    } else if cfg!(target_os = "linux") {
-        command("xdg-open").arg(url).status()
-    } else {
-        return Err(AppError::unsupported_platform("打开 Cursor 登录深链"));
-    };
-    match result {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(AppError::new(
-            ErrorCode::CursorControl,
-            format!("打开 Cursor 深链失败（exit {status}）。"),
-        )
-        .with_hint("确认 Cursor 已安装且 `cursor://` 协议已注册。")),
-        Err(err) => Err(AppError::new(
-            ErrorCode::CursorControl,
-            format!("打不开 Cursor 深链：{err}"),
-        )
-        .with_hint("确认 Cursor 已安装且 `cursor://` 协议已注册。")),
+    #[cfg(not(windows))]
+    {
+        let result = if cfg!(target_os = "macos") {
+            command("open").arg(url).status()
+        } else if cfg!(target_os = "linux") {
+            command("xdg-open").arg(url).status()
+        } else {
+            return Err(AppError::unsupported_platform("打开 Cursor 登录深链"));
+        };
+        match result {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(AppError::new(
+                ErrorCode::CursorControl,
+                format!("打开 Cursor 深链失败（exit {status}）。"),
+            )
+            .with_hint("确认 Cursor 已安装且 `cursor://` 协议已注册。")),
+            Err(err) => Err(AppError::new(
+                ErrorCode::CursorControl,
+                format!("打不开 Cursor 深链：{err}"),
+            )
+            .with_hint("确认 Cursor 已安装且 `cursor://` 协议已注册。")),
+        }
     }
 }
 

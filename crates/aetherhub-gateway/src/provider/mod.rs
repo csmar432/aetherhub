@@ -18,9 +18,11 @@ pub mod codearts;
 pub mod common;
 pub mod copilot;
 pub mod doubao;
+pub mod iflow;
 pub mod kimicode;
 pub mod loomy;
 pub mod quwork;
+pub mod qwen_code;
 pub mod raccoon;
 pub mod radar;
 pub mod trae;
@@ -28,8 +30,8 @@ pub mod wire;
 pub mod workbuddy;
 
 use crate::channel::{
-    Capability, Channel, ChannelGate, AMAZON_QUICK, CATPAW, CODEARTS, COPILOT, DOUBAO, KIMICODE,
-    LOOMY, PROVIDER, QUWORK, RACCOON, TRAE, WORKBUDDY,
+    Capability, Channel, ChannelGate, AMAZON_QUICK, CATPAW, CODEARTS, COPILOT, DOUBAO, IFLOW,
+    KIMICODE, LOOMY, PROVIDER, QUWORK, QWEN_CODE, RACCOON, TRAE, WORKBUDDY,
 };
 use crate::error::{UpstreamError, UpstreamKind};
 use crate::identity::DeviceIdentity;
@@ -344,6 +346,8 @@ pub(crate) fn compiled_seed_models_for(
         ApiFormat::Raccoon => raccoon::SEED_MODELS,
         ApiFormat::Codearts => codearts::SEED_MODELS,
         ApiFormat::Kimicode => kimicode::SEED_MODELS,
+        ApiFormat::QwenCode => qwen_code::DEFAULT_MODELS,
+        ApiFormat::Iflow => iflow::DEFAULT_MODELS,
         ApiFormat::Catpaw => catpaw::SEED_MODELS,
         ApiFormat::AmazonQuick => amazon_quick::SEED_MODELS,
         ApiFormat::Copilot => copilot::COPILOT_DEFAULT_MODELS,
@@ -1177,6 +1181,8 @@ pub const CODEARTS_PREFIXES: &[&str] = &["codearts/", "madao/"];
 pub const TRAE_PREFIXES: &[&str] = &["trae/", "trae-cn/", "trae-sg/", "trae-solo/"];
 pub const CATPAW_PREFIXES: &[&str] = &["catpaw/", "catdesk/", "maozhua/"];
 pub const AMAZON_QUICK_PREFIXES: &[&str] = &["amazon-quick/", "aws-quick/", "quickwork/", "quick/"];
+pub const QWEN_CODE_PREFIXES: &[&str] = &["qwen-code/", "qwen_code/", "qwencode/"];
+pub const IFLOW_PREFIXES: &[&str] = &["iflow/", "iflow-cli/", "xinliu/"];
 
 /// 统一描述所有内置独立号池渠道的元信息（免除 11 份重复通道与池逻辑）。
 #[derive(Debug, Clone, Copy)]
@@ -1313,6 +1319,28 @@ pub const BUILTIN_POOL_SPECS: &[BuiltinPoolSpec] = &[
         default_base_url: copilot::COPILOT_DEFAULT_API_BASE,
         website: "https://github.com/features/copilot",
         default_models: copilot::COPILOT_DEFAULT_MODELS,
+    },
+    BuiltinPoolSpec {
+        id: QWEN_CODE,
+        label: "通义 Qwen Code 号池",
+        short_label: "Qwen Code",
+        vendor: "qwen-code",
+        format: ApiFormat::QwenCode,
+        prefixes: QWEN_CODE_PREFIXES,
+        default_base_url: qwen_code::DEFAULT_BASE_URL,
+        website: qwen_code::WEBSITE,
+        default_models: qwen_code::DEFAULT_MODELS,
+    },
+    BuiltinPoolSpec {
+        id: IFLOW,
+        label: "心流 iFlow 号池",
+        short_label: "iFlow",
+        vendor: "iflow",
+        format: ApiFormat::Iflow,
+        prefixes: IFLOW_PREFIXES,
+        default_base_url: iflow::DEFAULT_BASE_URL,
+        website: iflow::WEBSITE_URL,
+        default_models: iflow::DEFAULT_MODELS,
     },
 ];
 
@@ -1515,6 +1543,113 @@ fn run_guarded_pool_batch_import(
     }
 }
 
+/// 规范化 `QwenCode` / `Iflow` 的导入凭证 JSON：
+/// - `QwenCode`：解包 `{ "oauth_creds": { ... } }` 并补齐外层缺失的身份/域名字段；
+/// - 两者：若 `creds.api_key`/`apiKey` 是 AetherHub 导出的 JSON 对象字符串则直接解包，避免双重包裹；
+/// - `Iflow`：若 `creds.api_key`/`apiKey` 是 `BXAuth=...` / `Cookie: ...` / Netscape Cookie 文本，
+///   改写为 `bx_auth` + `cookie` 字段，防止被误当作 Bearer `api_key`；
+/// - `QwenCode`：若仅含 `api_key`/`apiKey`（如纯文本行导入），改写为 `access_token` 字段。
+pub(crate) fn serialize_qwen_or_iflow_creds(
+    format: ApiFormat,
+    item: &Value,
+    creds: &Value,
+) -> Option<String> {
+    if !matches!(format, ApiFormat::QwenCode | ApiFormat::Iflow) {
+        return None;
+    }
+
+    if format == ApiFormat::QwenCode {
+        let oauth_obj = creds
+            .get("oauth_creds")
+            .or_else(|| creds.get("oauthCreds"))
+            .or_else(|| item.get("oauth_creds"))
+            .or_else(|| item.get("oauthCreds"))
+            .and_then(Value::as_object);
+        if let Some(inner) = oauth_obj {
+            let mut merged = inner.clone();
+            for src in [creds, item] {
+                if let Some(m) = src.as_object() {
+                    for k in [
+                        "resource_url",
+                        "resourceUrl",
+                        "email",
+                        "user_id",
+                        "userId",
+                        "uid",
+                        "device_id",
+                        "deviceId",
+                        "base_url",
+                        "baseUrl",
+                    ] {
+                        if !merged.contains_key(k) {
+                            if let Some(v) = m.get(k).filter(|v| !v.is_null()) {
+                                merged.insert(k.to_string(), v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            return serde_json::to_string(&Value::Object(merged)).ok();
+        }
+    }
+
+    if let Some(raw_k) = creds
+        .get("api_key")
+        .or_else(|| creds.get("apiKey"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('\u{feff}').trim())
+        .filter(|s| !s.is_empty())
+    {
+        if raw_k.starts_with('{') {
+            if let Ok(Value::Object(_)) = serde_json::from_str::<Value>(raw_k) {
+                return Some(raw_k.to_string());
+            }
+        }
+        if format == ApiFormat::Iflow {
+            let parsed_rk = iflow::IflowCredentials::parse(raw_k);
+            if parsed_rk.bx_auth.is_some() {
+                let mut obj = creds.as_object().cloned().unwrap_or_default();
+                obj.remove("api_key");
+                obj.remove("apiKey");
+                if let Some(bx) = parsed_rk.bx_auth {
+                    obj.entry("bx_auth".to_string())
+                        .or_insert(Value::String(bx));
+                }
+                if let Some(cookie) = parsed_rk.cookie {
+                    obj.entry("cookie".to_string())
+                        .or_insert(Value::String(cookie));
+                }
+                return serde_json::to_string(&Value::Object(obj)).ok();
+            }
+        } else if format == ApiFormat::QwenCode {
+            let has_qwen_token_or_rt = creds.as_object().is_some_and(|m| {
+                [
+                    "access_token",
+                    "accessToken",
+                    "token",
+                    "refresh_token",
+                    "refreshToken",
+                ]
+                .iter()
+                .any(|k| {
+                    m.get(*k)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+            });
+            if !has_qwen_token_or_rt {
+                let mut obj = creds.as_object().cloned().unwrap_or_default();
+                obj.remove("api_key");
+                obj.remove("apiKey");
+                obj.insert("access_token".to_string(), Value::String(raw_k.to_string()));
+                return serde_json::to_string(&Value::Object(obj)).ok();
+            }
+        }
+    }
+
+    serde_json::to_string(creds).ok()
+}
+
 /// 通用内置号池批量导入（经由 `bundle_guard` 离线清洗脏 JSON、JWT 优先过期校验、防共用指纹与防降级保护）。
 pub fn batch_import_builtin_pool(
     db: &Db,
@@ -1632,19 +1767,22 @@ pub fn batch_import_builtin_pool(
                                 || m.contains_key("llmToken")
                                 || m.contains_key("llm_token")
                         });
-                    let serialized = if preserve_quwork_full_json {
-                        serde_json::to_string(creds).unwrap_or_default()
-                    } else {
-                        creds
-                            .get("api_key")
-                            .or_else(|| creds.get("apiKey"))
-                            .and_then(|x| x.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .or_else(|| serde_json::to_string(creds).ok())
-                            .unwrap_or_default()
-                    };
+                    let serialized =
+                        if let Some(norm) = serialize_qwen_or_iflow_creds(spec.format, &v, creds) {
+                            norm
+                        } else if preserve_quwork_full_json {
+                            serde_json::to_string(creds).unwrap_or_default()
+                        } else {
+                            creds
+                                .get("api_key")
+                                .or_else(|| creds.get("apiKey"))
+                                .and_then(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| serde_json::to_string(creds).ok())
+                                .unwrap_or_default()
+                        };
                     let item_kimi_base_url = if spec.format == ApiFormat::Kimicode {
                         kimicode::KimiCodeCredentials::parse(&v.to_string()).base_url
                     } else {
@@ -1696,6 +1834,12 @@ pub fn batch_import_builtin_pool(
                             )
                         })
                         .unwrap_or_else(|_| spec.default_base_url.to_string())
+                    } else if spec.format == ApiFormat::QwenCode {
+                        let parsed = qwen_code::QwenCodeCredentials::parse(&cred);
+                        qwen_code::effective_base_url(&parsed, None)
+                    } else if spec.format == ApiFormat::Iflow {
+                        let parsed = iflow::IflowCredentials::parse(&cred);
+                        iflow::effective_base_url(&parsed, None)
                     } else {
                         spec.default_base_url.to_string()
                     }
@@ -2272,6 +2416,52 @@ pub fn batch_import_preset_provider(
             ApiFormat::OpenaiChat,
             &["MiniMax-Text-01", "abab6.5s-chat"],
         ),
+        "xai" => (
+            "xAI Grok",
+            "https://console.x.ai",
+            "https://api.x.ai/v1",
+            ApiFormat::OpenaiChat,
+            &["grok-4", "grok-4-fast", "grok-3-mini"],
+        ),
+        "cerebras" => (
+            "Cerebras",
+            "https://cloud.cerebras.ai",
+            "https://api.cerebras.ai/v1",
+            ApiFormat::OpenaiChat,
+            &["qwen-3-235b-a22b", "gpt-oss-120b", "llama-3.3-70b"],
+        ),
+        "mistral" => (
+            "Mistral Codestral",
+            "https://console.mistral.ai",
+            "https://api.mistral.ai/v1",
+            ApiFormat::OpenaiChat,
+            &[
+                "codestral-latest",
+                "devstral-medium-latest",
+                "mistral-large-latest",
+            ],
+        ),
+        "infini" => (
+            "无问芯穹 Infini-AI",
+            "https://cloud.infini-ai.com",
+            "https://cloud.infini-ai.com/maas/v1",
+            ApiFormat::OpenaiChat,
+            &["deepseek-v3", "deepseek-r1", "qwen3-235b-a22b"],
+        ),
+        "stepfun" => (
+            "阶跃星辰 StepFun",
+            "https://platform.stepfun.com",
+            "https://api.stepfun.com/v1",
+            ApiFormat::OpenaiChat,
+            &["step-3", "step-2-16k", "step-1o-turbo-vision"],
+        ),
+        "lmstudio" => (
+            "本地 LM Studio",
+            "https://lmstudio.ai",
+            "http://127.0.0.1:1234/v1",
+            ApiFormat::OpenaiChat,
+            &["local-model"],
+        ),
         "ollama" => (
             "本地 Ollama",
             "https://ollama.com",
@@ -2390,6 +2580,8 @@ pub async fn probe_provider_models(
             ApiFormat::Quwork => quwork::DEFAULT_BASE_URL,
             ApiFormat::Raccoon => raccoon::DEFAULT_BASE_URL,
             ApiFormat::Kimicode => kimicode::DEFAULT_BASE_URL,
+            ApiFormat::QwenCode => qwen_code::DEFAULT_BASE_URL,
+            ApiFormat::Iflow => iflow::DEFAULT_BASE_URL,
             ApiFormat::Catpaw => catpaw::DEFAULT_BASE_URL,
             ApiFormat::Copilot => copilot::COPILOT_DEFAULT_API_BASE,
             _ => base_url,
@@ -2733,6 +2925,112 @@ pub async fn probe_provider_models(
                 return Ok(ids);
             }
             return Err(AppError::upstream("Kimi Code 模型目录拉取失败。"));
+        }
+        ApiFormat::QwenCode => {
+            let prov_key = scope_opt.unwrap_or("qwen-code");
+            let sec_opt = pid.map(|_| secrets);
+            let (mut access, mut eff_base) =
+                qwen_code::ensure_valid_access_token(&http, &base, prov_key, &key, pid, sec_opt)
+                    .await
+                    .map_err(|e| AppError::upstream(e.message))?;
+            for attempt in 0..2 {
+                let mut creds = qwen_code::QwenCodeCredentials::parse(&key);
+                creds.access_token = access.clone();
+                let url = key_providers::endpoint(&eff_base, api_format, Endpoint::Models);
+                let mut req = http.get(&url).timeout(Duration::from_secs(30));
+                for (k, v) in qwen_code::request_headers(&creds, prov_key) {
+                    req = req.header(k, v);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| AppError::network(format!("连不上 Qwen Code 模型目录：{e}")))?;
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                let classified = qwen_code::classify_qwen_code_error("Qwen Code", status, &text);
+                let is_auth = status == 401
+                    || classified
+                        .as_ref()
+                        .is_some_and(|e| e.kind == UpstreamKind::Auth);
+                if is_auth && attempt == 0 {
+                    if let Ok((fresh_access, fresh_base)) = qwen_code::force_refresh_on_401(
+                        &http, &base, prov_key, &key, pid, sec_opt, &access,
+                    )
+                    .await
+                    {
+                        access = fresh_access;
+                        eff_base = fresh_base;
+                        continue;
+                    }
+                }
+                if let Some(err) = classified {
+                    return Err(AppError::upstream(err.message));
+                }
+                if !(200..300).contains(&status) {
+                    return Err(probe_upstream_error(status, &text));
+                }
+                let ids = parse_probe_model_ids(&text);
+                if ids.is_empty() {
+                    return Ok(qwen_code::DEFAULT_MODELS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect());
+                }
+                return Ok(ids);
+            }
+            return Err(AppError::upstream("Qwen Code 模型目录拉取失败。"));
+        }
+        ApiFormat::Iflow => {
+            let prov_id = pid.unwrap_or("iflow");
+            let scope_key = scope_opt.unwrap_or("iflow");
+            let sec_opt = pid.map(|_| secrets);
+            let mut active_key =
+                iflow::ensure_valid_api_key(&http, prov_id, &key, Some(&base), sec_opt)
+                    .await
+                    .map_err(|e| AppError::upstream(e.message))?;
+            for attempt in 0..2 {
+                let mut creds = iflow::IflowCredentials::parse(&key);
+                creds.api_key = Some(active_key.clone());
+                let eff_base = iflow::effective_base_url(&creds, Some(&base));
+                let url = key_providers::endpoint(&eff_base, api_format, Endpoint::Models);
+                let mut req = http.get(&url).timeout(Duration::from_secs(30));
+                for (k, v) in iflow::request_headers(&creds, scope_key) {
+                    req = req.header(k, v);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| AppError::network(format!("连不上 iFlow 模型目录：{e}")))?;
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                if status == 401 && attempt == 0 {
+                    if let Ok(fresh_key) = iflow::force_refresh_on_401(
+                        &http,
+                        prov_id,
+                        &key,
+                        Some(&base),
+                        sec_opt,
+                        &active_key,
+                    )
+                    .await
+                    {
+                        active_key = fresh_key;
+                        continue;
+                    }
+                }
+                if !(200..300).contains(&status) {
+                    return Err(probe_upstream_error(status, &text));
+                }
+                let ids = parse_probe_model_ids(&text);
+                if ids.is_empty() {
+                    return Ok(iflow::DEFAULT_MODELS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect());
+                }
+                return Ok(ids);
+            }
+            return Err(AppError::upstream("iFlow 模型目录拉取失败。"));
         }
         ApiFormat::Loomy => {
             let url = key_providers::endpoint(&base, api_format, Endpoint::Models);
@@ -3394,6 +3692,12 @@ mod tests {
             "groq",
             "modelscope",
             "minimax",
+            "xai",
+            "cerebras",
+            "mistral",
+            "infini",
+            "stepfun",
+            "lmstudio",
             "ollama",
             "ark-coding",
             "ark-coding-anthropic",
@@ -4015,6 +4319,86 @@ mod tests {
         assert_eq!(
             merge_cookie_header(&merged, &["SESSIONID=new2; Path=/".to_string()]),
             None
+        );
+    }
+
+    #[test]
+    fn serialize_qwen_or_iflow_creds_handles_all_import_shapes() {
+        use serde_json::json;
+        // 1. iFlow full JSON bundle with apiKey + bxAuth + cookie + expireTime + email + baseUrl
+        let iflow_full = json!({
+            "apiKey": "sk_test_123",
+            "bxAuth": "bxauth_test_1",
+            "cookie": "waf=1; BXAuth=bxauth_test_1",
+            "expireTime": 1_900_000_000i64,
+            "email": "dev@example.com",
+            "baseUrl": "https://apis.iflow.cn/v1"
+        });
+        let s1 = serialize_qwen_or_iflow_creds(ApiFormat::Iflow, &iflow_full, &iflow_full).unwrap();
+        let p1 = iflow::IflowCredentials::parse(&s1);
+        assert_eq!(p1.api_key.as_deref(), Some("sk_test_123"));
+        assert_eq!(p1.bx_auth.as_deref(), Some("bxauth_test_1"));
+        assert_eq!(p1.cookie.as_deref(), Some("waf=1; BXAuth=bxauth_test_1"));
+        assert_eq!(p1.expire_time, Some(1_900_000_000));
+        assert_eq!(p1.email.as_deref(), Some("dev@example.com"));
+        assert_eq!(p1.base_url.as_deref(), Some("https://apis.iflow.cn/v1"));
+
+        // 2. iFlow plain BXAuth cookie wrapped in {"api_key": "BXAuth=..."}
+        let iflow_wrapped_cookie = json!({
+            "name": "iflow-cookie",
+            "api_key": "BXAuth=bxauth_test_2; lang=zh"
+        });
+        let s2 = serialize_qwen_or_iflow_creds(
+            ApiFormat::Iflow,
+            &iflow_wrapped_cookie,
+            &iflow_wrapped_cookie,
+        )
+        .unwrap();
+        let p2 = iflow::IflowCredentials::parse(&s2);
+        assert_eq!(p2.api_key, None);
+        assert_eq!(p2.bx_auth.as_deref(), Some("bxauth_test_2"));
+        assert_eq!(p2.cookie.as_deref(), Some("BXAuth=bxauth_test_2; lang=zh"));
+
+        // 3. AetherHub export double-wrapped JSON string in creds["api_key"]
+        let inner_qwen = json!({
+            "access_token": "tok_test_1",
+            "refresh_token": "rt-qwen-0123456789abcdef"
+        })
+        .to_string();
+        let exported_qwen = json!({
+            "api_key": inner_qwen,
+            "base_url": "https://portal.qwen.ai/v1"
+        });
+        let s3 = serialize_qwen_or_iflow_creds(ApiFormat::QwenCode, &exported_qwen, &exported_qwen)
+            .unwrap();
+        let p3 = qwen_code::QwenCodeCredentials::parse(&s3);
+        assert_eq!(p3.access_token, "tok_test_1");
+        assert_eq!(
+            p3.refresh_token.as_deref(),
+            Some("rt-qwen-0123456789abcdef")
+        );
+
+        // 4. Qwen Code nested oauth_creds object
+        let nested_qwen = json!({
+            "email": "qwen@example.com",
+            "oauth_creds": {
+                "access_token": "tok_test_2",
+                "refresh_token": "rt-qwen-0123456789abcdef"
+            }
+        });
+        let s4 =
+            serialize_qwen_or_iflow_creds(ApiFormat::QwenCode, &nested_qwen, &nested_qwen).unwrap();
+        let p4 = qwen_code::QwenCodeCredentials::parse(&s4);
+        assert_eq!(p4.access_token, "tok_test_2");
+        assert_eq!(
+            p4.refresh_token.as_deref(),
+            Some("rt-qwen-0123456789abcdef")
+        );
+        assert_eq!(p4.email.as_deref(), Some("qwen@example.com"));
+
+        // 5. Non-Qwen/iFlow formats return None
+        assert!(
+            serialize_qwen_or_iflow_creds(ApiFormat::Quwork, &iflow_full, &iflow_full).is_none()
         );
     }
 }

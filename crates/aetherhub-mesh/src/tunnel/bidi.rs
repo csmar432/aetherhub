@@ -325,9 +325,15 @@ pub(crate) async fn serve_bidi(
         return;
     };
 
-    // 5. 启动后台解密上行流 → 喂给 body_tx。
+    // 5. 启动后台解密上行流 → 喂给 body_tx；Drop 守卫确保任意退出或取消路径都终止该任务。
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
     let (body_tx, body_rx) = mpsc::channel::<Bytes>(128);
-    let pump_up = tokio::spawn(async move {
+    let _pump_up = AbortOnDrop(tokio::spawn(async move {
         for c in initial_chunks {
             if !c.is_empty() && body_tx.send(Bytes::from(c)).await.is_err() {
                 return;
@@ -362,14 +368,13 @@ pub(crate) async fn serve_bidi(
                 break;
             }
         }
-    });
+    }));
 
     // 6. 调用上层钩子（如向 Cursor 官方 api2 / api5 发起双向流），把响应头与流式分片加密发回。
     let upstream_res = hook(channel, model, req_hdr.path, req_hdr.headers, body_rx).await;
     let mut upstream = match upstream_res {
         Ok(u) => u,
         Err(err_msg) => {
-            pump_up.abort();
             refuse_bidi(
                 &identity,
                 &sender_pk,
@@ -395,7 +400,6 @@ pub(crate) async fn serve_bidi(
         match e2e::start_bidi_down(&identity, &sender_pk, &binding, &resp_hdr) {
             Ok(pair) => pair,
             Err(_) => {
-                pump_up.abort();
                 return;
             }
         };
@@ -403,7 +407,6 @@ pub(crate) async fn serve_bidi(
         .await
         .is_err()
     {
-        pump_up.abort();
         return;
     }
 
@@ -420,7 +423,6 @@ pub(crate) async fn serve_bidi(
                     .await
                     .is_err()
                 {
-                    pump_up.abort();
                     return;
                 }
             }
@@ -428,7 +430,6 @@ pub(crate) async fn serve_bidi(
                 if let Ok(err_rec) = down_sealer.seal_error("STREAM_ERROR", &err_msg) {
                     let _ = send_sealed_stream(&outbound, stream_id, err_rec, true).await;
                 }
-                pump_up.abort();
                 return;
             }
         }
@@ -437,7 +438,6 @@ pub(crate) async fn serve_bidi(
     if let Ok(eof_rec) = down_sealer.seal_eof() {
         let _ = send_sealed_stream(&outbound, stream_id, eof_rec, true).await;
     }
-    pump_up.abort();
 }
 
 const WIRE_CHUNK: u8 = 0x01;

@@ -1872,7 +1872,8 @@ pub(crate) fn should_resync_local_loomy(
     let loc = local_userid.map(str::trim).filter(|s| !s.is_empty());
     match (cur, loc) {
         (Some(c), Some(l)) => c.eq_ignore_ascii_case(l),
-        _ => provider_name.starts_with(LOCAL_PROVIDER_NAME),
+        (Some(_), None) => false,
+        (None, Some(_)) | (None, None) => provider_name.starts_with(LOCAL_PROVIDER_NAME),
     }
 }
 
@@ -2058,6 +2059,32 @@ pub async fn keepalive_loomy_with_models(
         return (
             super::PoolKeepaliveOutcome::Skipped(format!(
                 "Loomy「{}」保活接口返回 HTTP {status}",
+                provider.name
+            )),
+            None,
+        );
+    }
+
+    let content_type = resp_headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let trimmed_body = body
+        .trim_start()
+        .trim_start_matches('\u{feff}')
+        .trim_start();
+    let head_lower: String = trimmed_body
+        .chars()
+        .take(32)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if content_type.to_ascii_lowercase().contains("text/html")
+        || head_lower.starts_with("<!doctype")
+        || head_lower.starts_with("<html")
+    {
+        return (
+            super::PoolKeepaliveOutcome::Skipped(format!(
+                "Loomy「{}」保活接口返回异常 HTML 页面（HTTP {status}）",
                 provider.name
             )),
             None,

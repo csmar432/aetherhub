@@ -21,8 +21,8 @@ use crate::daily_tasks::{
 };
 use crate::outbound;
 use crate::provider::{
-    amazon_quick, catpaw, codearts, doubao, kimicode, loomy, quwork, raccoon, trae, workbuddy,
-    PoolKeepaliveOutcome,
+    amazon_quick, catpaw, codearts, doubao, iflow, kimicode, loomy, quwork, qwen_code, raccoon,
+    trae, workbuddy, PoolKeepaliveOutcome,
 };
 use crate::service::GatewayService;
 use aetherhub_core::{now_iso, Result};
@@ -392,6 +392,36 @@ pub const CHANNEL_SPECS: &[ChannelKeepaliveSpec] = &[
         supports_local_resync: true,
         recommended_hint:
             "Passport 账户信息轻量心跳并持久化 Set-Cookie；热同步仅作用于本机桌面端，绝不覆盖扫码号",
+    },
+    ChannelKeepaliveSpec {
+        platform: "qwen-code",
+        label: "通义 Qwen Code",
+        group: "pools",
+        strategy: KeepaliveStrategy::JwtRefresh,
+        default_margin_secs: Some(600),
+        min_margin_secs: Some(180),
+        max_margin_secs: Some(1800),
+        default_cadence_secs: None,
+        min_cadence_secs: None,
+        max_cadence_secs: None,
+        supports_local_resync: true,
+        recommended_hint:
+            "OAuth2 设备码临期自动续期并原子写回；掉线可热同步 ~/.qwen/oauth_creds.json",
+    },
+    ChannelKeepaliveSpec {
+        platform: "iflow",
+        label: "心流 iFlow",
+        group: "pools",
+        strategy: KeepaliveStrategy::SessionHeartbeat,
+        default_margin_secs: None,
+        min_margin_secs: None,
+        max_margin_secs: None,
+        default_cadence_secs: Some(25 * 60),
+        min_cadence_secs: Some(10 * 60),
+        max_cadence_secs: Some(120 * 60),
+        supports_local_resync: true,
+        recommended_hint:
+            "BXAuth 会话定时换取/续期 API Key 并探测可用性；支持热同步 ~/.iflow 本地凭证",
     },
 ];
 
@@ -1870,7 +1900,11 @@ impl GatewayService {
             let is_heartbeat_channel = is_codearts_pure_sts
                 || matches!(
                     p.api_format,
-                    ApiFormat::Doubao | ApiFormat::Loomy | ApiFormat::Catpaw | ApiFormat::Quwork
+                    ApiFormat::Doubao
+                        | ApiFormat::Loomy
+                        | ApiFormat::Catpaw
+                        | ApiFormat::Quwork
+                        | ApiFormat::Iflow
                 );
             if is_heartbeat_channel && !manual_force && !self.cadence_due(&cadence_key, cadence) {
                 report.skipped += 1;
@@ -1973,6 +2007,20 @@ impl GatewayService {
                 }
                 ApiFormat::Quwork => {
                     quwork::keepalive_quwork(&self.db, self.secrets.as_ref(), p, auto_resync).await
+                }
+                ApiFormat::QwenCode => {
+                    qwen_code::keepalive_qwen_code(
+                        &self.db,
+                        self.secrets.as_ref(),
+                        p,
+                        margin,
+                        auto_resync,
+                    )
+                    .await
+                }
+                ApiFormat::Iflow => {
+                    iflow::keepalive_iflow(&self.db, self.secrets.as_ref(), p, margin, auto_resync)
+                        .await
                 }
                 _ => PoolKeepaliveOutcome::NotDue,
             };
@@ -2342,8 +2390,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_17_channels_registered_and_workbuddy_margin_hard_clamped() {
-        assert_eq!(CHANNEL_SPECS.len(), 17);
+    fn all_19_channels_registered_and_workbuddy_margin_hard_clamped() {
+        assert_eq!(CHANNEL_SPECS.len(), 19);
+        assert!(channel_spec("qwen-code").is_some());
+        assert!(channel_spec("iflow").is_some());
         let db = Db::open_in_memory().unwrap();
         let mut cfg = KeepaliveConfig::load(&db);
         cfg.channels.insert(
@@ -2422,6 +2472,12 @@ mod tests {
 
         let kimicode = channel_spec("kimicode").unwrap();
         assert!(cfg.resolve_channel(kimicode).daily_enabled);
+
+        let qwen_code = channel_spec("qwen-code").unwrap();
+        assert!(cfg.resolve_channel(qwen_code).daily_enabled);
+
+        let iflow = channel_spec("iflow").unwrap();
+        assert!(cfg.resolve_channel(iflow).daily_enabled);
 
         let catpaw = channel_spec("catpaw").unwrap();
         assert!(!cfg.resolve_channel(catpaw).daily_enabled);

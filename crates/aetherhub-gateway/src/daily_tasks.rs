@@ -10,7 +10,9 @@
 //!    WorkBuddy 签到前严格校验令牌过期，过期直接返回 `auth_expired` 且绝不触发刷新，严守 60–180s 防吊销策略。
 
 use crate::outbound;
-use crate::provider::{codearts, doubao, kimicode, loomy, quwork, raccoon, trae, workbuddy};
+use crate::provider::{
+    codearts, doubao, iflow, kimicode, loomy, quwork, qwen_code, raccoon, trae, workbuddy,
+};
 use crate::service::GatewayService;
 use aetherhub_core::{now_iso, Result};
 use aetherhub_store::key_providers::KeyProvider;
@@ -360,6 +362,22 @@ const KIMICODE_ACTIONS: &[DailyActionSpec] = &[DailyActionSpec {
     default_enabled: true,
 }];
 
+const QWEN_CODE_ACTIONS: &[DailyActionSpec] = &[DailyActionSpec {
+    id: "credits_sync",
+    kind: DailyTaskKind::QuotaSync,
+    label: "Qwen Code 额度同步",
+    hint: "只读同步通义 Qwen Code OAuth 账号可用状态与额度摘要",
+    default_enabled: true,
+}];
+
+const IFLOW_ACTIONS: &[DailyActionSpec] = &[DailyActionSpec {
+    id: "credits_sync",
+    kind: DailyTaskKind::QuotaSync,
+    label: "心流 iFlow 额度同步",
+    hint: "只读同步心流 iFlow 账号 API Key 与额度状态摘要",
+    default_enabled: true,
+}];
+
 const SUBSCRIPTION_QUOTA_ACTIONS: &[DailyActionSpec] = &[DailyActionSpec {
     id: "quota_sync",
     kind: DailyTaskKind::QuotaSync,
@@ -379,6 +397,8 @@ pub fn daily_actions_for_platform(platform: &str) -> &'static [DailyActionSpec] 
         "doubao" => DOUBAO_ACTIONS,
         "codearts" => CODEARTS_ACTIONS,
         "kimicode" => KIMICODE_ACTIONS,
+        "qwen-code" => QWEN_CODE_ACTIONS,
+        "iflow" => IFLOW_ACTIONS,
         "qoder" => QODER_ACTIONS,
         "zcode" => ZCODE_ACTIONS,
         "cursor" | "chatgpt" | "antigravity" | "claude" | "kiro" => SUBSCRIPTION_QUOTA_ACTIONS,
@@ -818,7 +838,7 @@ pub async fn sweep_channel_daily_tasks(
 
     match ctx.platform {
         "workbuddy" | "loomy" | "raccoon" | "quwork" | "trae" | "doubao" | "codearts"
-        | "kimicode" => {
+        | "kimicode" | "qwen-code" | "iflow" => {
             let accounts: Vec<&KeyProvider> = all_providers
                 .iter()
                 .filter(|p| p.api_format.builtin_pool_id() == Some(ctx.platform))
@@ -1665,6 +1685,10 @@ async fn execute_pool_daily_action(
         ("kimicode", _) => {
             execute_kimicode_action(db, secrets, provider, &raw_key, action_id).await
         }
+        ("qwen-code", _) => {
+            execute_qwen_code_action(db, secrets, provider, &raw_key, action_id).await
+        }
+        ("iflow", _) => execute_iflow_action(db, secrets, provider, &raw_key, action_id).await,
         _ => ActionExecutionOutcome::skipped("未注册的每日任务动作"),
     }
 }
@@ -1694,6 +1718,62 @@ async fn execute_kimicode_action(
             }
         }
         _ => ActionExecutionOutcome::skipped("未知 Kimi Code 每日动作"),
+    }
+}
+
+async fn execute_qwen_code_action(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    provider: &KeyProvider,
+    raw_key: &str,
+    action_id: &str,
+) -> ActionExecutionOutcome {
+    match action_id {
+        "credits_sync" | "quota_sync" => {
+            match qwen_code::fetch_usage_summary(db, secrets, provider, raw_key).await {
+                Ok(summary) => ActionExecutionOutcome::done(
+                    format!("Qwen Code 额度已同步（{summary}）"),
+                    None,
+                    Some(summary),
+                ),
+                Err(err) => {
+                    if err.code == aetherhub_core::ErrorCode::Unauthorized {
+                        ActionExecutionOutcome::auth_expired(err.message)
+                    } else {
+                        ActionExecutionOutcome::error(err.message)
+                    }
+                }
+            }
+        }
+        _ => ActionExecutionOutcome::skipped("未知 Qwen Code 每日动作"),
+    }
+}
+
+async fn execute_iflow_action(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    provider: &KeyProvider,
+    raw_key: &str,
+    action_id: &str,
+) -> ActionExecutionOutcome {
+    match action_id {
+        "credits_sync" | "quota_sync" => {
+            match iflow::fetch_usage_summary(db, secrets, provider, raw_key).await {
+                Ok(summary) => ActionExecutionOutcome::done(
+                    format!("心流 iFlow 额度已同步（{summary}）"),
+                    None,
+                    Some(summary),
+                ),
+                Err(err) => {
+                    if err.code == aetherhub_core::ErrorCode::Unauthorized {
+                        ActionExecutionOutcome::auth_expired(err.message)
+                    } else {
+                        ActionExecutionOutcome::error(err.message)
+                    }
+                }
+            }
+        }
+        _ => ActionExecutionOutcome::skipped("未知 iFlow 每日动作"),
     }
 }
 
@@ -5944,6 +6024,14 @@ mod tests {
             daily_actions_for_platform("kimicode")[0].kind,
             DailyTaskKind::QuotaSync
         );
+        for pool in ["qwen-code", "iflow"] {
+            assert_eq!(daily_actions_for_platform(pool).len(), 1);
+            assert_eq!(daily_actions_for_platform(pool)[0].id, "credits_sync");
+            assert_eq!(
+                daily_actions_for_platform(pool)[0].kind,
+                DailyTaskKind::QuotaSync
+            );
+        }
         assert_eq!(daily_actions_for_platform("qoder").len(), 2);
         assert_eq!(daily_actions_for_platform("zcode").len(), 1);
         assert_eq!(daily_actions_for_platform("zcode")[0].id, "credits_sync");

@@ -749,6 +749,9 @@ async fn resolve_credentials_inner(
         } else {
             UpstreamKind::Upstream
         };
+        if kind == UpstreamKind::Auth {
+            invalidate_cached_token(&cache_key);
+        }
         return Err(UpstreamError::new(
             kind,
             if kind == UpstreamKind::Auth { 401 } else { 502 },
@@ -887,7 +890,8 @@ fn can_resync_local_raccoon(
         .or_else(|| jwt_claim_identity(&local.access_token));
     match (cur_id, loc_id) {
         (Some(cur_sub), Some(loc_sub)) => cur_sub.eq_ignore_ascii_case(&loc_sub),
-        _ => provider.name.starts_with(LOCAL_PROVIDER_NAME),
+        (Some(_), None) => false,
+        (None, Some(_)) | (None, None) => provider.name.starts_with(LOCAL_PROVIDER_NAME),
     }
 }
 
@@ -1890,23 +1894,40 @@ fn local_auth_candidates() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(home) = user_home_dir() {
         // 优先 `~/.box-agent/config/auth.json`
-        paths.push(home.join(".box-agent/config/auth.json"));
+        paths.push(home.join(".box-agent").join("config").join("auth.json"));
 
         #[cfg(target_os = "macos")]
         {
             paths.push(
-                home.join("Library/Application Support/office-raccoon/agent/config/auth.json"),
+                home.join("Library")
+                    .join("Application Support")
+                    .join("office-raccoon")
+                    .join("agent")
+                    .join("config")
+                    .join("auth.json"),
             );
         }
         #[cfg(target_os = "linux")]
         {
-            paths.push(home.join(".config/office-raccoon/agent/config/auth.json"));
+            paths.push(
+                home.join(".config")
+                    .join("office-raccoon")
+                    .join("agent")
+                    .join("config")
+                    .join("auth.json"),
+            );
         }
     }
     #[cfg(target_os = "windows")]
     {
         if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
-            paths.push(appdata.join(r"office-raccoon\agent\config\auth.json"));
+            paths.push(
+                appdata
+                    .join("office-raccoon")
+                    .join("agent")
+                    .join("config")
+                    .join("auth.json"),
+            );
         }
     }
     paths

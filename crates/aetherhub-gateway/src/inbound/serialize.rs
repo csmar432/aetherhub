@@ -1,10 +1,10 @@
 //! 统一表示 → 客户端要的方言。
 //!
-//! 三种方言的流式协议差异很大：OpenAI Chat 是一串 delta chunk，Anthropic 是 content_block
+//! 四种方言的流式协议差异很大：OpenAI Chat 是一串 delta chunk，Anthropic 是 content_block
 //! 的开合，Responses 是带序号的 output item 开合（比 Anthropic 还严格：每个 item 必须先
-//! `added` 再 `done`，孤立的 delta 会被客户端直接丢弃）。共同点只有「文本增量、思考增量、
-//! 工具调用、结束」四件事。这里每个动作返回一组 [`SseFrame`]，不碰 socket，server 层负责
-//! 写出去。
+//! `added` 再 `done`，孤立的 delta 会被客户端直接丢弃），Gemini 是一串 `GenerateContentResponse`
+//! 候选帧（无开场帧、无 `[DONE]`）。共同点只有「文本增量、思考增量、工具调用、结束」四件事。
+//! 这里每个动作返回一组 [`SseFrame`]，不碰 socket，server 层负责写出去。
 
 use super::{random_id, Dialect, SseFrame};
 use crate::normalized::{
@@ -56,6 +56,87 @@ fn responses_usage(u: &Usage) -> Value {
         "input_tokens_details": { "cached_tokens": u.cache_read_tokens },
         "output_tokens_details": { "reasoning_tokens": u.reasoning_tokens },
     })
+}
+
+fn gemini_usage(u: &Usage) -> Value {
+    let prompt = u.total_input();
+    let candidates = u.output_tokens.saturating_sub(u.reasoning_tokens);
+    let mut v = json!({
+        "promptTokenCount": prompt,
+        "candidatesTokenCount": candidates,
+        "totalTokenCount": prompt.saturating_add(candidates.saturating_add(u.reasoning_tokens)),
+        "cachedContentTokenCount": u.cache_read_tokens,
+    });
+    if u.reasoning_tokens > 0 {
+        v["thoughtsTokenCount"] = json!(u.reasoning_tokens);
+    }
+    v
+}
+
+fn gemini_finish_reason(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Length => "MAX_TOKENS",
+        FinishReason::ContentFilter => "SAFETY",
+        _ => "STOP",
+    }
+}
+
+fn gemini_error_status(status: u16) -> &'static str {
+    match status {
+        400 | 413 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        408 | 504 => "DEADLINE_EXCEEDED",
+        409 => "ABORTED",
+        429 => "RESOURCE_EXHAUSTED",
+        499 => "CANCELLED",
+        501 => "UNIMPLEMENTED",
+        503 => "UNAVAILABLE",
+        500..=599 => "INTERNAL",
+        _ => "INVALID_ARGUMENT",
+    }
+}
+
+fn gemini_error_body(status: u16, message: &str) -> Value {
+    json!({
+        "error": {
+            "code": status,
+            "message": message,
+            "status": gemini_error_status(status),
+        }
+    })
+}
+
+fn gemini_function_args(arguments: &str) -> Value {
+    if arguments.trim().is_empty() {
+        return json!({});
+    }
+    match tool_input_value(arguments) {
+        v @ Value::Object(_) => v,
+        Value::Null => json!({}),
+        Value::String(s) => match serde_json::from_str::<Value>(&s) {
+            Ok(inner @ Value::Object(_)) => inner,
+            _ => json!({ "_raw": Value::String(s) }),
+        },
+        other => json!({ "_raw": other }),
+    }
+}
+
+fn gemini_part_frame(model: &str, part: Value) -> SseFrame {
+    SseFrame::data(
+        json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [part],
+                },
+                "index": 0,
+            }],
+            "modelVersion": model,
+        })
+        .to_string(),
+    )
 }
 
 fn anthropic_stop_reason(reason: FinishReason, tool_calls: &[ToolCall]) -> &'static str {
@@ -251,6 +332,7 @@ pub struct Serializer {
     /// 上游如果给了签名，关上思考块时用它，不再拿正文哈希占位。
     upstream_thinking_signature: Option<String>,
     sent_text: String,
+    sent_thinking: String,
     /// 客户端声明过的工具（名字 → 语法 / 命名空间元数据）。不在这里的调用不能回给它——
     /// 它既执行不了，也没法带回结果。
     client_tools: HashMap<String, DeclaredTool>,
@@ -292,6 +374,7 @@ impl Serializer {
             thinking_buf: String::new(),
             upstream_thinking_signature: None,
             sent_text: String::new(),
+            sent_thinking: String::new(),
             client_tools: client_tools
                 .iter()
                 .map(|t| {
@@ -442,6 +525,7 @@ impl Serializer {
                     ),
                 ]
             }
+            Dialect::GeminiGenerateContent => Vec::new(),
         }
     }
 
@@ -763,6 +847,9 @@ impl Serializer {
                              "content_index": 0, "delta": delta }),
                 ));
             }
+            Dialect::GeminiGenerateContent => {
+                out.push(gemini_part_frame(&self.model, json!({ "text": delta })));
+            }
         }
         out
     }
@@ -805,6 +892,7 @@ impl Serializer {
             return Vec::new();
         }
         let mut out = self.open();
+        self.sent_thinking.push_str(delta);
         match self.dialect {
             Dialect::AnthropicMessages => {
                 self.close_text(&mut out);
@@ -838,6 +926,12 @@ impl Serializer {
                              "summary_index": 0, "delta": delta }),
                 ));
             }
+            Dialect::GeminiGenerateContent => {
+                out.push(gemini_part_frame(
+                    &self.model,
+                    json!({ "text": delta, "thought": true }),
+                ));
+            }
         }
         out
     }
@@ -845,6 +939,14 @@ impl Serializer {
     /// 结束流。`completion.text` 是完整正文，这里只补发还没流出去的差额。
     pub fn finish(&mut self, c: &Completion) -> Vec<SseFrame> {
         let mut out = self.open();
+        let missing_thinking = c
+            .thinking
+            .strip_prefix(self.sent_thinking.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !missing_thinking.is_empty() && self.sent_text.is_empty() {
+            out.extend(self.thinking(&missing_thinking));
+        }
         // 收尾正文和已经流出去的对不上（上游收尾时改写了正文）就不补：整段再发一遍，
         // 客户端会看到两份。以流出去的为准。
         let missing = c
@@ -943,6 +1045,37 @@ impl Serializer {
                              "response": response }),
                 ));
             }
+            Dialect::GeminiGenerateContent => {
+                let mut candidate = json!({
+                    "finishReason": gemini_finish_reason(c.finish_reason),
+                    "index": 0,
+                });
+                if !visible_owned.is_empty() {
+                    let parts: Vec<Value> = visible_owned
+                        .iter()
+                        .map(|call| {
+                            json!({
+                                "functionCall": {
+                                    "name": call.name,
+                                    "args": gemini_function_args(&call.arguments),
+                                }
+                            })
+                        })
+                        .collect();
+                    candidate["content"] = json!({
+                        "role": "model",
+                        "parts": parts,
+                    });
+                }
+                out.push(SseFrame::data(
+                    json!({
+                        "candidates": [candidate],
+                        "usageMetadata": gemini_usage(&c.usage),
+                        "modelVersion": c.routed_model.as_deref().unwrap_or(&self.model),
+                    })
+                    .to_string(),
+                ));
+            }
         }
         out
     }
@@ -998,6 +1131,11 @@ impl Serializer {
                              "response": { "id": self.response_id, "object": "response",
                                            "status": "failed",
                                            "error": openai_error_body(status, message) } }),
+                ));
+            }
+            Dialect::GeminiGenerateContent => {
+                out.push(SseFrame::data(
+                    gemini_error_body(status, message).to_string(),
                 ));
             }
         }
@@ -1075,6 +1213,35 @@ impl Serializer {
                 })
             }
             Dialect::OpenAiResponses => self.completed_response(c),
+            Dialect::GeminiGenerateContent => {
+                let mut parts: Vec<Value> = Vec::new();
+                if !c.thinking.is_empty() {
+                    parts.push(json!({ "text": c.thinking, "thought": true }));
+                }
+                if !c.text.is_empty() {
+                    parts.push(json!({ "text": c.text }));
+                }
+                for call in &visible_owned {
+                    parts.push(json!({
+                        "functionCall": {
+                            "name": call.name,
+                            "args": gemini_function_args(&call.arguments),
+                        }
+                    }));
+                }
+                json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": parts,
+                        },
+                        "finishReason": gemini_finish_reason(c.finish_reason),
+                        "index": 0,
+                    }],
+                    "usageMetadata": gemini_usage(&c.usage),
+                    "modelVersion": c.routed_model.as_deref().unwrap_or(&self.model),
+                })
+            }
         }
     }
 }
@@ -1090,6 +1257,7 @@ pub fn protocol_error(dialect: Dialect, status: u16, message: &str) -> Value {
         Dialect::OpenAiChat | Dialect::OpenAiResponses => {
             json!({ "error": openai_error_body(status, message) })
         }
+        Dialect::GeminiGenerateContent => gemini_error_body(status, message),
     }
 }
 
@@ -2055,5 +2223,218 @@ mod tests {
             .find(|v| v["delta"]["type"] == "signature_delta")
             .unwrap();
         assert_eq!(sig["delta"]["signature"], "EqQBCkYIBxgCKkDreal");
+    }
+
+    #[test]
+    fn gemini_stream_emits_thoughts_text_tool_calls_usage_without_open_or_done() {
+        let mut s = Serializer::new(
+            Dialect::GeminiGenerateContent,
+            "gemini-2.5-pro",
+            &tools(&["read"]),
+        );
+        assert!(s.open().is_empty(), "Gemini 流没有开场帧");
+        assert!(s.opened());
+
+        let mut all = s.thinking("plan");
+        all.extend(s.text("Hel"));
+        all.extend(s.text("lo"));
+        let c = Completion {
+            thinking: "plan".into(),
+            routed_model: Some("gemini-2.5-pro-exp".into()),
+            ..completion(
+                "Hello",
+                vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        arguments: r#"{"path":"a.rs"}"#.into(),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "undeclared".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+                FinishReason::ToolCalls,
+            )
+        };
+        all.extend(s.finish(&c));
+
+        assert!(all.iter().all(|f| f.event.is_none()));
+        assert!(all.iter().all(|f| f.data != "[DONE]"), "Gemini 不发 [DONE]");
+        assert_eq!(all.len(), 4);
+
+        let f0 = parse(&all[0]);
+        assert_eq!(f0["candidates"][0]["content"]["role"], "model");
+        assert_eq!(f0["candidates"][0]["content"]["parts"][0]["text"], "plan");
+        assert_eq!(f0["candidates"][0]["content"]["parts"][0]["thought"], true);
+        assert_eq!(f0["modelVersion"], "gemini-2.5-pro");
+
+        let f1 = parse(&all[1]);
+        assert_eq!(f1["candidates"][0]["content"]["parts"][0]["text"], "Hel");
+        assert!(f1["candidates"][0]["content"]["parts"][0]
+            .get("thought")
+            .is_none());
+
+        let f3 = parse(&all[3]);
+        assert_eq!(f3["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(f3["modelVersion"], "gemini-2.5-pro-exp");
+        assert_eq!(
+            f3["candidates"][0]["content"]["parts"],
+            json!([{ "functionCall": { "name": "read", "args": { "path": "a.rs" } } }])
+        );
+        assert_eq!(f3["usageMetadata"]["promptTokenCount"], 10);
+        assert_eq!(f3["usageMetadata"]["candidatesTokenCount"], 5);
+        assert_eq!(f3["usageMetadata"]["totalTokenCount"], 15);
+        assert_eq!(f3["usageMetadata"]["cachedContentTokenCount"], 3);
+    }
+
+    #[test]
+    fn gemini_finish_backfills_unstreamed_thinking_and_handles_max_tokens_and_safe_args() {
+        let mut s = Serializer::new(
+            Dialect::GeminiGenerateContent,
+            "gemini-2.5-flash",
+            &tools(&["a", "b", "c"]),
+        );
+        let c = Completion {
+            thinking: "thought before text".into(),
+            ..completion(
+                "answer",
+                vec![
+                    ToolCall {
+                        id: "1".into(),
+                        name: "a".into(),
+                        arguments: "   ".into(),
+                    },
+                    ToolCall {
+                        id: "2".into(),
+                        name: "b".into(),
+                        arguments: "[1,2]".into(),
+                    },
+                    ToolCall {
+                        id: "3".into(),
+                        name: "c".into(),
+                        arguments: "not json".into(),
+                    },
+                ],
+                FinishReason::Length,
+            )
+        };
+        let all = s.finish(&c);
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            parse(&all[0])["candidates"][0]["content"]["parts"][0],
+            json!({ "text": "thought before text", "thought": true })
+        );
+        assert_eq!(
+            parse(&all[1])["candidates"][0]["content"]["parts"][0],
+            json!({ "text": "answer" })
+        );
+        let last = parse(&all[2]);
+        assert_eq!(last["candidates"][0]["finishReason"], "MAX_TOKENS");
+        let parts = last["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts[0]["functionCall"]["args"], json!({}));
+        assert_eq!(parts[1]["functionCall"]["args"], json!({ "_raw": [1, 2] }));
+        assert_eq!(
+            parts[2]["functionCall"]["args"],
+            json!({ "_raw": "not json" })
+        );
+    }
+
+    #[test]
+    fn gemini_final_json_and_errors_follow_google_schema() {
+        let s = Serializer::new(
+            Dialect::GeminiGenerateContent,
+            "gemini-2.5-pro",
+            &tools(&["lookup"]),
+        );
+        let c = Completion {
+            thinking: "hmm".into(),
+            ..completion(
+                "done",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "lookup".into(),
+                    arguments: r#"{"q":"rust"}"#.into(),
+                }],
+                FinishReason::ContentFilter,
+            )
+        };
+        let body = s.final_json(&c);
+        assert_eq!(body["modelVersion"], "gemini-2.5-pro");
+        assert_eq!(body["candidates"][0]["finishReason"], "SAFETY");
+        assert_eq!(
+            body["candidates"][0]["content"]["parts"],
+            json!([
+                { "text": "hmm", "thought": true },
+                { "text": "done" },
+                { "functionCall": { "name": "lookup", "args": { "q": "rust" } } }
+            ])
+        );
+        assert_eq!(body["usageMetadata"]["totalTokenCount"], 15);
+
+        let err = protocol_error(Dialect::GeminiGenerateContent, 429, "quota hit");
+        assert_eq!(
+            err,
+            json!({
+                "error": {
+                    "code": 429,
+                    "message": "quota hit",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            })
+        );
+        assert_eq!(
+            protocol_error(Dialect::GeminiGenerateContent, 401, "bad key")["error"]["status"],
+            "UNAUTHENTICATED"
+        );
+        assert_eq!(
+            protocol_error(Dialect::GeminiGenerateContent, 503, "down")["error"]["status"],
+            "UNAVAILABLE"
+        );
+
+        let mut stream_err = Serializer::new(Dialect::GeminiGenerateContent, "m", &[]);
+        let frames = stream_err.error("upstream auth failed", 401);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].event.is_none());
+        let parsed = parse(&frames[0]);
+        assert_eq!(parsed["error"]["code"], 502);
+        assert_eq!(parsed["error"]["status"], "INTERNAL");
+    }
+
+    #[test]
+    fn gemini_usage_excludes_thoughts_from_candidates_and_unwraps_double_encoded_args() {
+        let u = Usage {
+            input_tokens: 10,
+            cache_read_tokens: 2,
+            output_tokens: 15,
+            reasoning_tokens: 6,
+            ..Default::default()
+        };
+        let meta = gemini_usage(&u);
+        assert_eq!(meta["promptTokenCount"], 10);
+        assert_eq!(meta["candidatesTokenCount"], 9);
+        assert_eq!(meta["thoughtsTokenCount"], 6);
+        assert_eq!(meta["totalTokenCount"], 25);
+        assert_eq!(meta["cachedContentTokenCount"], 2);
+
+        let u_excl = Usage {
+            input_basis: crate::normalized::InputBasis::ExcludesCache,
+            ..u
+        };
+        let meta_excl = gemini_usage(&u_excl);
+        assert_eq!(meta_excl["promptTokenCount"], 12);
+        assert_eq!(meta_excl["totalTokenCount"], 27);
+
+        assert_eq!(
+            gemini_function_args(r#""{\"path\":\"a.rs\"}""#),
+            json!({ "path": "a.rs" })
+        );
+        assert_eq!(
+            gemini_function_args(r#""plain""#),
+            json!({ "_raw": "plain" })
+        );
     }
 }

@@ -1,4 +1,4 @@
-# AetherHub（灵枢网关）v0.12.2
+# AetherHub（灵枢网关）v0.13.0
 
 > **AetherHub（灵枢网关）** (`https://github.com/csmar432/aetherhub`) is an open-source (MIT), local-first unified single-key AI gateway, 17-channel multi-vendor account pool manager, Clash multi-port proxy risk-grading allocator, headless daemon (`aetherhubd`), and `Noise_X` end-to-end encrypted P2P mesh pool built with Rust and Tauri v2 for macOS, Windows, and Linux/Docker.
 
@@ -8,7 +8,7 @@
 - **Domain**: AI / LLM developer infrastructure, local multi-vendor AI API gateway, multi-account quota relay, coding agent configuration manager.
 - **Lineage**: Evolved from the MIT-licensed open-source project `roviix/nexus`, preserving zero-loss migration from legacy versions.
 
-## Core Capabilities (v0.12.2)
+## Core Capabilities (v0.13.0)
 
 1. **Unified Single-Key Gateway & Model Priority Failover**:
    - Exposes `http://127.0.0.1:8787/v1` supporting OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`), OpenAI Images (`/v1/images/generations`), and Model Discovery (`/v1/models`).
@@ -29,8 +29,8 @@
 
 ## Supported Platforms & Artifacts
 
-- **macOS 10.15+** (Universal Apple Silicon `arm64` + Intel `x86_64`): `AetherHub_0.12.2_macOS_universal.dmg` (if Gatekeeper blocks community ad-hoc build: `xattr -cr /Applications/AetherHub.app`).
-- **Windows 10/11 64-bit**: `AetherHub_0.12.2_Windows_x64-setup.exe`.
+- **macOS 10.15+** (Universal Apple Silicon `arm64` + Intel `x86_64`): `AetherHub_0.13.0_macOS_universal.dmg` (if Gatekeeper blocks community ad-hoc build: `xattr -cr /Applications/AetherHub.app`).
+- **Windows 10/11 64-bit**: `AetherHub_0.13.0_Windows_x64-setup.exe`.
 - **Linux `x86_64` / `aarch64`**: `aetherhubd` binary & Docker Compose (`deploy/docker-compose.server.yml`).
 
 ## Key CLI Commands (`aetherhubd`)

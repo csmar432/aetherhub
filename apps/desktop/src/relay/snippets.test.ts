@@ -2,6 +2,7 @@
  * 配置生成器是用户会**逐字照抄**的东西，这里钉住几条抄错就跑不起来的规则。
  */
 import { describe, expect, it } from "vitest";
+import type { LocalChannel } from "../gateway/channels";
 import {
   CLAUDE_ALIASES,
   claudeSettings,
@@ -12,12 +13,16 @@ import {
   codexToml,
   endpointOf,
   envLines,
+  geminiEnv,
+  geminiSettingsJson,
   grokToml,
   KEY_PLACEHOLDER,
   opencodeJson,
   piModelsJson,
   piSettingsJson,
   protocolBase,
+  qwencodeEnv,
+  qwencodeSettingsJson,
   sdkSnippet,
   shellLabel,
   toolMeta,
@@ -33,10 +38,15 @@ describe("endpointOf", () => {
     expect(endpointOf("http://127.0.0.1:8787/")).toEqual({ root: "http://127.0.0.1:8787", v1: "http://127.0.0.1:8787/v1" });
   });
 
-  it("Anthropic takes the root, OpenAI-style protocols take /v1", () => {
+  it("Anthropic takes the root, OpenAI-style protocols take /v1, Gemini takes /v1beta", () => {
     expect(protocolBase("anthropic", LOCAL)).toBe("http://127.0.0.1:8787");
     expect(protocolBase("openai", LOCAL)).toBe("http://127.0.0.1:8787/v1");
     expect(protocolBase("responses", CLOUD)).toBe("https://relay.example.com/v1");
+    expect(protocolBase("gemini", LOCAL)).toBe("http://127.0.0.1:8787/v1beta");
+    expect(endpointOf("https://relay.example.com/v1beta/")).toEqual({
+      root: "https://relay.example.com",
+      v1: "https://relay.example.com/v1",
+    });
   });
 });
 
@@ -171,6 +181,114 @@ describe("SDK snippets", () => {
 
   it("Cline gets four copyable fields", () => {
     expect(clineFields(LOCAL, "k", "m").map((f) => f.label)).toEqual(["API Provider", "Base URL", "API Key", "Model ID"]);
+  });
+
+  it("strips custom channel prefixes, qwen-code/iflow aliases, and mesh/<peer>/", () => {
+    const customChannel = {
+      id: "team-openai",
+      label: "Team OpenAI",
+      vendor: "openai",
+      platform: "provider",
+      members: [],
+      isDefault: false,
+      unavailableReason: null,
+      ready: true,
+      mediaReady: false,
+      lane: { current: null, candidates: [], missing: [], available: [] },
+      chatModels: [],
+      imageModels: [],
+      videoModels: [],
+      prefixes: ["team-openai/"],
+    } as LocalChannel;
+    expect(clientModelId("team-openai/gpt-5", [customChannel])).toBe("gpt-5");
+    expect(clientModelId("qwen-code/qwen3-coder-plus")).toBe("qwen3-coder-plus");
+    expect(clientModelId("iflow/qwen3-coder")).toBe("qwen3-coder");
+    expect(clientModelId("mesh/mac-studio/gpt-6.2-sol")).toBe("gpt-6.2-sol");
+    expect(clientModelId("mesh/mac-studio/anthropic/claude-3.5-sonnet")).toBe("anthropic/claude-3.5-sonnet");
+  });
+
+  it("generates Gemini v1beta snippets with generateContent and x-goog-api-key across all langs", () => {
+    const c = sdkSnippet("curl", "gemini", LOCAL, "sk_test_123", "gemini-2.5-flash", "macos");
+    expect(c).toContain("http://127.0.0.1:8787/v1beta/models/gemini-2.5-flash:generateContent");
+    expect(c).toContain("x-goog-api-key: sk_test_123");
+    const cWin = sdkSnippet("curl", "gemini", LOCAL, "sk_test_123", "qwen-code/qwen3-coder-plus", "windows");
+    expect(cWin.startsWith("curl.exe ")).toBe(true);
+    expect(cWin).toContain("http://127.0.0.1:8787/v1beta/models/qwen-code/qwen3-coder-plus:generateContent");
+    expect(cWin).toContain('-H "x-goog-api-key: sk_test_123"');
+    const py = sdkSnippet("python", "gemini", CLOUD, "sk_test_123", "gemini-2.5-pro");
+    expect(py).toContain("https://relay.example.com/v1beta/models/gemini-2.5-pro:generateContent");
+    expect(py).toContain('"x-goog-api-key": "sk_test_123"');
+    const jsCode = sdkSnippet("js", "gemini", CLOUD, "sk_test_123", "gemini-2.5-flash");
+    expect(jsCode).toContain("https://relay.example.com/v1beta/models/gemini-2.5-flash:generateContent");
+    expect(jsCode).toContain('"x-goog-api-key": "sk_test_123"');
+  });
+
+  it("falls back to gemini-2.5-flash on whitespace-only model and escapes special chars in Gemini v1beta snippets", () => {
+    for (const lang of ["curl", "python", "js"] as const) {
+      const code = sdkSnippet(lang, "gemini", LOCAL, 'sk_"test$1', "   ", "macos");
+      expect(code).toContain("/v1beta/models/gemini-2.5-flash:generateContent");
+      expect(code).not.toContain("/v1beta/models/:generateContent");
+    }
+    const posix = sdkSnippet("curl", "gemini", LOCAL, 'sk_"test$1', "gemini 2.5?x=1", "macos");
+    expect(posix).toContain("/v1beta/models/gemini%202.5%3Fx=1:generateContent");
+    expect(posix).toContain('-H "x-goog-api-key: sk_\\"test\\$1"');
+    const pyEsc = sdkSnippet("python", "gemini", CLOUD, 'sk_"test\\1', 'm"1');
+    expect(pyEsc).toContain('"x-goog-api-key": "sk_\\"test\\\\1"');
+    expect(pyEsc).toContain("/v1beta/models/m%221:generateContent");
+    const jsEsc = sdkSnippet("js", "gemini", CLOUD, 'sk_"test\\1', "m#tag");
+    expect(jsEsc).toContain('"x-goog-api-key": "sk_\\"test\\\\1"');
+    expect(jsEsc).toContain("/v1beta/models/m%23tag:generateContent");
+  });
+
+  it("generates Gemini CLI and Qwen Code settings, .env, and envLines", () => {
+    expect(toolMeta("gemini").configRel).toBe(".gemini/settings.json");
+    expect(toolMeta("qwencode").configRel).toBe(".qwen/settings.json");
+    expect(JSON.parse(geminiSettingsJson())).toEqual({
+      security: { auth: { selectedType: "gemini-api-key" } },
+    });
+    expect(geminiEnv(LOCAL, "sk_test_123", "antigravity/gemini-2.5-pro")).toBe(
+      "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8787/client/gemini\nGEMINI_API_KEY=sk_test_123\nGEMINI_MODEL=gemini-2.5-pro",
+    );
+    expect(JSON.parse(qwencodeSettingsJson(LOCAL, "qwen-code/qwen3-coder-plus"))).toEqual({
+      security: { auth: { selectedType: "openai" } },
+      model: { name: "qwen3-coder-plus" },
+      modelProviders: {
+        openai: [
+          {
+            id: "qwen3-coder-plus",
+            name: "qwen3-coder-plus",
+            baseUrl: "http://127.0.0.1:8787/client/qwencode/v1",
+            envKey: "OPENAI_API_KEY",
+          },
+        ],
+      },
+    });
+    expect(JSON.parse(qwencodeSettingsJson(clientEndpoint(LOCAL, "qwencode"), "qwen3-coder-plus"))).toEqual(
+      JSON.parse(qwencodeSettingsJson(LOCAL, "qwen-code/qwen3-coder-plus")),
+    );
+    expect(qwencodeEnv(LOCAL, "sk_test_123", "qwen-code/qwen3-coder-plus")).toBe(
+      "OPENAI_BASE_URL=http://127.0.0.1:8787/client/qwencode/v1\nOPENAI_API_KEY=sk_test_123\nOPENAI_MODEL=qwen3-coder-plus",
+    );
+    expect(envLines("gemini", LOCAL, "sk_test_123", "gemini-2.5-flash", "macos")).toEqual([
+      "export GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:8787/client/gemini'",
+      "export GEMINI_API_KEY='sk_test_123'",
+      "export GEMINI_MODEL='gemini-2.5-flash'",
+    ]);
+    expect(envLines("gemini", LOCAL, "sk_test_123", "gemini-2.5-flash", "windows")).toEqual([
+      '$env:GOOGLE_GEMINI_BASE_URL = "http://127.0.0.1:8787/client/gemini"',
+      '$env:GEMINI_API_KEY = "sk_test_123"',
+      '$env:GEMINI_MODEL = "gemini-2.5-flash"',
+    ]);
+    expect(envLines("qwencode", LOCAL, "sk_test_123", "qwen3-coder-plus", "macos")).toEqual([
+      "export OPENAI_BASE_URL='http://127.0.0.1:8787/client/qwencode/v1'",
+      "export OPENAI_API_KEY='sk_test_123'",
+      "export OPENAI_MODEL='qwen3-coder-plus'",
+    ]);
+    expect(envLines("qwencode", LOCAL, "sk_test_123", "qwen3-coder-plus", "windows")).toEqual([
+      '$env:OPENAI_BASE_URL = "http://127.0.0.1:8787/client/qwencode/v1"',
+      '$env:OPENAI_API_KEY = "sk_test_123"',
+      '$env:OPENAI_MODEL = "qwen3-coder-plus"',
+    ]);
   });
 });
 

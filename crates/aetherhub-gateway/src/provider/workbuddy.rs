@@ -670,6 +670,7 @@ pub fn classify_workbuddy_error(name: &str, status: u16, body: &str) -> Option<U
             }
         } else {
             let mut saw_sse_line = false;
+            let mut saw_clean_completion = false;
             for line in trimmed.lines() {
                 let lt = line.trim();
                 if lt.starts_with("data:") || lt.starts_with("event:") || lt.starts_with(':') {
@@ -681,16 +682,19 @@ pub fn classify_workbuddy_error(name: &str, status: u16, body: &str) -> Option<U
                 let candidate = rest.trim();
                 if candidate.starts_with('{') {
                     if let Ok(v) = serde_json::from_str::<Value>(candidate) {
-                        if is_clean_completion_obj(&v) {
-                            return None;
+                        if let Some(code) = extract_json_code(&v) {
+                            if code != "0" {
+                                parsed_json = Some(v);
+                                break;
+                            }
                         }
-                        if parsed_json.is_none() && extract_json_code(&v).is_some() {
-                            parsed_json = Some(v);
+                        if is_clean_completion_obj(&v) {
+                            saw_clean_completion = true;
                         }
                     }
                 }
             }
-            if saw_sse_line && parsed_json.is_none() {
+            if parsed_json.is_none() && (saw_clean_completion || saw_sse_line) {
                 return None;
             }
         }
@@ -4408,5 +4412,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.as_deref(), Some(rotated_raw.as_str()));
+    }
+
+    #[test]
+    fn classify_workbuddy_error_catches_12153_after_empty_or_zero_code_sse_chunk() {
+        let sse_after_empty = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[]}\n\ndata: {\"code\":12153,\"msg\":\"session expired\"}\n\n";
+        let err1 = classify_workbuddy_error("wb-1", 200, sse_after_empty)
+            .expect("must catch 12153 after empty choices chunk");
+        assert_eq!(err1.kind, UpstreamKind::Auth);
+        assert_eq!(err1.status, 401);
+
+        let sse_after_zero =
+            "event: message\ndata: {\"code\":0,\"msg\":\"ok\"}\n\ndata: {\"code\":12153,\"msg\":\"session expired\"}\n\n";
+        let err2 = classify_workbuddy_error("wb-1", 200, sse_after_zero)
+            .expect("must catch 12153 after code:0 chunk");
+        assert_eq!(err2.kind, UpstreamKind::Auth);
+        assert_eq!(err2.status, 401);
+
+        let normal_sse =
+            "data: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"错误码 12153\"}}]}\n\ndata: [DONE]\n\n";
+        assert!(classify_workbuddy_error("wb-1", 200, normal_sse).is_none());
     }
 }

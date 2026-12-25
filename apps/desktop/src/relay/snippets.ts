@@ -4,13 +4,13 @@
  * 对客户端来说网关只是一个地址和一个访问口令，配置文件的写法与接任何 OpenAI / Anthropic
  * 兼容服务一模一样。
  */
-import { splitModelId } from "../gateway/channels";
+import { splitModelId, type LocalChannel } from "../gateway/channels";
 import type { ClientRoute } from "../ipc/types";
 import type { ClientId } from "../shell/nav";
 import { homePath, PLATFORM, type Platform } from "../ui/platform";
 
-export type Tool = "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "cline" | "sdk";
-export type Protocol = "openai" | "anthropic" | "responses";
+export type Tool = "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "gemini" | "qwencode" | "cline" | "sdk";
+export type Protocol = "openai" | "anthropic" | "responses" | "gemini";
 export type Lang = "curl" | "python" | "js";
 
 export interface ToolMeta {
@@ -93,6 +93,24 @@ export const TOOLS: ToolMeta[] = [
     where: "",
   },
   {
+    id: "gemini",
+    label: "Gemini CLI",
+    sub: "Gemini v1beta",
+    glyph: "✦",
+    protocol: "gemini",
+    configRel: ".gemini/settings.json",
+    where: "",
+  },
+  {
+    id: "qwencode",
+    label: "Qwen Code",
+    sub: "OpenAI 兼容",
+    glyph: "Q",
+    protocol: "openai",
+    configRel: ".qwen/settings.json",
+    where: "",
+  },
+  {
     id: "cline",
     label: "Cline / 其他兼容客户端",
     sub: "OpenAI 兼容",
@@ -124,21 +142,25 @@ export interface Endpoint {
   v1: string;
 }
 
-/** 去掉尾部斜杠和多余的 `/v1`，再拼出 root / v1 两个地址。 */
+/** 去掉尾部斜杠和多余的 `/v1` 或 `/v1beta`，再拼出 root / v1 两个地址。 */
 export function endpointOf(baseUrl: string): Endpoint {
-  const root = baseUrl.trim().replace(/\/+$/, "").replace(/\/v1$/, "");
+  const root = baseUrl.trim().replace(/\/+$/, "").replace(/\/v1beta$/, "").replace(/\/v1$/, "");
   return { root, v1: `${root}/v1` };
 }
 
-export const PROTOCOL_INFO: Record<Protocol, { label: string; path: string; base: "v1" | "root" }> = {
+export const PROTOCOL_INFO: Record<Protocol, { label: string; path: string; base: "v1" | "root" | "v1beta" }> = {
   openai: { label: "OpenAI Chat", path: "/v1/chat/completions", base: "v1" },
   anthropic: { label: "Anthropic", path: "/v1/messages", base: "root" },
   responses: { label: "Responses", path: "/v1/responses", base: "v1" },
+  gemini: { label: "Google Gemini v1beta", path: "/v1beta/models/{model}:generateContent", base: "v1beta" },
 };
 
 /** 某种协议要填的 Base URL。 */
 export function protocolBase(p: Protocol, ep: Endpoint): string {
-  return PROTOCOL_INFO[p].base === "root" ? ep.root : ep.v1;
+  const base = PROTOCOL_INFO[p].base;
+  if (base === "root") return ep.root;
+  if (base === "v1beta") return `${ep.root}/v1beta`;
+  return ep.v1;
 }
 
 /**
@@ -146,9 +168,18 @@ export function protocolBase(p: Protocol, ep: Endpoint): string {
  * （`/client/codex`），那里裸名就走这个客户端路由所在的通道；而 Codex 这类客户端要认得模型名
  * 才开得了对应能力，`chatgpt/gpt-5.4` 它不认。与 Rust `commands::connect::written_model` 同一条规则。
  */
-export function clientModelId(id: string): string {
-  const s = splitModelId(id.trim());
-  return s.channel ? s.name : id.trim();
+export function clientModelId(id: string, channels?: LocalChannel[]): string {
+  const m = id.trim();
+  const s = splitModelId(m, channels);
+  if (s.channel === "mesh") {
+    const slash = s.name.indexOf("/");
+    if (slash > 0) {
+      const inner = s.name.slice(slash + 1).trim();
+      if (inner) return inner;
+    }
+    return s.name.trim();
+  }
+  return s.channel ? s.name : m;
 }
 
 /** 网关上这个客户端自己的口：`http://127.0.0.1:8787/client/claude`。 */
@@ -385,6 +416,65 @@ export function dshCredentialsYaml(key: string): string {
   return ["version: 1", "refs:", `  NEXUS_API_KEY: ${yamlStr(key)}`].join("\n");
 }
 
+/** Gemini CLI 的 `.gemini/settings.json`：与 `aetherhub_connect::gemini::merge_settings` 对齐，仅设置认证方式，模型与端点放在同目录 `.env`。 */
+export function geminiSettingsJson(): string {
+  return (
+    JSON.stringify(
+      {
+        security: { auth: { selectedType: "gemini-api-key" } },
+      },
+      null,
+      2,
+    ) + "\n"
+  );
+}
+
+/** Gemini CLI 的 `.gemini/.env`：指向网关 `/client/gemini` 根地址（SDK 自行拼 `/v1beta`）。 */
+export function geminiEnv(ep: Endpoint, key: string, model: string): string {
+  const m = clientModelId(model);
+  return [
+    `GOOGLE_GEMINI_BASE_URL=${clientEndpoint(ep, "gemini").root}`,
+    `GEMINI_API_KEY=${key}`,
+    `GEMINI_MODEL=${m}`,
+  ].join("\n");
+}
+
+/** Qwen Code CLI 的 `.qwen/settings.json`：与 `aetherhub_connect::qwencode::merge_settings` 对齐，写入 `modelProviders.openai`，密钥放在同目录 `.env`。 */
+export function qwencodeSettingsJson(ep: Endpoint, model: string): string {
+  const m = clientModelId(model);
+  const v1 = clientEndpoint(ep, "qwencode").v1;
+  return (
+    JSON.stringify(
+      {
+        security: { auth: { selectedType: "openai" } },
+        model: { name: m },
+        modelProviders: {
+          openai: [
+            {
+              id: m,
+              name: m,
+              baseUrl: v1,
+              envKey: "OPENAI_API_KEY",
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    ) + "\n"
+  );
+}
+
+/** Qwen Code CLI 的 `.qwen/.env`：指向网关 `/client/qwencode/v1`。 */
+export function qwencodeEnv(ep: Endpoint, key: string, model: string): string {
+  const m = clientModelId(model);
+  return [
+    `OPENAI_BASE_URL=${clientEndpoint(ep, "qwencode").v1}`,
+    `OPENAI_API_KEY=${key}`,
+    `OPENAI_MODEL=${m}`,
+  ].join("\n");
+}
+
 export interface Field {
   label: string;
   value: string;
@@ -423,10 +513,22 @@ export function envLines(
           ["ANTHROPIC_AUTH_TOKEN", key],
           ["ANTHROPIC_MODEL", model],
         ]
-      : [
-          ["OPENAI_BASE_URL", ep.v1],
-          ["OPENAI_API_KEY", key],
-        ];
+      : tool === "gemini"
+        ? [
+            ["GOOGLE_GEMINI_BASE_URL", clientEndpoint(ep, "gemini").root],
+            ["GEMINI_API_KEY", key],
+            ["GEMINI_MODEL", model],
+          ]
+        : tool === "qwencode"
+          ? [
+              ["OPENAI_BASE_URL", clientEndpoint(ep, "qwencode").v1],
+              ["OPENAI_API_KEY", key],
+              ["OPENAI_MODEL", model],
+            ]
+          : [
+              ["OPENAI_BASE_URL", ep.v1],
+              ["OPENAI_API_KEY", key],
+            ];
   return pairs.map(([k, v]) =>
     platform === "windows"
       ? `$env:${k} = "${v}"`
@@ -446,8 +548,21 @@ export function envLines(
  * - JSON body 不能用单引号：PowerShell / cmd 里单引号不阻止解析，双引号又会被外层吃掉，
  *   所以整体用双引号、内部的双引号用反斜杠转义。
  */
+function geminiModelPath(model: string): string {
+  const trimmed = model.trim() || "gemini-2.5-flash";
+  return encodeURI(trimmed).replace(/[?#]/g, encodeURIComponent);
+}
+
+function quoteShellHeader(h: string, win: boolean): string {
+  if (win) {
+    return `"${h.replace(/([\\"`$])/g, (c) => (c === '"' ? '\\"' : c === "\\" ? "\\\\" : `\`${c}`))}"`;
+  }
+  return `"${h.replace(/([\\"$`])/g, "\\$1")}"`;
+}
+
 function curl(p: Protocol, ep: Endpoint, key: string, model: string, platform: Platform): string {
   const win = platform === "windows";
+  const geminiUrl = `${ep.root}/v1beta/models/${geminiModelPath(model)}:generateContent`;
   const [url, headers, payload] =
     p === "anthropic"
       ? [
@@ -461,29 +576,38 @@ function curl(p: Protocol, ep: Endpoint, key: string, model: string, platform: P
             [`Authorization: Bearer ${key}`, "Content-Type: application/json"],
             JSON.stringify({ model, input: "ping" }),
           ]
-        : [
-            `${ep.v1}/chat/completions`,
-            [`Authorization: Bearer ${key}`, "Content-Type: application/json"],
-            JSON.stringify({ model, messages: [{ role: "user", content: "ping" }] }),
-          ];
+        : p === "gemini"
+          ? [
+              geminiUrl,
+              [`x-goog-api-key: ${key}`, "Content-Type: application/json"],
+              JSON.stringify({ contents: [{ role: "user", parts: [{ text: "ping" }] }] }),
+            ]
+          : [
+              `${ep.v1}/chat/completions`,
+              [`Authorization: Bearer ${key}`, "Content-Type: application/json"],
+              JSON.stringify({ model, messages: [{ role: "user", content: "ping" }] }),
+            ];
 
-  const body = win ? `"${payload.replace(/"/g, '\\"')}"` : `'${payload}'`;
+  const body = win
+    ? `"${payload.replace(/([\\"`$])/g, (c) => (c === '"' ? '\\"' : c === "\\" ? "\\\\" : `\`${c}`))}"`
+    : `'${payload.replace(/'/g, "'\\''")}'`;
   const parts = [
     `${win ? "curl.exe" : "curl"} -sS ${url}`,
-    ...headers.map((h) => `-H "${h}"`),
+    ...headers.map((h) => `-H ${quoteShellHeader(h, win)}`),
     `-d ${body}`,
   ];
   return win ? parts.join(" ") : parts.join(" \\\n  ");
 }
 
 function python(p: Protocol, ep: Endpoint, key: string, model: string): string {
+  const q = JSON.stringify;
   if (p === "anthropic") {
     return [
       "import anthropic",
       "",
-      `client = anthropic.Anthropic(api_key="${key}", base_url="${ep.root}")`,
+      `client = anthropic.Anthropic(api_key=${q(key)}, base_url=${q(ep.root)})`,
       "r = client.messages.create(",
-      `    model="${model}", max_tokens=1024,`,
+      `    model=${q(model)}, max_tokens=1024,`,
       '    messages=[{"role": "user", "content": "ping"}],',
       ")",
       "print(r.content[0].text)",
@@ -493,17 +617,34 @@ function python(p: Protocol, ep: Endpoint, key: string, model: string): string {
     return [
       "from openai import OpenAI",
       "",
-      `client = OpenAI(base_url="${ep.v1}", api_key="${key}")`,
-      `r = client.responses.create(model="${model}", input="ping")`,
+      `client = OpenAI(base_url=${q(ep.v1)}, api_key=${q(key)})`,
+      `r = client.responses.create(model=${q(model)}, input="ping")`,
       "print(r.output_text)",
+    ].join("\n");
+  }
+  if (p === "gemini") {
+    const geminiUrl = `${ep.root}/v1beta/models/${geminiModelPath(model)}:generateContent`;
+    return [
+      "import json, urllib.request",
+      "",
+      `url = ${q(geminiUrl)}`,
+      'data = json.dumps({"contents": [{"role": "user", "parts": [{"text": "ping"}]}]}).encode()',
+      "req = urllib.request.Request(",
+      "    url,",
+      "    data=data,",
+      `    headers={"x-goog-api-key": ${q(key)}, "Content-Type": "application/json"},`,
+      ")",
+      "with urllib.request.urlopen(req) as resp:",
+      "    r = json.loads(resp.read().decode())",
+      'print(r["candidates"][0]["content"]["parts"][0]["text"])',
     ].join("\n");
   }
   return [
     "from openai import OpenAI",
     "",
-    `client = OpenAI(base_url="${ep.v1}", api_key="${key}")`,
+    `client = OpenAI(base_url=${q(ep.v1)}, api_key=${q(key)})`,
     "r = client.chat.completions.create(",
-    `    model="${model}",`,
+    `    model=${q(model)},`,
     '    messages=[{"role": "user", "content": "ping"}],',
     ")",
     "print(r.choices[0].message.content)",
@@ -511,13 +652,14 @@ function python(p: Protocol, ep: Endpoint, key: string, model: string): string {
 }
 
 function js(p: Protocol, ep: Endpoint, key: string, model: string): string {
+  const q = JSON.stringify;
   if (p === "anthropic") {
     return [
       'import Anthropic from "@anthropic-ai/sdk";',
       "",
-      `const client = new Anthropic({ apiKey: "${key}", baseURL: "${ep.root}" });`,
+      `const client = new Anthropic({ apiKey: ${q(key)}, baseURL: ${q(ep.root)} });`,
       "const r = await client.messages.create({",
-      `  model: "${model}", max_tokens: 1024,`,
+      `  model: ${q(model)}, max_tokens: 1024,`,
       '  messages: [{ role: "user", content: "ping" }],',
       "});",
       "console.log(r.content[0].text);",
@@ -527,17 +669,34 @@ function js(p: Protocol, ep: Endpoint, key: string, model: string): string {
     return [
       'import OpenAI from "openai";',
       "",
-      `const client = new OpenAI({ baseURL: "${ep.v1}", apiKey: "${key}" });`,
-      `const r = await client.responses.create({ model: "${model}", input: "ping" });`,
+      `const client = new OpenAI({ baseURL: ${q(ep.v1)}, apiKey: ${q(key)} });`,
+      `const r = await client.responses.create({ model: ${q(model)}, input: "ping" });`,
       "console.log(r.output_text);",
+    ].join("\n");
+  }
+  if (p === "gemini") {
+    const geminiUrl = `${ep.root}/v1beta/models/${geminiModelPath(model)}:generateContent`;
+    return [
+      `const res = await fetch(${q(geminiUrl)}, {`,
+      '  method: "POST",',
+      "  headers: {",
+      `    "x-goog-api-key": ${q(key)},`,
+      '    "Content-Type": "application/json",',
+      "  },",
+      "  body: JSON.stringify({",
+      '    contents: [{ role: "user", parts: [{ text: "ping" }] }],',
+      "  }),",
+      "});",
+      "const r = await res.json();",
+      "console.log(r.candidates[0].content.parts[0].text);",
     ].join("\n");
   }
   return [
     'import OpenAI from "openai";',
     "",
-    `const client = new OpenAI({ baseURL: "${ep.v1}", apiKey: "${key}" });`,
+    `const client = new OpenAI({ baseURL: ${q(ep.v1)}, apiKey: ${q(key)} });`,
     "const r = await client.chat.completions.create({",
-    `  model: "${model}",`,
+    `  model: ${q(model)},`,
     '  messages: [{ role: "user", content: "ping" }],',
     "});",
     "console.log(r.choices[0].message.content);",

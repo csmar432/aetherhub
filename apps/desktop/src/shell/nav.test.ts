@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_ROUTE, go, NAV_GROUPS, navOwns, parseRoute, routeHash, SECTIONS, SETTINGS_TABS } from "./nav";
+import { CLIENT_IDS, DEFAULT_ROUTE, go, NAV_GROUPS, navOwns, parseRoute, routeHash, SECTIONS, SETTINGS_TABS } from "./nav";
+import { channelMeta, routeForChannel } from "../registry/channels";
 
 describe("route ⇄ hash", () => {
   it("round-trips every primary section", () => {
@@ -134,6 +135,8 @@ describe("route ⇄ hash", () => {
       "catpaw",
       "workbuddy",
       "doubao",
+      "qwen-code",
+      "iflow",
       "presets",
     ] as const) {
       expect(routeHash(go("accounts", { platform: "provider", category: cat }))).toBe(`#accounts/provider?cat=${cat}`);
@@ -141,6 +144,10 @@ describe("route ⇄ hash", () => {
     }
     expect(routeHash(go("connect", { client: "codex", channel: "chatgpt" }))).toBe("#connect?client=codex&channel=chatgpt");
     expect(parseRoute("#connect?client=codex&channel=chatgpt")).toEqual({ section: "connect", client: "codex", channel: "chatgpt" });
+    for (const client of ["gemini", "qwencode"] as const) {
+      expect(routeHash(go("connect", { client }))).toBe(`#connect?client=${client}`);
+      expect(parseRoute(`#connect?client=${client}`)).toEqual({ section: "connect", client });
+    }
     expect(parseRoute("#connect?client=nope")).toEqual({ section: "connect" });
     expect(parseRoute("#connect?provider=abc")).toEqual({ section: "connect", channel: "provider" });
     expect(go("models", { client: "claude" })).toEqual({ section: "models" });
@@ -183,6 +190,24 @@ describe("sidebar groups", () => {
     const home = NAV_GROUPS.find((g) => g.id === "home")!;
     expect(home.label).toBeNull();
     expect(home.items).toEqual(["overview"]);
+  });
+
+  it("maps qwen-code and iflow pool categories, channel routes, and gemini/qwencode clients", () => {
+    expect(CLIENT_IDS).toContain("gemini");
+    expect(CLIENT_IDS).toContain("qwencode");
+    expect(routeHash(go("connect", { client: "gemini", channel: "antigravity" }))).toBe("#connect?client=gemini&channel=antigravity");
+    expect(parseRoute("#connect?client=gemini&channel=antigravity")).toEqual({ section: "connect", client: "gemini", channel: "antigravity" });
+    expect(routeHash(go("connect", { client: "qwencode", channel: "qwen-code" }))).toBe("#connect?client=qwencode&channel=qwen-code");
+    expect(parseRoute("#connect?client=qwencode&channel=qwen-code")).toEqual({ section: "connect", client: "qwencode", channel: "qwen-code" });
+
+    expect(channelMeta("qwen-code")?.apiFormat).toBe("qwen_code");
+    expect(channelMeta("iflow")?.apiFormat).toBe("iflow");
+    expect(routeForChannel("provider", "qwen-code")).toEqual({ section: "accounts", platform: "provider", category: "qwen-code" });
+    expect(routeForChannel("provider", "iflow")).toEqual({ section: "accounts", platform: "provider", category: "iflow" });
+    expect(routeHash(go("accounts", { platform: "provider", category: "qwen-code" }))).toBe("#accounts/provider?cat=qwen-code");
+    expect(routeHash(go("accounts", { platform: "provider", category: "iflow" }))).toBe("#accounts/provider?cat=iflow");
+    expect(parseRoute("#accounts/provider?cat=qwen-code")).toEqual({ section: "accounts", platform: "provider", category: "qwen-code" });
+    expect(parseRoute("#accounts/provider?cat=iflow")).toEqual({ section: "accounts", platform: "provider", category: "iflow" });
   });
 
   it("organizes use group", () => {

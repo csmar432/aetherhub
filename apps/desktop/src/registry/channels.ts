@@ -1,7 +1,7 @@
 /**
  * 渠道元数据唯一真相源（Single Source of Truth）。
  *
- * 统一承载 7 个主力订阅平台 + 10 个内置协议号池 + 1 个通用 API 渠道的标识、品牌分组、
+ * 统一承载 7 个主力订阅平台 + 12 个内置协议号池 + 1 个通用 API 渠道的标识、品牌分组、
  * 能力矩阵、路由映射与 API 预设，消除跨页面手写映射表造成的漂移。
  */
 import type { ApiFormat, AuthField } from "../ipc/types";
@@ -171,7 +171,7 @@ export const CHANNELS: readonly ChannelMeta[] = [
     },
   },
 
-  // ── 10 个内置协议号池 ──────────────────────────────────────────────────
+  // ── 12 个内置协议号池 ──────────────────────────────────────────────────
   {
     id: "amazon-quick",
     group: "pools",
@@ -320,6 +320,33 @@ export const CHANNELS: readonly ChannelMeta[] = [
       keepaliveStrategy: "session_heartbeat",
     },
   },
+  {
+    id: "qwen-code",
+    group: "pools",
+    label: "通义 Qwen Code",
+    logoId: "qwen-code",
+    keywords: "alibaba qwen coder 通义千问 cli oauth",
+    apiFormat: "qwen_code",
+    capabilities: {
+      localHarvest: true,
+      qrLogin: true,
+      keepaliveStrategy: "jwt_refresh",
+      maxMarginSecs: 600,
+    },
+  },
+  {
+    id: "iflow",
+    group: "pools",
+    label: "心流 iFlow",
+    logoId: "iflow",
+    keywords: "iflow 心流 cli bxauth",
+    apiFormat: "iflow",
+    capabilities: {
+      localHarvest: true,
+      qrLogin: false,
+      keepaliveStrategy: "session_heartbeat",
+    },
+  },
 
   // ── 通用 API 渠道 ──────────────────────────────────────────────────────
   {
@@ -327,7 +354,7 @@ export const CHANNELS: readonly ChannelMeta[] = [
     group: "api",
     label: "API 渠道",
     logoId: "provider",
-    keywords: "15 预设 deepseek openrouter gemini ollama",
+    keywords: "21 预设 deepseek openrouter gemini ollama",
     capabilities: {
       localHarvest: false,
       qrLogin: false,
@@ -430,6 +457,7 @@ export function routeForChannel(platformOrId: string, secondaryId?: string): Rou
     .filter((v): v is string => Boolean(v && v.trim()))
     .map((v) => v.trim().toLowerCase().replace(/^brand:/, "").replace(/_/g, "-"));
 
+  let genericProvider = false;
   for (const key of candidates) {
     if (BUILTIN_POOL_IDS.has(key)) {
       return go("accounts", { platform: "provider", category: key as ProviderCategory });
@@ -441,14 +469,17 @@ export function routeForChannel(platformOrId: string, secondaryId?: string): Rou
       return go("accounts", { platform: key as AccountPlatform });
     }
     if (key === "provider" || key === "presets") {
-      return go("accounts", { platform: "provider", category: "presets" });
+      genericProvider = true;
     }
+  }
+  if (genericProvider) {
+    return go("accounts", { platform: "provider", category: "presets" });
   }
   return go("connect", { connectTab: "pool" });
 }
 
 /**
- * 通用 API 渠道预设（仅包含第三方 API 供应商，不含已有独立品牌页签的 10 大内置号池）。
+ * 通用 API 渠道预设（仅包含第三方 API 供应商，不含已有独立品牌页签的 12 大内置号池）。
  *
  * 所有带 `batch` 的预设 `id` 与 Rust `batch_import_preset_provider` 的 `preset_id` 严格一致
  *（如 `bailian`、`moonshot`）。
@@ -624,6 +655,78 @@ export const API_PRESETS: readonly ApiPreset[] = [
     batch: {
       hint: "MiniMax-M1 / abab6.5s-chat",
       placeholder: "eyJ...",
+    },
+  },
+  {
+    id: "xai",
+    label: "xAI Grok",
+    website: "https://console.x.ai",
+    baseUrl: "https://api.x.ai/v1",
+    format: "openai_chat",
+    auth: "auth_token",
+    batch: {
+      hint: "grok-4 / grok-4-fast / grok-3-mini（官方直连）",
+      placeholder: "xai-...",
+    },
+  },
+  {
+    id: "cerebras",
+    label: "Cerebras",
+    website: "https://cloud.cerebras.ai",
+    baseUrl: "https://api.cerebras.ai/v1",
+    format: "openai_chat",
+    auth: "auth_token",
+    batch: {
+      hint: "2000+ tok/s 超高速免费推理层 · Qwen3 / GPT-OSS / Llama",
+      placeholder: "csk-...",
+    },
+  },
+  {
+    id: "mistral",
+    label: "Mistral Codestral",
+    website: "https://console.mistral.ai",
+    baseUrl: "https://api.mistral.ai/v1",
+    format: "openai_chat",
+    auth: "auth_token",
+    batch: {
+      hint: "codestral-latest / devstral-medium-latest（编程友好）",
+      placeholder: "...",
+    },
+  },
+  {
+    id: "infini",
+    label: "无问芯穹 Infini-AI",
+    website: "https://cloud.infini-ai.com",
+    baseUrl: "https://cloud.infini-ai.com/maas/v1",
+    format: "openai_chat",
+    auth: "auth_token",
+    batch: {
+      hint: "国内高额体验金 · DeepSeek-V3/R1 / Qwen3 / GLM",
+      placeholder: "sk-...",
+    },
+  },
+  {
+    id: "stepfun",
+    label: "阶跃星辰 StepFun",
+    website: "https://platform.stepfun.com",
+    baseUrl: "https://api.stepfun.com/v1",
+    format: "openai_chat",
+    auth: "auth_token",
+    batch: {
+      hint: "step-3 / step-2-16k / 多模态推理",
+      placeholder: "...",
+    },
+  },
+  {
+    id: "lmstudio",
+    label: "本地 LM Studio",
+    website: "https://lmstudio.ai",
+    baseUrl: "http://127.0.0.1:1234/v1",
+    format: "openai_chat",
+    auth: "auth_token",
+    batch: {
+      hint: "http://127.0.0.1:1234/v1 · 本地 MLX/GGUF 离线推理兜底",
+      placeholder: "lm-studio",
     },
   },
   {

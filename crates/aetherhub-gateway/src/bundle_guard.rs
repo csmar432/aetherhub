@@ -92,6 +92,8 @@ const ABS_EXPIRY_FIELDS: &[&str] = &[
     "expires_at",
     "expiredAt",
     "expired_at",
+    "expiry_date",
+    "expiryDate",
     "expire",
     "TokenExpireAt",
     "usable_until",
@@ -1144,6 +1146,10 @@ pub fn canonical_platform_name(raw: &str) -> Option<&'static str> {
             Some("codearts")
         }
         "kimicode" | "kimi-code" | "kimi_code" | "kimi-coding" | "kimi" => Some("kimicode"),
+        "qwen-code" | "qwen_code" | "qwencode" | "qwen-cli" | "qwen_cli" | "qwen-oauth" => {
+            Some("qwen-code")
+        }
+        "iflow" | "iflow-cli" | "iflow_cli" | "xinliu" => Some("iflow"),
         "catpaw" | "cat-paw" | "cat_paw" | "catdesk" | "meituan-catpaw" => Some("catpaw"),
         "copilot" | "github-copilot" | "github_copilot" | "gh-copilot" | "gh_copilot" => {
             Some("copilot")
@@ -1293,6 +1299,12 @@ fn detect_jwt_platform(jwt: &str) -> Option<&'static str> {
     if combined.contains("kimi") || combined.contains("moonshot") {
         return Some("kimicode");
     }
+    if combined.contains("qwen.ai") || combined.contains("qwen-code") {
+        return Some("qwen-code");
+    }
+    if combined.contains("iflow.cn") || combined.contains("iflow") {
+        return Some("iflow");
+    }
     None
 }
 
@@ -1331,6 +1343,15 @@ fn sniff_platform_from_url(url: &str) -> Option<&'static str> {
     if lower.contains("api.kimi.com/coding") || lower.contains("api.kimi.ai/coding") {
         return Some("kimicode");
     }
+    if lower.contains("portal.qwen.ai") || lower.contains("qwen.ai") {
+        return Some("qwen-code");
+    }
+    if lower.contains("apis.iflow.cn")
+        || lower.contains("platform.iflow.cn")
+        || lower.contains("iflow.cn")
+    {
+        return Some("iflow");
+    }
     if lower.contains("plato.ai.aws.dev")
         || lower.contains("quick.aws.com")
         || lower.contains("quicksight.aws.amazon.com")
@@ -1367,6 +1388,8 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
             &[
                 "base_url",
                 "baseUrl",
+                "resource_url",
+                "resourceUrl",
                 "endpoint",
                 "ws_host",
                 "wsHost",
@@ -1381,6 +1404,8 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
             &[
                 "base_url",
                 "baseUrl",
+                "resource_url",
+                "resourceUrl",
                 "endpoint",
                 "ws_host",
                 "wsHost",
@@ -1452,6 +1477,17 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
         }
     }
 
+    // Qwen Code / iFlow settings.json 的 `selectedAuthType` 显式字段
+    if let Some(selected_auth) = str_field(item, &["selectedAuthType", "selected_auth_type"])
+        .or_else(|| str_field(creds, &["selectedAuthType", "selected_auth_type"]))
+    {
+        match selected_auth.trim().to_ascii_lowercase().as_str() {
+            "iflow" | "iflow-cli" | "oauth-iflow" => return Some("iflow"),
+            "qwen-oauth" | "qwen-code" | "qwencode" => return Some("qwen-code"),
+            _ => {}
+        }
+    }
+
     // 2. base_url / ws_host / tenant_url 域名嗅探（优先于通用 provider）
     for u in url_candidates.into_iter().flatten() {
         if let Some(p) = sniff_platform_from_url(u) {
@@ -1481,6 +1517,13 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
         {
             return Some("doubao");
         }
+        if contains_ignore_ascii_case(cookie, "BXAuth=") {
+            return Some("iflow");
+        }
+    }
+
+    if has_iflow_bxauth_json(item) {
+        return Some("iflow");
     }
 
     if item.get("sncsSession").is_some()
@@ -1745,6 +1788,60 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
         return Some("provider");
     }
 
+    // 7. Qwen Code oauth_creds.json（expiry_date + refresh_token + qwen 线索），
+    //    置于前缀嗅探、JWT 嗅探与通用 provider 之后，并避开 qoder / bailian。
+    let explicit_plat_lower = str_field(item, &["platform", "vendor", "api_format", "apiFormat"])
+        .or_else(|| str_field(creds, &["platform", "vendor", "api_format", "apiFormat"]))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let has_bailian_or_qoder_marker = explicit_plat_lower.contains("qoder")
+        || explicit_plat_lower.contains("bailian")
+        || explicit_plat_lower.contains("dashscope")
+        || item.get("pat").is_some()
+        || creds.get("pat").is_some()
+        || url_candidates.into_iter().flatten().any(|u| {
+            let low = u.to_ascii_lowercase();
+            low.contains("dashscope") || low.contains("bailian")
+        });
+    if !has_bailian_or_qoder_marker {
+        let oauth_obj = item
+            .get("oauth_creds")
+            .or_else(|| item.get("oauthCreds"))
+            .or_else(|| creds.get("oauth_creds"))
+            .or_else(|| creds.get("oauthCreds"))
+            .filter(|v| v.is_object());
+        let mut has_expiry_date = false;
+        let mut has_rt = false;
+        let mut has_qwen_hint = false;
+        for obj in oauth_obj.into_iter().chain([creds, item]) {
+            if obj.get("expiry_date").is_some() || obj.get("expiryDate").is_some() {
+                has_expiry_date = true;
+            }
+            if str_field(obj, &["refresh_token", "refreshToken"]).is_some() {
+                has_rt = true;
+            }
+            for k in [
+                "resource_url",
+                "resourceUrl",
+                "scope",
+                "source",
+                "name",
+                "label",
+                "email",
+                "client",
+            ] {
+                if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                    if contains_ignore_ascii_case(s, "qwen") {
+                        has_qwen_hint = true;
+                    }
+                }
+            }
+        }
+        if has_expiry_date && has_rt && has_qwen_hint {
+            return Some("qwen-code");
+        }
+    }
+
     if let Some(k) = api_key {
         if k.split('.').count() == 2 && !k.contains(char::is_whitespace) {
             return Some("zcode");
@@ -1819,6 +1916,9 @@ pub fn classify_plain_line(line: &str, explicit_hint: Option<&str>) -> Option<&'
     }
     if contains_ignore_ascii_case(t, "QURIVS_LLM_API_KEY") {
         return Some("quwork");
+    }
+    if contains_ignore_ascii_case(t, "BXAuth=") {
+        return Some("iflow");
     }
 
     let bare = strip_bearer_prefix(t);
@@ -1966,7 +2066,8 @@ pub fn audit_and_sanitize(
 
                 // 提取身份与标签（在清洗之后，保证准确）
                 let primary_token = extract_primary_json_token(platform, &value);
-                let has_refresh = has_json_refresh_token(&value);
+                let has_refresh = has_json_refresh_token(&value)
+                    || (platform == "iflow" && has_iflow_bxauth_json(&value));
                 let (label, identity_key, lookup_keys) =
                     extract_json_identity(platform, &value, primary_token.as_deref(), idx);
 
@@ -2388,6 +2489,8 @@ fn sanitize_json_tokens_inner(
                     | "tokens"
                     | "auth"
                     | "claudeAiOauth"
+                    | "oauth_creds"
+                    | "oauthCreds"
                     | "data"
                     | "session"
                     | "sncsSession"
@@ -2430,7 +2533,8 @@ fn sanitize_plain_line(
         || line.contains("sessionid_ss=")
         || line.contains("sid_guard=")
         || line.contains("sid_tt=")
-        || line.contains("__Secure-1PSID=");
+        || line.contains("__Secure-1PSID=")
+        || contains_ignore_ascii_case(line, "BXAuth=");
 
     let cleaned = if is_cookie {
         clean_cookie_string(line)
@@ -2555,6 +2659,27 @@ fn extract_json_jwt_exp(item: &Value, primary_token: Option<&str>) -> Option<i64
     None
 }
 
+fn has_iflow_bxauth_json(item: &Value) -> bool {
+    for obj in nested_cred_containers(item) {
+        if str_field(
+            obj,
+            &["BXAuth", "bxauth", "bx_auth", "bxAuth", "bx_auth_token"],
+        )
+        .is_some()
+        {
+            return true;
+        }
+        if let Some(cookie) =
+            str_field(obj, &["cookie", "cookies", "cookieHeader", "cookie_header"])
+        {
+            if contains_ignore_ascii_case(cookie, "BXAuth=") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn has_json_refresh_token(item: &Value) -> bool {
     for obj in nested_cred_containers(item) {
         if str_field(obj, &["refresh_token", "refreshToken"]).is_some() {
@@ -2601,7 +2726,10 @@ fn repair_expiry_in_object(
 
     for (k, v) in map.iter_mut() {
         if ABS_EXPIRY_FIELDS.contains(&k.as_str()) {
-            let prefer_ms = matches!(k.as_str(), "expiresAt" | "expiredAt" | "TokenExpireAt");
+            let prefer_ms = matches!(
+                k.as_str(),
+                "expiresAt" | "expiredAt" | "expiry_date" | "expiryDate" | "TokenExpireAt"
+            );
             match v {
                 Value::Number(_) => {
                     let prev = value_to_i64(v).unwrap_or(0);
@@ -2864,10 +2992,15 @@ fn validate_channel_json_rules(
                 );
             }
         }
-        "raccoon" | "kimicode" | "trae" if primary_token.is_none() && !has_refresh => {
+        "raccoon" | "kimicode" | "trae" | "qwen-code"
+            if primary_token.is_none() && !has_refresh =>
+        {
             return Err(format!(
                 "{platform} 凭证缺少有效 access_token 与 refresh_token，已拦截"
             ));
+        }
+        "iflow" if primary_token.is_none() && !has_refresh && !has_iflow_bxauth_json(item) => {
+            return Err("iFlow 凭证缺少 BXAuth Cookie 或有效 apiKey/token，已拦截".to_string());
         }
         _ => {}
     }
@@ -3280,6 +3413,9 @@ fn extract_plain_jwt_segment(line: &str) -> Option<String> {
 
 fn plain_line_has_refresh(platform: &str, line: &str) -> bool {
     let t = line.trim();
+    if platform == "iflow" && contains_ignore_ascii_case(t, "BXAuth=") {
+        return true;
+    }
     if t.contains("1//") || t.starts_with("aor") || t.starts_with("rt_") {
         return true;
     }
@@ -3300,6 +3436,8 @@ fn nested_cred_containers(item: &Value) -> Vec<&Value> {
         "auth",
         "account",
         "claudeAiOauth",
+        "oauth_creds",
+        "oauthCreds",
         "data",
         "session",
         "sncsSession",
@@ -4042,5 +4180,154 @@ mod tests {
         };
         assert!(kept.contains('\n'), "lowercase YAML newlines must be kept");
         assert!(kept.contains("qurivs_llm_api_key: qw_lower_abc123"));
+    }
+
+    #[test]
+    fn qwen_code_and_iflow_detection_avoids_collisions_and_keeps_refreshable_expired_tokens() {
+        let now = current_unix_secs();
+        let expired_payload =
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"u1","exp":{}}}"#, now - 3600));
+        let expired_jwt = format!("eyJhbGciOiJub25lIn0.{expired_payload}.sig");
+
+        // 1. Qwen Code via resource_url + expired access_token + refresh_token -> NOT blocked
+        let qw_url_json = json!({
+            "access_token": expired_jwt,
+            "refresh_token": "rt-qwen-0123456789abcdef",
+            "resource_url": "portal.qwen.ai",
+            "expiry_date": (now - 3600) * 1000
+        })
+        .to_string();
+        let qw_url_batch = audit_and_sanitize(
+            &qw_url_json,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(
+            qw_url_batch.ready.len(),
+            1,
+            "{:?}",
+            qw_url_batch.inspect.items
+        );
+        assert_eq!(qw_url_batch.ready[0].platform, "qwen-code");
+        assert!(qw_url_batch.ready[0].has_refresh);
+        assert_eq!(qw_url_batch.inspect.blocked_count, 0);
+
+        // 2. Qwen Code via oauth_creds shape with qwen hint (no resource_url)
+        let qw_oauth_json = json!({
+            "oauth_creds": {
+                "access_token": "tok_test_1",
+                "refresh_token": "rt-qwen-0123456789abcdef",
+                "expiry_date": (now + 3600) * 1000,
+                "scope": "qwen-code"
+            }
+        })
+        .to_string();
+        let qw_oauth_batch = audit_and_sanitize(
+            &qw_oauth_json,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(
+            qw_oauth_batch.ready.len(),
+            1,
+            "{:?}",
+            qw_oauth_batch.inspect.items
+        );
+        assert_eq!(qw_oauth_batch.ready[0].platform, "qwen-code");
+
+        // 3. Must NOT collide with qoder or bailian/dashscope
+        let qoder_item = json!({
+            "pat": "pt-qoder-test",
+            "refresh_token": "rt_qoder_1",
+            "expiry_date": (now + 3600) * 1000,
+            "name": "qwen-named-qoder"
+        });
+        assert_eq!(classify_json_item(&qoder_item, None), Some("qoder"));
+        let bailian_item = json!({
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "refresh_token": "rt_bailian_1",
+            "expiry_date": (now + 3600) * 1000,
+            "name": "qwen-bailian"
+        });
+        assert_ne!(classify_json_item(&bailian_item, None), Some("qwen-code"));
+
+        // 4. iFlow detection: BXAuth plain cookie, BXAuth JSON with expired access_token, apis.iflow.cn, platform.iflow.cn, selectedAuthType
+        let iflow_cookie_batch = audit_and_sanitize(
+            "BXAuth=bxauth_test_1; other=val",
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(iflow_cookie_batch.ready.len(), 1);
+        assert_eq!(iflow_cookie_batch.ready[0].platform, "iflow");
+        assert!(iflow_cookie_batch.ready[0].has_refresh);
+
+        let iflow_expired_json = json!({
+            "selectedAuthType": "iflow",
+            "access_token": expired_jwt,
+            "BXAuth": "bxauth_test_1"
+        })
+        .to_string();
+        let iflow_exp_batch = audit_and_sanitize(
+            &iflow_expired_json,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(
+            iflow_exp_batch.ready.len(),
+            1,
+            "{:?}",
+            iflow_exp_batch.inspect.items
+        );
+        assert_eq!(iflow_exp_batch.ready[0].platform, "iflow");
+        assert_eq!(iflow_exp_batch.inspect.blocked_count, 0);
+
+        assert_eq!(
+            classify_json_item(&json!({"base_url": "https://apis.iflow.cn/v1"}), None),
+            Some("iflow")
+        );
+        assert_eq!(
+            classify_json_item(&json!({"endpoint": "https://platform.iflow.cn/api"}), None),
+            Some("iflow")
+        );
+        assert_eq!(
+            classify_json_item(&json!({"selectedAuthType": "iflow"}), None),
+            Some("iflow")
+        );
+        assert_eq!(
+            classify_json_item(&json!({"selectedAuthType": "oauth-iflow"}), None),
+            Some("iflow")
+        );
+
+        // 5. camelCase bxAuth with expired JWT must stay refreshable (not blocked)
+        let iflow_camel_bx = json!({
+            "selectedAuthType": "oauth-iflow",
+            "access_token": expired_jwt,
+            "bxAuth": "bxauth_test_2"
+        })
+        .to_string();
+        let iflow_camel_batch = audit_and_sanitize(
+            &iflow_camel_bx,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(iflow_camel_batch.ready.len(), 1);
+        assert!(iflow_camel_batch.ready[0].has_refresh);
+        assert_eq!(iflow_camel_batch.inspect.blocked_count, 0);
+
+        // 6. OpenAI rt_ token or generic provider with "qwen" in name must NOT be misclassified as qwen-code
+        let openai_qwen_name = json!({
+            "refresh_token": "rt_openai_test_1",
+            "expiry_date": (now + 3600) * 1000,
+            "name": "qwen-named-openai"
+        });
+        assert_eq!(classify_json_item(&openai_qwen_name, None), Some("chatgpt"));
+        let relay_qwen_name = json!({
+            "base_url": "https://relay.example.com/v1",
+            "api_key": "sk_test_123",
+            "refresh_token": "ref_generic_1",
+            "expiry_date": (now + 3600) * 1000,
+            "name": "qwen-relay"
+        });
+        assert_eq!(classify_json_item(&relay_qwen_name, None), Some("provider"));
     }
 }

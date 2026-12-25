@@ -82,6 +82,16 @@ const BUILTIN_LOGOS: Record<string, { path: string; fill: string }> = {
     path: "M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9Zm-3 7.5a1.5 1.5 0 1 1 1.5-1.5A1.5 1.5 0 0 1 9 10.5Zm6 0a1.5 1.5 0 1 1 1.5-1.5 1.5 1.5 0 0 1-1.5 1.5Zm-3 6.2a4.4 4.4 0 0 1-4-2.6l2-.9a2.2 2.2 0 0 0 4 0l2 .9a4.4 4.4 0 0 1-4 2.6Z",
     fill: "#3B82F6",
   },
+  // 通义 Qwen Code：Q 环 + 菱形星芒
+  "qwen-code": {
+    path: "M10.8 4a6.8 6.8 0 1 0 4.1 12.2l2.9 2.9 2-2-2.9-2.9A6.8 6.8 0 0 0 10.8 4Zm0 3.2a3.6 3.6 0 1 1 0 7.2 3.6 3.6 0 0 1 0-7.2Zm8.4-4.2L22 5.8l-2.8 2.8-2.8-2.8L19.2 3Z",
+    fill: "#615CED",
+  },
+  // 心流 iFlow：双层流体波纹
+  iflow: {
+    path: "M3 7.8C6 5 9 5 12 7.8s6 2.8 9 0v3.2c-3 2.8-6 2.8-9 0s-6-2.8-9 0V7.8Zm0 6c3-2.8 6-2.8 9 0s6 2.8 9 0V17c-3 2.8-6 2.8-9 0s-6-2.8-9 0v-3.2Z",
+    fill: "#06B6D4",
+  },
 };
 
 /**
@@ -106,11 +116,19 @@ export function ChannelLogo({ id, size = 13 }: { id: string; size?: number }) {
     grokbot: "cursor",
     chatgpt: "openai",
     grok: "xai",
+    xai: "xai",
+    cerebras: "cerebras",
+    mistral: "mistral",
+    infini: "infini",
+    stepfun: "stepfun",
+    lmstudio: "lmstudio",
     kiro: "kiro",
     zcode: "zhipu",
     qoder: "qoder",
     claude: "anthropic",
     antigravity: "google",
+    "qwen-code": "qwen-code",
+    iflow: "iflow",
   };
   const v = vendor[id];
   if (v) return <VendorLogo vendor={v} size={size} />;
