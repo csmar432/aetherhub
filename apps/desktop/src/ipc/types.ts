@@ -2309,6 +2309,16 @@ export interface LoomySmsVerifyResult {
   name: string;
 }
 
+export interface LoomyWechatBindSendResult {
+  msgid: string;
+  proxyNodeId?: string | null;
+}
+
+export interface LoomyWechatBindVerifyResult {
+  providerId: string;
+  name: string;
+}
+
 export interface LoomyWechatQrStart {
   uuid: string;
   qrUrl: string;

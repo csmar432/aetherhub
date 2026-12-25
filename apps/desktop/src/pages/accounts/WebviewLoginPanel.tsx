@@ -54,6 +54,8 @@ export const TRAE_SURFACE_ITEMS: Array<{ value: string; label: string }> = [
 
 function defaultPlatformDescription(platform: string): string {
   switch (platform) {
+    case "amazon-quick":
+      return "将在独立无痕窗口打开 quick.aws.com 控制台用于手动查看与检查（暂不自动捕获会话凭证），推荐优先使用上方「一键同步本机客户端 / Outpost」自动导入本机登录态，或复制凭证后批量粘贴。";
     case "workbuddy":
       return "通过官方 OAuth / 桌面回环授权流程在独立无痕窗口登录（走所选节点与独立 Cookie），授权完成后自动换取凭证并按所选出口身份入池，不触碰本机客户端登录态。";
     case "trae":

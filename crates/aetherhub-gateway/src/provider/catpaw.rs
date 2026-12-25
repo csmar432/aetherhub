@@ -7,9 +7,10 @@
 //!    将上游累计快照（`text` / `reasoningContent`）差分为增量 `Delta`，并提取 `tool_use` 与 `usage`；
 //! 4. `POST /api/agent/conversation/event` — 上报 `status: "completed"`（或出错时 `"failed"`）收尾。
 //!
-//! 凭证支持三种格式（存入 `KeyProvider` 的 `api_key`）：
+//! 凭证支持四种格式（存入 `KeyProvider` 的 `api_key`）：
 //! - 本机 `~/.meituan-catpaw/auth.json` 完整 JSON（`{"auth":{"accessToken":"..."},"account":{"uid":...,"loginName":"..."}}`）
-//! - `token----uid` 拼接串
+//! - 完整 Cookie 串（含 `X-Passport-Token=...` / `passport_token=...` 及其他会话 Cookie，可带 `uid`/`userId`）
+//! - `token::uid` 拼接串（与 WorkBuddy 一致，避免与批量导入的 `账号名----凭证` 冲突）
 //! - 裸 `X-Passport-Token`（自动按 SHA-256 派生确定性短 `uid`）
 
 use crate::error::{is_context_overflow, UpstreamError, UpstreamKind};
@@ -83,10 +84,11 @@ impl fmt::Debug for CatpawCredentials {
 }
 
 impl CatpawCredentials {
-    /// 支持三种输入：
+    /// 支持四种输入：
     /// 1. `~/.meituan-catpaw/auth.json` JSON；
-    /// 2. `token----uid`；
-    /// 3. 裸 `X-Passport-Token`（可带 `X-Passport-Token=` 或 `Bearer ` 前缀）。
+    /// 2. 完整 Cookie 串（含 `X-Passport-Token=` / `passport_token=`，完整保留其余 Cookie 与可选 `uid`/`userId`）；
+    /// 3. `token::uid`（与 WorkBuddy 一致，不再将 `----` 误拆为 token+uid）；
+    /// 4. 裸 `X-Passport-Token`（可带 `Bearer ` 前缀）。
     pub fn parse(raw: &str) -> std::result::Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -149,7 +151,46 @@ impl CatpawCredentials {
             });
         }
 
-        if let Some((left, right)) = trimmed.split_once("----") {
+        if looks_like_cookie_header(trimmed) {
+            let cookie_raw = strip_cookie_header_prefix(trimmed);
+            let mut x_passport: Option<String> = None;
+            let mut fallback_passport: Option<String> = None;
+            let mut uid: Option<String> = None;
+            for part in cookie_raw.split(';') {
+                let Some((k, v)) = part.split_once('=') else {
+                    continue;
+                };
+                let key = k.trim();
+                let val = v.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                if x_passport.is_none() && key.eq_ignore_ascii_case("x-passport-token") {
+                    x_passport = Some(val.to_string());
+                } else if fallback_passport.is_none() && key.eq_ignore_ascii_case("passport_token")
+                {
+                    fallback_passport = Some(val.to_string());
+                } else if uid.is_none()
+                    && (key.eq_ignore_ascii_case("uid")
+                        || key.eq_ignore_ascii_case("userId")
+                        || key.eq_ignore_ascii_case("user_id"))
+                {
+                    uid = Some(val.to_string());
+                }
+            }
+            let token = x_passport
+                .or(fallback_passport)
+                .ok_or_else(|| "CatPaw Cookie 凭证缺少 X-Passport-Token".to_string())?;
+            let uid = uid.unwrap_or_else(|| deterministic_uid(&token));
+            return Ok(Self {
+                token,
+                uid,
+                login_name: None,
+                extra_cookies: Some(cookie_raw.to_string()),
+            });
+        }
+
+        if let Some((left, right)) = trimmed.split_once("::") {
             let token = strip_token_prefix(left);
             if token.is_empty() {
                 return Err("CatPaw 凭证 token 部分为空".into());
@@ -179,6 +220,26 @@ impl CatpawCredentials {
             login_name: None,
             extra_cookies: None,
         })
+    }
+}
+
+fn looks_like_cookie_header(trimmed: &str) -> bool {
+    if !trimmed.contains('=') {
+        return false;
+    }
+    if trimmed.contains(';') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("x-passport-token=") || lower.contains("passport_token=")
+}
+
+fn strip_cookie_header_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
     }
 }
 
@@ -313,8 +374,8 @@ fn update_creds_from_headers(creds: &mut CatpawCredentials, headers: &reqwest::h
 
 /// 吸收美团 CatPaw 上游响应中的 `Set-Cookie` 与轮换的 `X-Passport-Token` 并原子写回 SQLite：
 /// - JSON 凭证：同时将新 Cookie 合并进 `"cookie"` 字段、若 `X-Passport-Token` 变化则更新 `auth.accessToken`；
-/// - `token----uid` 凭证：若 `X-Passport-Token` 变化则更新 token 部分；
-/// - 原始 Cookie 串：直接走 `absorb_and_persist_set_cookies`。
+/// - 原始 Cookie 串：在持锁状态下合并 `Set-Cookie` 与轮换的 `X-Passport-Token`；
+/// - `token::uid` 凭证：若 `X-Passport-Token` 变化则更新 token 部分。
 pub fn absorb_response_headers(
     secrets: &dyn SecretStore,
     provider_id: &str,
@@ -412,20 +473,8 @@ pub fn absorb_response_headers(
         return false;
     }
 
-    if let Some((left, right)) = trimmed.split_once("----") {
-        if let Some(new_tok) = rotated_token {
-            if strip_token_prefix(left) != new_tok {
-                let updated = format!("{new_tok}----{}", right.trim());
-                return secrets
-                    .set(&key_ref, &aetherhub_core::Secret::new(updated))
-                    .is_ok();
-            }
-        }
-        return false;
-    }
-
     // 原始 Cookie 串场景：在持锁状态下合并 Set-Cookie，并同步写入响应头轮换的 X-Passport-Token。
-    if trimmed.contains('=') {
+    if looks_like_cookie_header(trimmed) {
         let mut updates = set_cookies;
         if let Some(ref hp) = header_passport {
             updates.push(format!("X-Passport-Token={hp}"));
@@ -437,6 +486,19 @@ pub fn absorb_response_headers(
         }
         return false;
     }
+
+    if let Some((left, right)) = trimmed.split_once("::") {
+        if let Some(new_tok) = rotated_token {
+            if strip_token_prefix(left) != new_tok {
+                let updated = format!("{new_tok}::{}", right.trim());
+                return secrets
+                    .set(&key_ref, &aetherhub_core::Secret::new(updated))
+                    .is_ok();
+            }
+        }
+        return false;
+    }
+
     if let Some(new_tok) = rotated_token {
         if strip_token_prefix(trimmed) != new_tok {
             return secrets
@@ -782,7 +844,7 @@ async fn resolve_model_type_id(
         provider_id,
         secrets,
         existing_secret,
-        false,
+        cached.is_some(),
     )
     .await
     {
@@ -876,13 +938,7 @@ pub fn classify_catpaw_error(name: &str, status: u16, body: &str) -> Option<Upst
 
     if trimmed.starts_with('{') {
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            let code = v
-                .get("code")
-                .and_then(|c| {
-                    c.as_i64()
-                        .or_else(|| c.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-                })
-                .or_else(|| v.pointer("/error/code").and_then(Value::as_i64));
+            let code = extract_error_code(&v);
             let success = v.get("success").and_then(Value::as_bool);
             let is_error_event = v
                 .get("type")
@@ -918,23 +974,28 @@ pub fn classify_catpaw_error(name: &str, status: u16, body: &str) -> Option<Upst
 }
 
 fn extract_error_code(v: &Value) -> Option<i64> {
-    for ptr in [
-        "/code",
-        "/errorCode",
-        "/error/code",
-        "/error/errorCode",
-        "/data/code",
-    ] {
-        if let Some(node) = v.pointer(ptr) {
-            if let Some(n) = node.as_i64() {
+    let parse_code = |node: &Value| -> Option<i64> {
+        node.as_i64()
+            .or_else(|| node.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    };
+    let mut first_zero_or_ok: Option<i64> = None;
+    for ptr in ["/errorCode", "/error/code", "/error/errorCode"] {
+        if let Some(n) = v.pointer(ptr).and_then(parse_code) {
+            if n != 0 && n != 200 {
                 return Some(n);
             }
-            if let Some(n) = node.as_str().and_then(|s| s.trim().parse::<i64>().ok()) {
-                return Some(n);
+            if first_zero_or_ok.is_none() {
+                first_zero_or_ok = Some(n);
             }
         }
     }
-    None
+    if let Some(n) = v.pointer("/code").and_then(parse_code) {
+        return Some(n);
+    }
+    if let Some(n) = v.pointer("/data/code").and_then(parse_code) {
+        return Some(n);
+    }
+    first_zero_or_ok
 }
 
 fn extract_error_message(v: &Value) -> String {
@@ -1069,6 +1130,32 @@ fn classify_message(name: &str, status: u16, code: Option<i64>, msg: &str) -> Up
     )
 }
 
+fn image_to_catpaw_block(img: &crate::normalized::ImageInput) -> Option<Value> {
+    if img.is_pdf() {
+        return None;
+    }
+    if let Some(url) = img.as_remote_url() {
+        Some(json!({
+            "type": "image",
+            "source": {
+                "type": "url",
+                "url": url,
+            }
+        }))
+    } else if !img.data.trim().is_empty() {
+        Some(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.effective_image_mime(),
+                "data": img.data,
+            }
+        }))
+    } else {
+        None
+    }
+}
+
 fn build_catpaw_messages_and_system(request: &ChatRequest) -> (Vec<Value>, Option<String>) {
     let mut system_parts: Vec<String> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
@@ -1090,23 +1177,8 @@ fn build_catpaw_messages_and_system(request: &ChatRequest) -> (Vec<Value>, Optio
                     }));
                 }
                 for img in &msg.images {
-                    if let Some(url) = img.as_remote_url() {
-                        content.push(json!({
-                            "type": "image",
-                            "source": {
-                                "type": "url",
-                                "url": url,
-                            }
-                        }));
-                    } else if !img.data.trim().is_empty() {
-                        content.push(json!({
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": img.effective_image_mime(),
-                                "data": img.data,
-                            }
-                        }));
+                    if let Some(blk) = image_to_catpaw_block(img) {
+                        content.push(blk);
                     }
                 }
                 if content.is_empty() {
@@ -1145,19 +1217,54 @@ fn build_catpaw_messages_and_system(request: &ChatRequest) -> (Vec<Value>, Optio
             Role::Tool => {
                 let mut content: Vec<Value> = Vec::new();
                 for tr in &msg.tool_results {
+                    let img_blocks: Vec<Value> =
+                        tr.images.iter().filter_map(image_to_catpaw_block).collect();
+                    let tr_content = if img_blocks.is_empty() {
+                        Value::String(tr.text.clone())
+                    } else {
+                        let mut blocks = Vec::with_capacity(img_blocks.len() + 1);
+                        if !tr.text.is_empty() {
+                            blocks.push(json!({
+                                "type": "text",
+                                "text": tr.text,
+                            }));
+                        }
+                        blocks.extend(img_blocks);
+                        Value::Array(blocks)
+                    };
                     content.push(json!({
                         "type": "tool_result",
                         "tool_use_id": tr.tool_call_id,
                         "name": tr.tool_name,
-                        "content": tr.text,
+                        "content": tr_content,
                         "is_error": tr.is_error,
                     }));
                 }
-                if content.is_empty() && !msg.text.is_empty() {
-                    content.push(json!({
-                        "type": "tool_result",
-                        "content": msg.text,
-                    }));
+                if content.is_empty() {
+                    let img_blocks: Vec<Value> = msg
+                        .images
+                        .iter()
+                        .filter_map(image_to_catpaw_block)
+                        .collect();
+                    if !msg.text.is_empty() || !img_blocks.is_empty() {
+                        let tr_content = if img_blocks.is_empty() {
+                            Value::String(msg.text.clone())
+                        } else {
+                            let mut blocks = Vec::with_capacity(img_blocks.len() + 1);
+                            if !msg.text.is_empty() {
+                                blocks.push(json!({
+                                    "type": "text",
+                                    "text": msg.text,
+                                }));
+                            }
+                            blocks.extend(img_blocks);
+                            Value::Array(blocks)
+                        };
+                        content.push(json!({
+                            "type": "tool_result",
+                            "content": tr_content,
+                        }));
+                    }
                 }
                 if !content.is_empty() {
                     messages.push(json!({
@@ -1369,46 +1476,204 @@ pub async fn execute(
     .await;
 
     // Step 4: POST /api/agent/conversation/event (status: "completed" | "failed")
-    // 失败路径清理严格限死 3 秒上限，避免故障转移被 20s 清理超时拖慢。
-    let (final_status, cleanup_timeout) = if turn_res.is_ok() {
-        ("completed", CONTROL_STEP_TIMEOUT)
-    } else {
-        ("failed", FAILURE_CLEANUP_TIMEOUT)
-    };
-    let cleanup_fut = post_conversation_event(
-        &http,
-        &base_url,
-        &mut creds,
-        &conversation_id,
-        final_status,
-        &target.name,
-        target.provider_id.as_deref(),
-        target.secrets.as_deref(),
-        &target.api_key,
-        cleanup_timeout,
-    );
-    let cleanup_res = match tokio::time::timeout(cleanup_timeout, cleanup_fut).await {
-        Ok(res) => res,
-        Err(_) => Err(UpstreamError::new(
-            UpstreamKind::Timeout,
-            504,
-            format!(
-                "CatPaw Step 4 ({final_status}) 上报超时（>{}s）",
-                cleanup_timeout.as_secs()
-            ),
-        )),
-    };
-    if let Err(err) = cleanup_res {
-        tracing::debug!(
-            provider = %target.name,
-            conversation_id = %conversation_id,
-            status = final_status,
-            %err,
-            "CatPaw Step 4 会话结束事件上报失败（已忽略，不影响本轮响应）"
-        );
+    // - 成功路径（completed）在后台异步上报，SSE EOF 立即返回，不再阻塞最长 20s；
+    // - Step 3 鉴权失效（Auth）直接跳过注定 401 的 failed 上报，立即让外层故障转移；
+    // - 其余失败路径严格限死 3 秒上限。
+    match &turn_res {
+        Ok(_) => {
+            let bg_http = http.clone();
+            let bg_base_url = base_url;
+            let mut bg_creds = creds;
+            let bg_conv_id = conversation_id;
+            let bg_provider_name = target.name.clone();
+            let bg_provider_id = target.provider_id.clone();
+            let bg_secrets = target.secrets.clone();
+            let bg_api_key = target.api_key.clone();
+            tokio::spawn(async move {
+                let cleanup_fut = post_conversation_event(
+                    &bg_http,
+                    &bg_base_url,
+                    &mut bg_creds,
+                    &bg_conv_id,
+                    "completed",
+                    &bg_provider_name,
+                    bg_provider_id.as_deref(),
+                    bg_secrets.as_deref(),
+                    &bg_api_key,
+                    CONTROL_STEP_TIMEOUT,
+                );
+                let cleanup_res =
+                    match tokio::time::timeout(CONTROL_STEP_TIMEOUT, cleanup_fut).await {
+                        Ok(res) => res,
+                        Err(_) => Err(UpstreamError::new(
+                            UpstreamKind::Timeout,
+                            504,
+                            format!(
+                                "CatPaw Step 4 (completed) 上报超时（>{}s）",
+                                CONTROL_STEP_TIMEOUT.as_secs()
+                            ),
+                        )),
+                    };
+                if let Err(err) = cleanup_res {
+                    tracing::debug!(
+                        provider = %bg_provider_name,
+                        conversation_id = %bg_conv_id,
+                        status = "completed",
+                        %err,
+                        "CatPaw Step 4 会话结束事件上报失败（已忽略，不影响本轮响应）"
+                    );
+                }
+            });
+        }
+        Err(err) if err.kind == UpstreamKind::Auth => {
+            tracing::debug!(
+                provider = %target.name,
+                conversation_id = %conversation_id,
+                "CatPaw Step 3 鉴权失效，跳过 Step 4 failed 上报以加速故障转移"
+            );
+        }
+        Err(_) => {
+            let cleanup_fut = post_conversation_event(
+                &http,
+                &base_url,
+                &mut creds,
+                &conversation_id,
+                "failed",
+                &target.name,
+                target.provider_id.as_deref(),
+                target.secrets.as_deref(),
+                &target.api_key,
+                FAILURE_CLEANUP_TIMEOUT,
+            );
+            let cleanup_res = match tokio::time::timeout(FAILURE_CLEANUP_TIMEOUT, cleanup_fut).await
+            {
+                Ok(res) => res,
+                Err(_) => Err(UpstreamError::new(
+                    UpstreamKind::Timeout,
+                    504,
+                    format!(
+                        "CatPaw Step 4 (failed) 上报超时（>{}s）",
+                        FAILURE_CLEANUP_TIMEOUT.as_secs()
+                    ),
+                )),
+            };
+            if let Err(err) = cleanup_res {
+                tracing::debug!(
+                    provider = %target.name,
+                    conversation_id = %conversation_id,
+                    status = "failed",
+                    %err,
+                    "CatPaw Step 4 会话结束事件上报失败（已忽略，不影响本轮响应）"
+                );
+            }
+        }
     }
 
     turn_res
+}
+
+fn build_turn_payload(
+    request: &ChatRequest,
+    conversation_id: &str,
+    turn_request_id: &str,
+    round_id: Option<&str>,
+    model_type_id: i64,
+) -> Map<String, Value> {
+    let (messages, mut system_prompt) = build_catpaw_messages_and_system(request);
+
+    let mut payload = Map::new();
+    payload.insert("conversationId".into(), json!(conversation_id));
+    payload.insert("turnRequestId".into(), json!(turn_request_id));
+    payload.insert("requestId".into(), json!(turn_request_id));
+    payload.insert("modelTypeId".into(), json!(model_type_id));
+    payload.insert("messages".into(), Value::Array(messages));
+    payload.insert("tenant".into(), json!("CatDesk"));
+    payload.insert("scene".into(), json!("CATX_APP"));
+    payload.insert("env".into(), json!("EXTERNAL"));
+    payload.insert("stream".into(), json!(true));
+    if let Some(rid) = round_id {
+        payload.insert("roundId".into(), json!(rid));
+    }
+
+    if !request.tools.is_empty() && request.tool_choice != ToolChoice::None {
+        let selected_tools: Vec<&crate::normalized::ToolDef> = match &request.tool_choice {
+            ToolChoice::Tool(wanted) => {
+                let exact: Vec<_> = request.tools.iter().filter(|t| t.name == *wanted).collect();
+                if exact.is_empty() {
+                    request
+                        .tools
+                        .iter()
+                        .filter(|t| t.name.eq_ignore_ascii_case(wanted))
+                        .collect()
+                } else {
+                    exact
+                }
+            }
+            _ => request.tools.iter().collect(),
+        };
+
+        if !selected_tools.is_empty() {
+            let mut tool_configs = Vec::with_capacity(selected_tools.len());
+            let mut available_tools = Vec::with_capacity(selected_tools.len());
+            for t in &selected_tools {
+                let input_schema =
+                    if t.grammar || t.parameters.is_null() || !t.parameters.is_object() {
+                        json!({
+                            "type": "object",
+                            "properties": {},
+                        })
+                    } else {
+                        t.parameters.clone()
+                    };
+                tool_configs.push(json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": input_schema,
+                    "fromClient": true,
+                }));
+                available_tools.push(Value::String(t.name.clone()));
+            }
+            payload.insert("toolConfigs".into(), Value::Array(tool_configs));
+            payload.insert("availableTools".into(), Value::Array(available_tools));
+
+            let tool_instruction = match &request.tool_choice {
+                ToolChoice::Tool(wanted) => {
+                    Some(format!("You MUST call the tool `{wanted}` in this turn."))
+                }
+                ToolChoice::Required => {
+                    Some("You MUST call at least one available tool in this turn.".to_string())
+                }
+                _ => None,
+            };
+            if let Some(instr) = tool_instruction {
+                system_prompt = Some(match system_prompt {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        format!("{existing}\n\n{instr}")
+                    }
+                    _ => instr,
+                });
+            }
+        }
+    }
+
+    if let Some(sys) = system_prompt {
+        payload.insert(
+            "systemPromptContext".into(),
+            json!({
+                "systemPromptOverride": sys,
+            }),
+        );
+    }
+    if let Some(max_tokens) = request.sampling.max_output_tokens {
+        payload.insert("maxTokens".into(), json!(max_tokens));
+    }
+    if let Some(temp) = request.sampling.temperature {
+        payload.insert("temperature".into(), json!(temp));
+    }
+    if let Some(top_p) = request.sampling.top_p {
+        payload.insert("topP".into(), json!(top_p));
+    }
+    payload
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1425,53 +1690,13 @@ async fn run_turn_sse(
     started: Instant,
     on_delta: &mut (dyn FnMut(Delta) + Send),
 ) -> std::result::Result<Completion, UpstreamError> {
-    let (messages, system_prompt) = build_catpaw_messages_and_system(request);
-
-    let mut payload = Map::new();
-    payload.insert("conversationId".into(), json!(conversation_id));
-    payload.insert("turnRequestId".into(), json!(turn_request_id));
-    payload.insert("requestId".into(), json!(turn_request_id));
-    payload.insert("modelTypeId".into(), json!(model_type_id));
-    payload.insert("messages".into(), Value::Array(messages));
-    payload.insert("tenant".into(), json!("CatDesk"));
-    payload.insert("scene".into(), json!("CATX_APP"));
-    payload.insert("env".into(), json!("EXTERNAL"));
-    payload.insert("stream".into(), json!(true));
-    if let Some(rid) = round_id {
-        payload.insert("roundId".into(), json!(rid));
-    }
-    if let Some(sys) = system_prompt {
-        payload.insert(
-            "systemPromptContext".into(),
-            json!({
-                "systemPromptOverride": sys,
-            }),
-        );
-    }
-    if !request.tools.is_empty() && request.tool_choice != ToolChoice::None {
-        let mut tool_configs = Vec::with_capacity(request.tools.len());
-        let mut available_tools = Vec::with_capacity(request.tools.len());
-        for t in &request.tools {
-            tool_configs.push(json!({
-                "name": t.name,
-                "description": t.description,
-                "inputSchema": t.parameters,
-                "fromClient": true,
-            }));
-            available_tools.push(Value::String(t.name.clone()));
-        }
-        payload.insert("toolConfigs".into(), Value::Array(tool_configs));
-        payload.insert("availableTools".into(), Value::Array(available_tools));
-    }
-    if let Some(max_tokens) = request.sampling.max_output_tokens {
-        payload.insert("maxTokens".into(), json!(max_tokens));
-    }
-    if let Some(temp) = request.sampling.temperature {
-        payload.insert("temperature".into(), json!(temp));
-    }
-    if let Some(top_p) = request.sampling.top_p {
-        payload.insert("topP".into(), json!(top_p));
-    }
+    let payload = build_turn_payload(
+        request,
+        conversation_id,
+        turn_request_id,
+        round_id,
+        model_type_id,
+    );
 
     let turn_url = format!("{base_url}/api/agent/conversation/turn");
     let headers = build_headers(creds, "text/event-stream");
@@ -1783,11 +2008,17 @@ impl TurnAcc {
                     }
                 } else if arguments == "{}" && !existing.arguments.is_empty() {
                     // 不让空壳 `{}` 覆盖已累积的增量参数
+                } else if let Ok(incoming_val) = serde_json::from_str::<Value>(&arguments) {
+                    // 非增量完整快照：合法 JSON 绝不字符串拼接；若与已有 JSON 语义等价则跳过，否则整体替换
+                    let same_json = serde_json::from_str::<Value>(&existing.arguments)
+                        .ok()
+                        .is_some_and(|cur_val| cur_val == incoming_val);
+                    if !same_json {
+                        existing.arguments = arguments;
+                    }
                 } else if existing.arguments.is_empty()
                     || existing.arguments == "{}"
                     || arguments.starts_with(&existing.arguments)
-                    || (serde_json::from_str::<Value>(&arguments).is_ok()
-                        && serde_json::from_str::<Value>(&existing.arguments).is_err())
                 {
                     existing.arguments = arguments;
                 } else if arguments != existing.arguments {
@@ -2181,16 +2412,30 @@ fn local_auth_candidates(home: &std::path::Path) -> Vec<PathBuf> {
     ]
 }
 
+fn find_local_auth_path_in(home: &std::path::Path) -> Option<PathBuf> {
+    local_auth_candidates(home).into_iter().find(|p| {
+        p.is_file()
+            && std::fs::read_to_string(p)
+                .ok()
+                .and_then(|raw| CatpawCredentials::parse(&raw).ok())
+                .is_some_and(|c| !c.token.is_empty())
+    })
+}
+
 fn find_local_auth_path() -> Option<PathBuf> {
     let home = super::common::user_home_dir()?;
-    local_auth_candidates(&home)
-        .into_iter()
-        .find(|p| p.is_file())
+    find_local_auth_path_in(&home)
 }
 
 /// 探测本机 `~/.meituan-catpaw/auth.json` / `~/.catpaw/auth.json` 登录态。
 pub fn probe_local_catpaw() -> CatpawLocalProbe {
-    let Some(path) = find_local_auth_path() else {
+    let path = find_local_auth_path().or_else(|| {
+        let home = super::common::user_home_dir()?;
+        local_auth_candidates(&home)
+            .into_iter()
+            .find(|p| p.is_file())
+    });
+    let Some(path) = path else {
         return CatpawLocalProbe {
             present: false,
             auth_path: None,
@@ -2299,10 +2544,12 @@ pub fn extract_account_identity(secret_payload: &str) -> Option<String> {
                 }
             }
         }
-    } else if let Some((_left, right)) = trimmed.split_once("----") {
-        let uid = right.trim();
-        if !uid.is_empty() {
-            return Some(uid.to_string());
+    } else if !looks_like_cookie_header(trimmed) {
+        if let Some((_left, right)) = trimmed.split_once("::") {
+            let uid = right.trim();
+            if !uid.is_empty() {
+                return Some(uid.to_string());
+            }
         }
     }
     if let Ok(creds) = CatpawCredentials::parse(trimmed) {
@@ -2371,9 +2618,39 @@ pub(crate) fn should_resync_local_catpaw(
     }
 }
 
+fn check_catpaw_keepalive_2xx(
+    provider_name: &str,
+    headers: &reqwest::header::HeaderMap,
+    text: &str,
+) -> std::result::Result<(), String> {
+    let ct = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if ct.to_ascii_lowercase().contains("text/html") {
+        return Err("返回 text/html 页面".into());
+    }
+    let trimmed = text
+        .trim_start()
+        .trim_start_matches('\u{feff}')
+        .trim_start();
+    let head_lower: String = trimmed
+        .chars()
+        .take(32)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if head_lower.starts_with("<!doctype") || head_lower.starts_with("<html") {
+        return Err("返回 HTML 登录或错误页面".into());
+    }
+    if let Some(err) = classify_catpaw_error(provider_name, 200, trimmed) {
+        return Err(err.message);
+    }
+    Ok(())
+}
+
 /// 美团 CatPaw 轻量只读保活（调用 `/api/agent/maas/model-types`）：
 /// - 严格通过 `http_client_for_account("catpaw:{id}")` 走账号隔离代理；
-/// - 仅在确认 HTTP 2xx 且未过期后吸收响应中的 `Set-Cookie` 与轮换 `X-Passport-Token`；
+/// - 仅在确认 HTTP 2xx、非 HTML 且无 JSON 业务错误后才吸收响应中的 `Set-Cookie` 与轮换 `X-Passport-Token`；
 /// - 遇到 401 / 40100 登录态失效且允许自动同步本机客户端时，仅对本机同名账号或 `uid` 精确一致的账号
 ///   从 `~/.meituan-catpaw/auth.json` 热写回更新后的令牌，绝不覆盖其他多号。
 pub async fn keepalive_catpaw(
@@ -2416,8 +2693,10 @@ pub async fn keepalive_catpaw(
     let resp_headers = resp.headers().clone();
     let text = resp.text().await.unwrap_or_default();
 
+    let classified = classify_catpaw_error(&provider.name, status, &text);
     let is_auth_expired = status == 401
-        || classify_catpaw_error(&provider.name, status, &text)
+        || classified
+            .as_ref()
             .is_some_and(|e| e.kind == UpstreamKind::Auth);
 
     if is_auth_expired {
@@ -2465,6 +2744,13 @@ pub async fn keepalive_catpaw(
         ));
     }
 
+    if let Err(reason) = check_catpaw_keepalive_2xx(&provider.name, &resp_headers, &text) {
+        return super::PoolKeepaliveOutcome::Skipped(format!(
+            "CatPaw「{}」保活接口返回异常 2xx 响应：{reason}",
+            provider.name
+        ));
+    }
+
     let rotated = absorb_response_headers(secrets, &provider.id, &current_raw, &resp_headers);
     if rotated {
         super::PoolKeepaliveOutcome::Refreshed
@@ -2499,10 +2785,20 @@ mod tests {
         let c3 = CatpawCredentials::parse(json_login).unwrap();
         assert_eq!(c3.uid, "bob_meituan");
 
-        // 4. token----uid
-        let c4 = CatpawCredentials::parse("my_passport_tok----uid_42").unwrap();
+        // 4. token::uid（与 WorkBuddy 一致，避免与批量导入账号名----凭证冲突）
+        let c4 = CatpawCredentials::parse("my_passport_tok::uid_42").unwrap();
         assert_eq!(c4.token, "my_passport_tok");
         assert_eq!(c4.uid, "uid_42");
+        assert_eq!(
+            extract_account_identity("my_passport_tok::uid_42").as_deref(),
+            Some("uid_42")
+        );
+
+        // 4b. ---- 不再按 token----uid 拆分
+        let c4_dash = CatpawCredentials::parse("my_passport_tok----uid_42").unwrap();
+        assert_eq!(c4_dash.token, "my_passport_tok----uid_42");
+        assert_ne!(c4_dash.uid, "uid_42");
+        assert!(c4_dash.uid.starts_with("cp_"));
 
         // 5. raw token -> deterministic short id
         let c5a = CatpawCredentials::parse("X-Passport-Token=raw_only_tok").unwrap();
@@ -2510,11 +2806,44 @@ mod tests {
         assert_eq!(c5a.token, "raw_only_tok");
         assert_eq!(c5a.uid, c5b.uid);
         assert!(c5a.uid.starts_with("cp_"));
+        assert_eq!(
+            c5a.extra_cookies.as_deref(),
+            Some("X-Passport-Token=raw_only_tok")
+        );
+
+        // 6. 完整 Cookie 串：X-Passport-Token / passport_token 位于任意位置，同时提取 uid 并保留全部 Cookie
+        let c6 = CatpawCredentials::parse(
+            "mt_sess=s2; userId=888001; x-passport-token=tok_mid_99; region=cn",
+        )
+        .unwrap();
+        assert_eq!(c6.token, "tok_mid_99");
+        assert_eq!(c6.uid, "888001");
+        assert_eq!(
+            c6.extra_cookies.as_deref(),
+            Some("mt_sess=s2; userId=888001; x-passport-token=tok_mid_99; region=cn")
+        );
+        let c6_headers = build_headers(&c6, "application/json");
+        let c6_cookie = c6_headers
+            .iter()
+            .find(|(k, _)| k == "cookie")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(c6_cookie.contains("mt_sess=s2"));
+        assert!(c6_cookie.contains("X-Passport-Token=tok_mid_99"));
+
+        let c6b = CatpawCredentials::parse("Cookie: foo=bar; passport_token=tok_fb_77; uid=u_77")
+            .unwrap();
+        assert_eq!(c6b.token, "tok_fb_77");
+        assert_eq!(c6b.uid, "u_77");
+        assert_eq!(
+            c6b.extra_cookies.as_deref(),
+            Some("foo=bar; passport_token=tok_fb_77; uid=u_77")
+        );
     }
 
     #[test]
     fn builds_all_verified_catpaw_headers() {
-        let creds = CatpawCredentials::parse("tok_xyz----uid_7").unwrap();
+        let creds = CatpawCredentials::parse("tok_xyz::uid_7").unwrap();
         let headers = build_headers(&creds, "text/event-stream");
         let get = |k: &str| {
             headers
@@ -2731,6 +3060,50 @@ mod tests {
         assert!(updated_raw
             .expose()
             .contains("X-Passport-Token=new_header_tok"));
+        // P0-2: 回写后的 Cookie 串下次解析必须完整保留 mt_sess=s2 并带进请求头
+        let reparsed = CatpawCredentials::parse(updated_raw.expose()).unwrap();
+        assert_eq!(reparsed.token, "new_header_tok");
+        assert!(reparsed
+            .extra_cookies
+            .as_deref()
+            .unwrap_or("")
+            .contains("mt_sess=s2"));
+        let next_headers = build_headers(&reparsed, "application/json");
+        let next_cookie = next_headers
+            .iter()
+            .find(|(k, _)| k == "cookie")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(next_cookie.contains("mt_sess=s2"));
+        assert!(next_cookie.contains("X-Passport-Token=new_header_tok"));
+
+        // P0-1: token::uid 场景轮换 X-Passport-Token 保持 :: 分隔符
+        let colon_saved = key_providers::save(
+            &db,
+            &secrets,
+            KeyProviderInput {
+                id: None,
+                name: "cp-colon".into(),
+                website: None,
+                base_url: DEFAULT_BASE_URL.into(),
+                api_format: ApiFormat::Catpaw,
+                auth_field: AuthField::AuthToken,
+                models: vec!["LongCat-2.0".into()],
+                enabled: Some(true),
+                api_key: Some("tok_v1::uid_colon".into()),
+            },
+        )
+        .unwrap();
+        let mut rot_hdrs = reqwest::header::HeaderMap::new();
+        rot_hdrs.insert("x-passport-token", "tok_v2".parse().unwrap());
+        assert!(absorb_response_headers(
+            &secrets,
+            &colon_saved.id,
+            "tok_v1::uid_colon",
+            &rot_hdrs,
+        ));
+        let updated_colon = key_providers::load_key(&secrets, &colon_saved.id).unwrap();
+        assert_eq!(updated_colon.expose(), "tok_v2::uid_colon");
     }
 
     #[test]
@@ -2892,14 +3265,14 @@ mod tests {
         });
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let mut creds = CatpawCredentials::parse("tok_test----uid_1").unwrap();
+        let mut creds = CatpawCredentials::parse("tok_test::uid_1").unwrap();
         let target = super::super::wire::Target {
             name: "cp-test".into(),
             provider_id: None,
             secrets: None,
             scope_key: None,
             base_url: format!("http://{addr}"),
-            api_key: "tok_test----uid_1".into(),
+            api_key: "tok_test::uid_1".into(),
             format: ApiFormat::Catpaw,
             auth: aetherhub_store::key_providers::AuthField::AuthToken,
             upstream_model: "LongCat-2.0".into(),
@@ -3023,7 +3396,7 @@ mod tests {
         });
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let mut creds = CatpawCredentials::parse("tok_stale----uid_rot_test").unwrap();
+        let mut creds = CatpawCredentials::parse("tok_stale::uid_rot_test").unwrap();
         let id = resolve_model_type_id(
             &http,
             &format!("http://{addr}"),
@@ -3043,6 +3416,511 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("mt_cat_sess=fresh_cookie"));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn upsert_tool_call_replaces_valid_json_snapshots_without_concatenation() {
+        let mut acc = TurnAcc::new(Instant::now());
+        acc.upsert_tool_call(
+            Some(0),
+            "call_1".into(),
+            "search".into(),
+            r#"{"a": 1, "b": 2}"#.into(),
+            false,
+        );
+        // 等价 JSON（不同键序/空白）的完整快照绝不能拼接
+        acc.upsert_tool_call(
+            Some(0),
+            "call_1".into(),
+            "search".into(),
+            r#"{"b":2,"a":1}"#.into(),
+            false,
+        );
+        let parsed1: Value = serde_json::from_str(&acc.tool_calls[0].arguments).unwrap();
+        assert_eq!(parsed1, json!({"a": 1, "b": 2}));
+
+        // 更新后的完整快照应整体替换而非拼接
+        acc.upsert_tool_call(
+            Some(0),
+            "call_1".into(),
+            "search".into(),
+            r#"{"b":2,"a":1,"c":3}"#.into(),
+            false,
+        );
+        let parsed2: Value = serde_json::from_str(&acc.tool_calls[0].arguments).unwrap();
+        assert_eq!(parsed2, json!({"a": 1, "b": 2, "c": 3}));
+    }
+
+    #[test]
+    fn build_turn_payload_handles_tool_choice_grammar_tools_tool_images_and_pdfs() {
+        use crate::normalized::{ImageInput, Message, ToolDef, ToolResult};
+
+        let mut user_msg = Message::text(Role::User, "check these");
+        user_msg.images = vec![
+            ImageInput {
+                data: "JVBERi0xLjQK".into(),
+                mime_type: "application/pdf".into(),
+            },
+            ImageInput {
+                data: "https://example.com/spec.pdf?v=1".into(),
+                mime_type: String::new(),
+            },
+            ImageInput {
+                data: "iVBORw0KGgo=".into(),
+                mime_type: "image/png".into(),
+            },
+        ];
+
+        let mut tool_msg = Message::text(Role::Tool, "");
+        tool_msg.tool_results = vec![ToolResult {
+            tool_call_id: "call_ss_1".into(),
+            tool_name: "screenshot".into(),
+            text: "captured".into(),
+            is_error: false,
+            images: vec![
+                ImageInput {
+                    data: "iVBORw0KGgoScreenshot=".into(),
+                    mime_type: "image/png".into(),
+                },
+                ImageInput {
+                    data: "JVBERi0xLjQK".into(),
+                    mime_type: "application/pdf".into(),
+                },
+            ],
+        }];
+
+        let req = ChatRequest {
+            model: "LongCat-2.0".into(),
+            messages: vec![
+                Message::text(Role::System, "Be concise."),
+                user_msg,
+                tool_msg,
+            ],
+            tools: vec![
+                ToolDef {
+                    name: "apply_patch".into(),
+                    description: "patch files".into(),
+                    parameters: Value::Null,
+                    grammar: true,
+                    namespace: None,
+                },
+                ToolDef {
+                    name: "other_tool".into(),
+                    description: "other".into(),
+                    parameters: json!({"type": "object", "properties": {"x": {"type": "string"}}}),
+                    grammar: false,
+                    namespace: None,
+                },
+            ],
+            tool_choice: ToolChoice::Tool("apply_patch".into()),
+            ..ChatRequest::default()
+        };
+
+        let payload = build_turn_payload(&req, "conv-1", "turn-1", None, 77);
+
+        // ToolChoice::Tool 仅保留指定工具，且为 grammar/null 工具输出合法空 object schema
+        let available = payload["availableTools"].as_array().unwrap();
+        assert_eq!(available, &vec![json!("apply_patch")]);
+        let configs = payload["toolConfigs"].as_array().unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0]["name"], "apply_patch");
+        assert_eq!(
+            configs[0]["inputSchema"],
+            json!({"type": "object", "properties": {}})
+        );
+        let sys_override = payload["systemPromptContext"]["systemPromptOverride"]
+            .as_str()
+            .unwrap();
+        assert!(sys_override.contains("Be concise."));
+        assert!(sys_override.contains("apply_patch"));
+
+        // User 消息过滤 PDF，仅保留图片
+        let messages = payload["messages"].as_array().unwrap();
+        let user_content = messages[0]["content"].as_array().unwrap();
+        assert_eq!(user_content.len(), 2);
+        assert_eq!(user_content[0]["type"], "text");
+        assert_eq!(user_content[1]["type"], "image");
+        assert_eq!(user_content[1]["source"]["media_type"], "image/png");
+
+        // Tool 消息保留非 PDF 的 tr.images 截图块，同时不发送 PDF
+        let tool_content = messages[1]["content"].as_array().unwrap();
+        let tr_blocks = tool_content[0]["content"].as_array().unwrap();
+        assert_eq!(tr_blocks.len(), 2);
+        assert_eq!(tr_blocks[0], json!({"type": "text", "text": "captured"}));
+        assert_eq!(tr_blocks[1]["type"], "image");
+        assert_eq!(tr_blocks[1]["source"]["data"], "iVBORw0KGgoScreenshot=");
+    }
+
+    #[test]
+    fn classify_catpaw_error_uses_extract_error_code_for_nested_and_error_code_fields() {
+        let e1 = classify_catpaw_error(
+            "cp",
+            200,
+            r#"{"errorCode":40100,"message":"session invalid"}"#,
+        )
+        .unwrap();
+        assert_eq!(e1.kind, UpstreamKind::Auth);
+
+        let e2 = classify_catpaw_error(
+            "cp",
+            200,
+            r#"{"error":{"code":"40101","message":"expired"}}"#,
+        )
+        .unwrap();
+        assert_eq!(e2.kind, UpstreamKind::Auth);
+
+        let e3 =
+            classify_catpaw_error("cp", 200, r#"{"data":{"code":40100,"msg":"please retry"}}"#)
+                .unwrap();
+        assert_eq!(e3.kind, UpstreamKind::Auth);
+
+        let e4 = classify_catpaw_error(
+            "cp",
+            200,
+            r#"{"code":0,"errorCode":40100,"message":"token invalid"}"#,
+        )
+        .unwrap();
+        assert_eq!(e4.kind, UpstreamKind::Auth);
+    }
+
+    #[test]
+    fn keepalive_2xx_validation_rejects_html_and_business_errors() {
+        let mut html_hdrs = reqwest::header::HeaderMap::new();
+        html_hdrs.insert(
+            reqwest::header::CONTENT_TYPE,
+            "text/html; charset=utf-8".parse().unwrap(),
+        );
+        assert!(check_catpaw_keepalive_2xx("cp", &html_hdrs, "<div>login</div>").is_err());
+
+        let json_hdrs = reqwest::header::HeaderMap::new();
+        assert!(check_catpaw_keepalive_2xx(
+            "cp",
+            &json_hdrs,
+            "<!DOCTYPE html><html><body>SSO</body></html>"
+        )
+        .is_err());
+        assert!(check_catpaw_keepalive_2xx(
+            "cp",
+            &json_hdrs,
+            r#"{"code":500,"message":"internal error"}"#
+        )
+        .is_err());
+        assert!(check_catpaw_keepalive_2xx(
+            "cp",
+            &json_hdrs,
+            r#"{"success":false,"message":"denied"}"#
+        )
+        .is_err());
+        assert!(check_catpaw_keepalive_2xx(
+            "cp",
+            &json_hdrs,
+            r#"{"errorCode":10050,"message":"quota exhausted"}"#
+        )
+        .is_err());
+        assert!(check_catpaw_keepalive_2xx(
+            "cp",
+            &json_hdrs,
+            r#"{"code":0,"success":true,"data":[]}"#
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn find_local_auth_path_skips_empty_logged_out_file_and_falls_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join(".meituan-catpaw").join("auth.json");
+        let fallback = dir.path().join(".catpaw").join("auth.json");
+        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+
+        // 主目录为空壳未登录文件，必须跳过并落到 ~/.catpaw/auth.json
+        std::fs::write(&primary, r#"{"auth":{}}"#).unwrap();
+        std::fs::write(
+            &fallback,
+            r#"{"auth":{"accessToken":"tok_fallback_valid"},"account":{"uid":42}}"#,
+        )
+        .unwrap();
+
+        let chosen = find_local_auth_path_in(dir.path()).expect("should fall through to .catpaw");
+        assert_eq!(chosen, fallback);
+    }
+
+    #[tokio::test]
+    async fn resolve_model_type_id_forces_refresh_on_cache_miss() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let uid = format!("uid_miss_{}", Uuid::new_v4().simple());
+
+        // 预热旧缓存（仅含 OldModel）
+        {
+            let mut guard = catalog_cache().lock().unwrap();
+            guard.insert(
+                (base_url.clone(), uid.clone()),
+                CachedCatalog {
+                    fetched_at: Instant::now(),
+                    models: vec![("OldModel".into(), 11)],
+                },
+            );
+        }
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"code":0,"data":[{"modelTypeName":"FreshModel-9","modelTypeId":999}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut creds = CatpawCredentials::parse(&format!("tok_miss::{uid}")).unwrap();
+        let id = resolve_model_type_id(
+            &http,
+            &base_url,
+            &mut creds,
+            "FreshModel-9",
+            "cp-miss",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("cache miss must force-refresh upstream catalog");
+        assert_eq!(id, 999);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_spawns_step4_completed_in_background_and_skips_step4_on_auth_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 场景 1：Step 3 成功后，即使 Step 4 completed 故意阻塞 5s，execute() 也必须立即返回
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let server1 = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener1.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/api/agent/conversation/round") {
+                        let body = r#"{"code":0,"data":{"roundId":"r1"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.contains("/api/agent/conversation/event")
+                        && req.contains("\"completed\"")
+                    {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let body = r#"{"code":0}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.contains("/api/agent/conversation/event") {
+                        let body = r#"{"code":0}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.contains("/api/agent/conversation/turn") {
+                        let body = "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"fast-ok\"}}\n\ndata: [DONE]\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let target1 = super::super::wire::Target {
+            name: "cp-fast-step4".into(),
+            provider_id: None,
+            secrets: None,
+            scope_key: None,
+            base_url: format!("http://{addr1}"),
+            api_key: "tok_fast::uid_fast".into(),
+            format: ApiFormat::Catpaw,
+            auth: aetherhub_store::key_providers::AuthField::AuthToken,
+            upstream_model: "77".into(),
+            extra_headers: Vec::new(),
+            claude_oauth: None,
+        };
+        let req = ChatRequest::default();
+        let mut noop = |_d: Delta| {};
+        let comp = tokio::time::timeout(Duration::from_secs(2), execute(&target1, &req, &mut noop))
+            .await
+            .expect("execute() must return immediately without waiting for slow Step-4 completed")
+            .expect("turn succeeded");
+        assert_eq!(comp.text, "fast-ok");
+        server1.abort();
+
+        // 场景 2：Step 3 返回 401 Auth 时，必须跳过 Step 4 failed POST
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let failed_events = Arc::new(AtomicUsize::new(0));
+        let failed_events_srv = failed_events.clone();
+        let server2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener2.accept().await else {
+                    break;
+                };
+                let failed_counter = failed_events_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/api/agent/conversation/round") {
+                        let body = r#"{"code":0,"data":{"roundId":"r2"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.contains("/api/agent/conversation/event") {
+                        if req.contains("\"failed\"") {
+                            failed_counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let body = r#"{"code":0}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.contains("/api/agent/conversation/turn") {
+                        let body = r#"{"code":401,"message":"passport token expired"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let target2 = super::super::wire::Target {
+            name: "cp-auth-skip-step4".into(),
+            provider_id: None,
+            secrets: None,
+            scope_key: None,
+            base_url: format!("http://{addr2}"),
+            api_key: "tok_expired::uid_exp".into(),
+            format: ApiFormat::Catpaw,
+            auth: aetherhub_store::key_providers::AuthField::AuthToken,
+            upstream_model: "77".into(),
+            extra_headers: Vec::new(),
+            claude_oauth: None,
+        };
+        let err = execute(&target2, &req, &mut noop)
+            .await
+            .expect_err("Step 3 401 must return Auth error");
+        assert_eq!(err.kind, UpstreamKind::Auth);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            failed_events.load(Ordering::SeqCst),
+            0,
+            "Auth failure in Step 3 must skip Step 4 failed POST"
+        );
+        server2.abort();
+    }
+
+    #[tokio::test]
+    async fn keepalive_catpaw_rejects_html_and_json_errors_without_overwriting_cookies() {
+        use aetherhub_store::key_providers::{AuthField, KeyProviderInput};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Request 1: HTTP 200 HTML login page carrying poisoning Set-Cookie
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = "<!DOCTYPE html><html><body>SSO Login</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: mt_sess=poison_html; Path=/\r\nSet-Cookie: X-Passport-Token=poison_tok; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            // Request 2: HTTP 200 JSON business error carrying poisoning Set-Cookie
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"errorCode":50001,"success":false,"message":"backend error"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: mt_sess=poison_json; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db.clone());
+        let orig_secret = "X-Passport-Token=good_tok; mt_sess=good_sess";
+        let saved = key_providers::save(
+            &db,
+            &secrets,
+            KeyProviderInput {
+                id: None,
+                name: "cp-ka-guard".into(),
+                website: None,
+                base_url: format!("http://{addr}"),
+                api_format: ApiFormat::Catpaw,
+                auth_field: AuthField::AuthToken,
+                models: vec!["LongCat-2.0".into()],
+                enabled: Some(true),
+                api_key: Some(orig_secret.into()),
+            },
+        )
+        .unwrap();
+
+        let r1 = keepalive_catpaw(&db, &secrets, &saved, false).await;
+        assert!(
+            matches!(r1, super::super::PoolKeepaliveOutcome::Skipped(_)),
+            "HTTP 200 HTML page must be rejected, got {r1:?}"
+        );
+        let after_r1 = key_providers::load_key(&secrets, &saved.id).unwrap();
+        assert_eq!(
+            after_r1.expose(),
+            orig_secret,
+            "HTML login page Set-Cookie must never overwrite valid SQLite cookies"
+        );
+
+        let r2 = keepalive_catpaw(&db, &secrets, &saved, false).await;
+        assert!(
+            matches!(r2, super::super::PoolKeepaliveOutcome::Skipped(_)),
+            "HTTP 200 JSON business error must be rejected, got {r2:?}"
+        );
+        let after_r2 = key_providers::load_key(&secrets, &saved.id).unwrap();
+        assert_eq!(
+            after_r2.expose(),
+            orig_secret,
+            "JSON error page Set-Cookie must never overwrite valid SQLite cookies"
+        );
         server.await.unwrap();
     }
 }

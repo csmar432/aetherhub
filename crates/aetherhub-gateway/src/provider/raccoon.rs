@@ -1,6 +1,6 @@
 //! 商汤小浣熊（SenseTime Raccoon / `xiaohuanxiong.com`）桌面客户端原生协议适配。
 //!
-//! 基于小浣熊桌面端 1.3.3 协议要点：
+//! 基于小浣熊桌面端 1.3.2 协议要点：
 //!
 //! - **极简聊天请求头**：仅发送 `authorization: Bearer <access_token>` 与 `connection: close`，
 //!   调用方（`wire.rs`）切勿附加 `X-Stainless-*` 或自定义 `User-Agent`，避免触发风控；
@@ -77,6 +77,8 @@ pub struct RaccoonCredentials {
     pub office_identity: Option<String>,
     #[serde(default)]
     pub device_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
 }
 
 impl fmt::Debug for RaccoonCredentials {
@@ -97,6 +99,7 @@ impl fmt::Debug for RaccoonCredentials {
             .field("expires_at", &self.expires_at)
             .field("office_identity", &self.office_identity)
             .field("device_id", &self.device_id)
+            .field("user_id", &self.user_id)
             .finish()
     }
 }
@@ -117,13 +120,32 @@ struct RawRaccoonJson {
         alias = "trusted_device_id"
     )]
     device_id: Option<String>,
+    #[serde(alias = "userId", alias = "uid")]
+    user_id: Option<Value>,
     data: Option<Box<RawRaccoonJson>>,
+}
+
+fn value_as_non_empty_id(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_office_identity(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal"))
+        .map(str::to_string)
 }
 
 impl RaccoonCredentials {
     /// 解析商汤小浣熊凭证：支持裸 JWT（自动剥离 `Bearer `）或 JSON 对象
     /// （`access_token`/`accessToken`、`refresh_token`/`refreshToken`、`expires_at`/`expiresAt`、
-    /// `office_identity`/`officeIdentity`/`org_code`/`orgCode`、`device_id`/`deviceId`）。
+    /// `office_identity`/`officeIdentity`/`org_code`/`orgCode`、`device_id`/`deviceId`、`user_id`/`userId`/`uid`）。
     pub fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
         if trimmed.starts_with('{') {
@@ -148,22 +170,33 @@ impl RaccoonCredentials {
                             .and_then(|d| d.expires_at.as_ref())
                             .and_then(parse_timestamp_ms)
                     });
-                let office_identity = parsed
-                    .office_identity
-                    .or_else(|| inner.and_then(|d| d.office_identity.clone()))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                let office_identity = normalize_office_identity(
+                    parsed
+                        .office_identity
+                        .as_deref()
+                        .or_else(|| inner.and_then(|d| d.office_identity.as_deref())),
+                );
                 let device_id = parsed
                     .device_id
                     .or_else(|| inner.and_then(|d| d.device_id.clone()))
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let user_id = parsed
+                    .user_id
+                    .as_ref()
+                    .and_then(value_as_non_empty_id)
+                    .or_else(|| {
+                        inner
+                            .and_then(|d| d.user_id.as_ref())
+                            .and_then(value_as_non_empty_id)
+                    });
                 return Self {
                     access_token: access,
                     refresh_token: refresh,
                     expires_at,
                     office_identity,
                     device_id,
+                    user_id,
                 };
             }
         }
@@ -173,6 +206,7 @@ impl RaccoonCredentials {
             expires_at: None,
             office_identity: None,
             device_id: None,
+            user_id: None,
         }
     }
 
@@ -235,13 +269,8 @@ impl RaccoonCredentials {
         if let Some(exp) = self.effective_expires_at_ms() {
             obj.insert("expires_at".into(), json!(exp));
         }
-        if let Some(org) = self
-            .office_identity
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            obj.insert("office_identity".into(), Value::String(org.to_string()));
+        if let Some(org) = normalize_office_identity(self.office_identity.as_deref()) {
+            obj.insert("office_identity".into(), Value::String(org));
         }
         if let Some(dev) = self
             .device_id
@@ -250,6 +279,14 @@ impl RaccoonCredentials {
             .filter(|s| !s.is_empty())
         {
             obj.insert("device_id".into(), Value::String(dev.to_string()));
+        }
+        if let Some(uid) = self
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("user_id".into(), Value::String(uid.to_string()));
         }
         Value::Object(obj).to_string()
     }
@@ -293,6 +330,13 @@ fn resolve_cache_key(provider_key: &str, creds: &RaccoonCredentials, source_hash
     let trimmed = provider_key.trim();
     if !trimmed.is_empty() {
         trimmed.to_ascii_lowercase()
+    } else if let Some(uid) = creds
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("uid:{uid}")
     } else if let Some(sub) = creds.jwt_sub() {
         format!("sub:{sub}")
     } else {
@@ -300,22 +344,22 @@ fn resolve_cache_key(provider_key: &str, creds: &RaccoonCredentials, source_hash
     }
 }
 
-/// 解析并返回可用的商汤小浣熊 `access_token`。
+/// 解析并返回完整的商汤小浣熊凭证（含最新轮换后的 `access_token`、`office_identity`、`device_id` 与 `user_id`）。
 ///
 /// - 优先命中进程内单飞缓存（剩余有效期 > 300s 立即返回）；
 /// - 即将过期且存在 `refresh_token` 时，在每账号独立异步互斥锁下向 [`REFRESH_URL`]
 ///   发送 `{"refresh_token": ...}`（仅带 `Content-Type: application/json`），校验 `code == 0`
 ///   并轮换缓存中的 `access_token` 与 `refresh_token`（响应省略或留空时保留旧 `refresh_token`），
 ///   且在锁内原子写回 SQLite；
-/// - 若无 `refresh_token`，直接返回解析出的原始 `access_token`。
-pub async fn resolve_access_token(
+/// - 若无 `refresh_token`，直接返回解析出的最新凭证。
+pub async fn resolve_credentials(
     http: &reqwest::Client,
     provider_key: &str,
     raw_credential: &str,
     provider_id: Option<&str>,
     secrets: Option<&dyn SecretStore>,
-) -> std::result::Result<String, UpstreamError> {
-    let (tok, _) = resolve_access_token_inner(
+) -> std::result::Result<RaccoonCredentials, UpstreamError> {
+    let (creds, _) = resolve_credentials_inner(
         http,
         provider_key,
         raw_credential,
@@ -325,19 +369,19 @@ pub async fn resolve_access_token(
         false,
     )
     .await?;
-    Ok(tok)
+    Ok(creds)
 }
 
-/// 强制驱逐缓存并在单飞锁下执行一次商汤小浣熊刷新（供 `wire.rs` 收到 HTTP 401 后 1 次自愈重试）。
-pub async fn resolve_access_token_forced(
+/// 强制驱逐缓存并在单飞锁下执行一次商汤小浣熊刷新，返回最新完整凭证（供 `wire.rs` 与模型探测收到 401 后自愈重试）。
+pub async fn resolve_credentials_forced(
     http: &reqwest::Client,
     provider_key: &str,
     raw_credential: &str,
     provider_id: Option<&str>,
     secrets: Option<&dyn SecretStore>,
-) -> std::result::Result<String, UpstreamError> {
+) -> std::result::Result<RaccoonCredentials, UpstreamError> {
     invalidate_cached_token(provider_key);
-    let (tok, _) = resolve_access_token_inner(
+    let (creds, _) = resolve_credentials_inner(
         http,
         provider_key,
         raw_credential,
@@ -347,10 +391,116 @@ pub async fn resolve_access_token_forced(
         true,
     )
     .await?;
-    Ok(tok)
+    Ok(creds)
 }
 
-async fn resolve_access_token_inner(
+/// 解析并返回可用的商汤小浣熊 `access_token`（委托给 [`resolve_credentials`]）。
+pub async fn resolve_access_token(
+    http: &reqwest::Client,
+    provider_key: &str,
+    raw_credential: &str,
+    provider_id: Option<&str>,
+    secrets: Option<&dyn SecretStore>,
+) -> std::result::Result<String, UpstreamError> {
+    resolve_credentials(http, provider_key, raw_credential, provider_id, secrets)
+        .await
+        .map(|creds| creds.access_token)
+}
+
+/// 强制驱逐缓存并在单飞锁下执行一次商汤小浣熊刷新，返回最新 `access_token`（委托给 [`resolve_credentials_forced`]）。
+pub async fn resolve_access_token_forced(
+    http: &reqwest::Client,
+    provider_key: &str,
+    raw_credential: &str,
+    provider_id: Option<&str>,
+    secrets: Option<&dyn SecretStore>,
+) -> std::result::Result<String, UpstreamError> {
+    resolve_credentials_forced(http, provider_key, raw_credential, provider_id, secrets)
+        .await
+        .map(|creds| creds.access_token)
+}
+
+fn parse_refresh_response_credentials(
+    body_json: &Value,
+    fallback_rt: String,
+    preserved_office_identity: Option<String>,
+    preserved_device_id: Option<String>,
+    preserved_user_id: Option<String>,
+    provider_key: &str,
+) -> std::result::Result<RaccoonCredentials, UpstreamError> {
+    let data = body_json.get("data").unwrap_or(body_json);
+    let new_access = data
+        .get("access_token")
+        .or_else(|| data.get("accessToken"))
+        .or_else(|| body_json.get("access_token"))
+        .or_else(|| body_json.get("accessToken"))
+        .and_then(Value::as_str)
+        .map(strip_bearer)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            UpstreamError::new(
+                UpstreamKind::Upstream,
+                502,
+                format!("商汤小浣熊「{provider_key}」刷新响应缺少 access_token"),
+            )
+        })?;
+
+    let new_refresh = data
+        .get("refresh_token")
+        .or_else(|| data.get("refreshToken"))
+        .or_else(|| body_json.get("refresh_token"))
+        .or_else(|| body_json.get("refreshToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(Some(fallback_rt));
+
+    let new_expires_at = data
+        .get("expires_at")
+        .or_else(|| data.get("expiresAt"))
+        .or_else(|| body_json.get("expires_at"))
+        .or_else(|| body_json.get("expiresAt"))
+        .and_then(parse_timestamp_ms)
+        .or_else(|| {
+            data.get("expires_in")
+                .or_else(|| data.get("expiresIn"))
+                .or_else(|| body_json.get("expires_in"))
+                .and_then(value_as_i64)
+                .filter(|&secs| secs > 0)
+                .map(|secs| now_unix_ms().saturating_add(secs.saturating_mul(1000)))
+        });
+
+    let raw_refresh_org = data
+        .get("office_identity")
+        .or_else(|| data.get("officeIdentity"))
+        .or_else(|| data.get("org_code"))
+        .or_else(|| data.get("orgCode"))
+        .and_then(Value::as_str);
+    let new_office_identity = match raw_refresh_org {
+        Some(org) => normalize_office_identity(Some(org)),
+        None => normalize_office_identity(preserved_office_identity.as_deref()),
+    };
+
+    let new_user_id = data
+        .get("user_id")
+        .or_else(|| data.get("userId"))
+        .or_else(|| data.get("uid"))
+        .or_else(|| body_json.get("user_id"))
+        .and_then(value_as_non_empty_id)
+        .or(preserved_user_id);
+
+    Ok(RaccoonCredentials {
+        access_token: new_access,
+        refresh_token: new_refresh,
+        expires_at: new_expires_at,
+        office_identity: new_office_identity,
+        device_id: preserved_device_id,
+        user_id: new_user_id,
+    })
+}
+
+async fn resolve_credentials_inner(
     http: &reqwest::Client,
     provider_key: &str,
     raw_credential: &str,
@@ -358,7 +508,7 @@ async fn resolve_access_token_inner(
     secrets: Option<&dyn SecretStore>,
     margin_secs: i64,
     force_refresh: bool,
-) -> std::result::Result<(String, bool), UpstreamError> {
+) -> std::result::Result<(RaccoonCredentials, bool), UpstreamError> {
     let parsed = RaccoonCredentials::parse(raw_credential);
     let source_hash = sha256_hex(raw_credential.trim().as_bytes());
     let cache_key = resolve_cache_key(provider_key, &parsed, &source_hash);
@@ -373,7 +523,7 @@ async fn resolve_access_token_inner(
                     .creds
                     .needs_refresh_at_with_margin(now_ms, margin_secs)
             {
-                return Ok((entry.creds.access_token.clone(), false));
+                return Ok((entry.creds.clone(), false));
             }
         }
     }
@@ -392,15 +542,15 @@ async fn resolve_access_token_inner(
                 creds: parsed.clone(),
             },
         );
-        return Ok((parsed.access_token, false));
+        return Ok((parsed, false));
     }
 
-    // 3. 没有 refresh_token 且无法回查 SQLite 时直接返回原始 access_token 交由上游判定；
+    // 3. 没有 refresh_token 且无法回查 SQLite 时直接返回原始凭证交由上游判定；
     //    若已绑定 provider_id + secrets，则必须进锁重读 SQLite，避免错过其他并发请求或本机热同步刚写入的新令牌。
     let has_store_lookup = provider_id.is_some_and(|s| !s.trim().is_empty()) && secrets.is_some();
     if parsed.refresh_token.is_none() && !has_store_lookup {
         if !parsed.access_token.is_empty() {
-            return Ok((parsed.access_token, false));
+            return Ok((parsed, false));
         }
         return Err(UpstreamError::new(
             UpstreamKind::Auth,
@@ -423,7 +573,7 @@ async fn resolve_access_token_inner(
                         .creds
                         .needs_refresh_at_with_margin(now_after_lock, margin_secs)
                 {
-                    return Ok((entry.creds.access_token.clone(), false));
+                    return Ok((entry.creds.clone(), false));
                 }
                 entry.creds.refresh_token.clone()
             } else {
@@ -436,9 +586,10 @@ async fn resolve_access_token_inner(
 
     // 拿锁后重读 SQLite 最新密文，若其他并发请求或本机热同步已轮换凭证则直接复用，绝不重放旧 RT！
     let mut latest_rt: Option<String> = None;
-    let mut latest_access: Option<String> = None;
+    let mut latest_creds: Option<RaccoonCredentials> = None;
     let mut preserved_office_identity = parsed.office_identity.clone();
     let mut preserved_device_id = parsed.device_id.clone();
+    let mut preserved_user_id = parsed.user_id.clone();
     if let (Some(pid), Some(sec)) = (
         provider_id.map(str::trim).filter(|s| !s.is_empty()),
         secrets,
@@ -453,6 +604,9 @@ async fn resolve_access_token_inner(
             if latest.device_id.is_some() {
                 preserved_device_id = latest.device_id.clone();
             }
+            if latest.user_id.is_some() {
+                preserved_user_id = latest.user_id.clone();
+            }
             if !force_refresh
                 && !latest.access_token.is_empty()
                 && !latest.needs_refresh_at_with_margin(now_after_lock, margin_secs)
@@ -466,12 +620,12 @@ async fn resolve_access_token_inner(
                         creds: latest.clone(),
                     },
                 );
-                return Ok((latest.access_token, false));
+                return Ok((latest, false));
             }
             if latest_hash != source_hash {
-                latest_rt = latest.refresh_token;
+                latest_rt = latest.refresh_token.clone();
                 if !latest.access_token.is_empty() {
-                    latest_access = Some(latest.access_token);
+                    latest_creds = Some(latest);
                 }
             }
         }
@@ -482,11 +636,11 @@ async fn resolve_access_token_inner(
         .or_else(|| parsed.refresh_token.clone());
 
     let Some(rt) = current_rt.filter(|s| !s.trim().is_empty()) else {
-        if let Some(acc) = latest_access {
-            return Ok((acc, false));
+        if let Some(creds) = latest_creds {
+            return Ok((creds, false));
         }
         if !parsed.access_token.is_empty() {
-            return Ok((parsed.access_token, false));
+            return Ok((parsed, false));
         }
         return Err(UpstreamError::new(
             UpstreamKind::Auth,
@@ -556,69 +710,16 @@ async fn resolve_access_token_inner(
         ));
     }
 
-    let data = body_json.get("data").unwrap_or(&body_json);
-    let new_access = data
-        .get("access_token")
-        .or_else(|| data.get("accessToken"))
-        .or_else(|| body_json.get("access_token"))
-        .or_else(|| body_json.get("accessToken"))
-        .and_then(Value::as_str)
-        .map(strip_bearer)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            UpstreamError::new(
-                UpstreamKind::Upstream,
-                502,
-                format!("商汤小浣熊「{provider_key}」刷新响应缺少 access_token"),
-            )
-        })?;
+    let updated = parse_refresh_response_credentials(
+        &body_json,
+        rt,
+        preserved_office_identity,
+        preserved_device_id,
+        preserved_user_id,
+        provider_key,
+    )?;
 
-    let new_refresh = data
-        .get("refresh_token")
-        .or_else(|| data.get("refreshToken"))
-        .or_else(|| body_json.get("refresh_token"))
-        .or_else(|| body_json.get("refreshToken"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(Some(rt));
-
-    let new_expires_at = data
-        .get("expires_at")
-        .or_else(|| data.get("expiresAt"))
-        .or_else(|| body_json.get("expires_at"))
-        .or_else(|| body_json.get("expiresAt"))
-        .and_then(parse_timestamp_ms)
-        .or_else(|| {
-            data.get("expires_in")
-                .or_else(|| data.get("expiresIn"))
-                .or_else(|| body_json.get("expires_in"))
-                .and_then(value_as_i64)
-                .filter(|&secs| secs > 0)
-                .map(|secs| now_unix_ms().saturating_add(secs.saturating_mul(1000)))
-        });
-
-    let new_office_identity = data
-        .get("office_identity")
-        .or_else(|| data.get("officeIdentity"))
-        .or_else(|| data.get("org_code"))
-        .or_else(|| data.get("orgCode"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(preserved_office_identity);
-
-    let updated = RaccoonCredentials {
-        access_token: new_access.clone(),
-        refresh_token: new_refresh,
-        expires_at: new_expires_at,
-        office_identity: new_office_identity,
-        device_id: preserved_device_id,
-    };
-
-    // 在单飞互斥锁内将轮换后的 access_token + refresh_token + expires_at 写回 SQLite！
+    // 在单飞互斥锁内将轮换后的完整凭证写回 SQLite！
     let persisted_json = updated.to_cleaned_json();
     let persisted_hash = if let (Some(pid), Some(sec)) = (
         provider_id.map(str::trim).filter(|s| !s.is_empty()),
@@ -645,12 +746,12 @@ async fn resolve_access_token_inner(
             CachedToken {
                 source_hash,
                 persisted_hash,
-                creds: updated,
+                creds: updated.clone(),
             },
         );
     }
 
-    Ok((new_access, true))
+    Ok((updated, true))
 }
 
 /// 统一保活入口：当商汤小浣熊令牌距过期不足 `margin_secs` 且具备 `refresh_token` 时执行单飞刷新并写回 SQLite。
@@ -671,7 +772,7 @@ pub async fn keepalive_refresh_if_due(
     }
     let scope = format!("raccoon:{provider_id}");
     let http = crate::outbound::http_client_for_account(&scope);
-    let (_, refreshed) = resolve_access_token_inner(
+    let (_, refreshed) = resolve_credentials_inner(
         &http,
         &scope,
         raw_key,
@@ -699,11 +800,8 @@ pub fn extract_account_identity(secret_payload: &str) -> Option<String> {
             let scope = v.get("data").filter(|x| x.is_object()).unwrap_or(&v);
             for key in ["user_id", "userId", "uid", "phone", "email"] {
                 if let Some(val) = scope.get(key).or_else(|| v.get(key)) {
-                    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        return Some(s.to_string());
-                    }
-                    if let Some(n) = val.as_i64() {
-                        return Some(n.to_string());
+                    if let Some(id) = value_as_non_empty_id(val) {
+                        return Some(id);
                     }
                 }
             }
@@ -711,7 +809,12 @@ pub fn extract_account_identity(secret_payload: &str) -> Option<String> {
     }
     let creds = RaccoonCredentials::parse(trimmed);
     creds
-        .jwt_sub()
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| creds.jwt_sub())
         .or_else(|| jwt_claim_identity(&creds.access_token))
 }
 
@@ -721,10 +824,20 @@ fn can_resync_local_raccoon(
     local: &RaccoonCredentials,
 ) -> bool {
     let cur_id = current
-        .jwt_sub()
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| current.jwt_sub())
         .or_else(|| jwt_claim_identity(&current.access_token));
     let loc_id = local
-        .jwt_sub()
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| local.jwt_sub())
         .or_else(|| jwt_claim_identity(&local.access_token));
     match (cur_id, loc_id) {
         (Some(cur_sub), Some(loc_sub)) => cur_sub.eq_ignore_ascii_case(&loc_sub),
@@ -790,7 +903,7 @@ pub async fn keepalive_raccoon(
         .is_some_and(|s| !s.trim().is_empty())
     {
         let http = crate::outbound::http_client_for_account(&scope);
-        match resolve_access_token_inner(
+        match resolve_credentials_inner(
             &http,
             &scope,
             &raw_key,
@@ -879,10 +992,11 @@ fn model_can_disable_thinking(model: &str) -> bool {
 }
 
 /// 按小浣熊桌面端协议清洗 Chat Completions 请求体：
-/// - 映射 `reasoning_effort` → `raccoon_thinking_level`（`off`/`none`/`disabled` 以及
+/// - 映射 `reasoning_effort` → `raccoon_thinking_level`（5 档：`minimal`→`level_1`、`low`→`level_2`、
+///   `medium`→`level_3`、`high`→`level_4`、`xhigh`/`max`→`level_5`；`off`/`none`/`disabled` 以及
 ///   `enable_thinking: false` / `thinking.type == "disabled"` 仅对 `sn-sensenova-*` /
 ///   `sn-deepseek-*` 写入 `"off"`，其余模型忽略）；
-/// - 剔除 `reasoning_effort`、`thinking`、`enable_thinking`、`store`、`stream_options`；
+/// - 剔除 `reasoning_effort`、`thinking`、`enable_thinking`、`store`（保留 `stream_options` 以支持流式 token 统计）；
 /// - 若无 `max_tokens` 则将 `max_completion_tokens` 转为 `max_tokens`；
 /// - 将 `messages[].role == "developer"` 改写为 `"system"`。
 pub fn sanitize_chat_body(model: &str, body: &mut Value) {
@@ -914,9 +1028,11 @@ pub fn sanitize_chat_body(model: &str, body: &mut Value) {
         let is_off = matches!(effort.as_str(), "off" | "none" | "disabled");
         let mapped = match effort.as_str() {
             "off" | "none" | "disabled" => model_can_disable_thinking(model).then_some("off"),
-            "minimal" | "low" => Some("level_1"),
+            "minimal" => Some("level_1"),
+            "low" => Some("level_2"),
             "medium" => Some("level_3"),
-            "high" | "xhigh" | "max" => Some("level_5"),
+            "high" => Some("level_4"),
+            "xhigh" | "max" => Some("level_5"),
             _ => None,
         };
         if let Some(level) = mapped {
@@ -938,13 +1054,7 @@ pub fn sanitize_chat_body(model: &str, body: &mut Value) {
         }
     }
 
-    for forbidden in [
-        "reasoning_effort",
-        "thinking",
-        "enable_thinking",
-        "store",
-        "stream_options",
-    ] {
+    for forbidden in ["reasoning_effort", "thinking", "enable_thinking", "store"] {
         obj.remove(forbidden);
     }
 
@@ -1248,14 +1358,28 @@ pub struct RaccoonQrPoll {
     pub credentials: Option<RaccoonCredentials>,
 }
 
+fn percent_encode_rfc3986(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// 生成商汤小浣熊桌面端回环 OAuth 授权地址与 64 位小写 hex `state`。
 pub fn prepare_loopback_oauth(callback_port: u16) -> RaccoonOAuthStart {
     let mut state_bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut state_bytes);
     let state = hex_lower(&state_bytes);
     let redirect_uri = format!("http://127.0.0.1:{callback_port}/auth/callback");
+    let encoded_redirect = percent_encode_rfc3986(&redirect_uri);
     let auth_url = format!(
-        "{ORIGIN}/authorize?login_source=desktop&appname=%E5%95%86%E6%B1%A4%E5%B0%8F%E6%B5%A3%E7%86%8A&desktop_callback=loopback&redirect={redirect_uri}&state={state}"
+        "{ORIGIN}/authorize?login_source=desktop&appname=%E5%95%86%E6%B1%A4%E5%B0%8F%E6%B5%A3%E7%86%8A&desktop_callback=loopback&redirect={encoded_redirect}&state={state}"
     );
     RaccoonOAuthStart {
         auth_url,
@@ -1269,8 +1393,9 @@ pub fn start_wechat_qr() -> RaccoonQrStart {
     let mut rand_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut rand_bytes);
     let code = format!("{}{}", now_unix_ms(), hex_lower(&rand_bytes));
-    // 使用 UTF-8 直出（总长 109 字节，稳定落在 QR Version 6 134 字节容量内，避免百分号编码超长截断）。
-    let qr_url = format!("{ORIGIN}/login/mp?code={code}&appname=小浣熊官网");
+    let qr_url = format!(
+        "{ORIGIN}/login/mp?code={code}&appname=%E5%B0%8F%E6%B5%A3%E7%86%8A%E5%AE%98%E7%BD%91"
+    );
     RaccoonQrStart { code, qr_url }
 }
 
@@ -1367,12 +1492,18 @@ fn decode_auth_data_credentials(data: &Value) -> Result<RaccoonCredentials> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal"))
         .map(str::to_string);
+    let user_id = data
+        .get("user_id")
+        .or_else(|| data.get("userId"))
+        .or_else(|| data.get("uid"))
+        .and_then(value_as_non_empty_id);
     let mut creds = RaccoonCredentials {
         access_token,
         refresh_token,
         expires_at: None,
         office_identity,
         device_id: Some(Uuid::new_v4().to_string()),
+        user_id,
     };
     creds.expires_at = creds.jwt_exp_ms().or_else(|| {
         data.get("expires_at")
@@ -1393,7 +1524,9 @@ async fn finalize_raccoon_login(
     base: &str,
     mut creds: RaccoonCredentials,
 ) -> RaccoonCredentials {
-    // 1. 拉取 user_info 核验账号并捕获 office_identity / trusted_device.device_id
+    // 1. 拉取 user_info 核验账号并捕获 office_identity、user_id 及是否已绑定 trusted_device；
+    //    绝不用服务端 trusted_device.device_id 覆盖客户端 UUID `creds.device_id`。
+    let mut device_already_bound = false;
     let user_url = format!("{base}/api/web/auth/v1/user_info");
     if let Ok(resp) = client
         .get(&user_url)
@@ -1409,68 +1542,80 @@ async fn finalize_raccoon_login(
                         .and_then(Value::as_str)
                         .map(str::trim)
                     {
-                        if org.eq_ignore_ascii_case("personal") || org.is_empty() {
-                            creds.office_identity = None;
-                        } else {
-                            creds.office_identity = Some(org.to_string());
+                        creds.office_identity = normalize_office_identity(Some(org));
+                    }
+                    if let Some(uid) = data
+                        .get("id")
+                        .or_else(|| data.get("user_id"))
+                        .or_else(|| data.get("userId"))
+                        .or_else(|| data.get("uid"))
+                        .and_then(value_as_non_empty_id)
+                    {
+                        creds.user_id = Some(uid);
+                    }
+                    if let Some(td) = data.get("trusted_device").filter(|x| x.is_object()) {
+                        let has_td_id = td
+                            .get("device_id")
+                            .or_else(|| td.get("id"))
+                            .and_then(value_as_non_empty_id)
+                            .is_some();
+                        let is_bound = td
+                            .get("bound")
+                            .or_else(|| td.get("is_bound"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if has_td_id || is_bound {
+                            device_already_bound = true;
                         }
                     }
-                    if let Some(dev) = data
-                        .pointer("/trusted_device/device_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    if data
+                        .get("device_bound")
+                        .or_else(|| data.get("is_device_bound"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
                     {
-                        creds.device_id = Some(dev.to_string());
+                        device_already_bound = true;
                     }
                 }
             }
         }
     }
 
-    // 2. 尽力绑定桌面端可信设备（POST /api/web/auth/v1/devices_current_bind）
+    // 确保保留客户端侧 client_device_id UUID
     let client_device_id = creds
         .device_id
         .clone()
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let short_dev: String = client_device_id.replace('-', "").chars().take(8).collect();
-    let bind_url = format!("{base}/api/web/auth/v1/devices_current_bind");
-    let bind_body = json!({
-        "client_device_id_source": "unknown",
-        "client_device_id": client_device_id,
-        "client_platform": "desktop-macos",
-        "client_version": CLIENT_VERSION,
-        "device_name": format!("raccoon-{short_dev}"),
-        "os": "macos",
-        "os_version": "14.5.0",
-        "application": "desktop",
-        "push_permission": "unknown",
-    });
-    if let Ok(resp) = client
-        .post(&bind_url)
-        .timeout(Duration::from_secs(10))
-        .header("Authorization", format!("Bearer {}", creds.access_token))
-        .header("Content-Type", "application/json")
-        .header("X-Client-Platform", "desktop-macos")
-        .header("X-Client-Device-ID", &client_device_id)
-        .header("X-Client-Version", CLIENT_VERSION)
-        .header("X-Request-Id", Uuid::new_v4().to_string())
-        .json(&bind_body)
-        .send()
-        .await
-    {
-        if let Ok(text) = resp.text().await {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if let Some(dev) = v
-                    .pointer("/data/device_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    creds.device_id = Some(dev.to_string());
-                }
-            }
-        }
+    creds.device_id = Some(client_device_id.clone());
+
+    // 2. 仅当 user_info 尚未显示已绑定可信设备时，尽力绑定桌面端可信设备（POST /api/web/auth/v1/devices_current_bind）
+    if !device_already_bound {
+        let short_dev: String = client_device_id.replace('-', "").chars().take(8).collect();
+        let bind_url = format!("{base}/api/web/auth/v1/devices_current_bind");
+        let bind_body = json!({
+            "client_device_id_source": "unknown",
+            "client_device_id": client_device_id,
+            "client_platform": "desktop-macos",
+            "client_version": CLIENT_VERSION,
+            "device_name": format!("raccoon-{short_dev}"),
+            "os": "macos",
+            "os_version": "14.5.0",
+            "application": "desktop",
+            "push_permission": "unknown",
+        });
+        let _ = client
+            .post(&bind_url)
+            .timeout(Duration::from_secs(10))
+            .header("Authorization", format!("Bearer {}", creds.access_token))
+            .header("Content-Type", "application/json")
+            .header("X-Client-Platform", "desktop-macos")
+            .header("X-Client-Device-ID", &client_device_id)
+            .header("X-Client-Version", CLIENT_VERSION)
+            .header("X-Request-Id", Uuid::new_v4().to_string())
+            .json(&bind_body)
+            .send()
+            .await;
     }
 
     // 3. 尽力领取一次性桌面端首次登录积分奖励（POST /api/web/desktop/v1/login/points/grant）
@@ -1481,12 +1626,7 @@ async fn finalize_raccoon_login(
         .header("Authorization", format!("Bearer {}", creds.access_token))
         .header("X-Client-Platform", "desktop-macos")
         .header("X-Client-Version", format!("v{CLIENT_VERSION}"));
-    if let Some(org) = creds
-        .office_identity
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal"))
-    {
+    if let Some(org) = normalize_office_identity(creds.office_identity.as_deref()) {
         grant_req = grant_req.header("X-Org-Code", org);
     }
     let _ = grant_req.send().await;
@@ -1496,7 +1636,7 @@ async fn finalize_raccoon_login(
 
 /// 完成商汤小浣熊桌面端回环 OAuth 登录：
 /// 提取回调 URL 中的 `authorization_code`（或 `code`）换取双令牌，
-/// 拉取 `user_info`（含 `office_identity`）并尽力执行可信设备绑定与首次登录积分发放。
+/// 拉取 `user_info`（含 `office_identity` 与 `user_id`）并尽力执行可信设备绑定与首次登录积分发放。
 pub async fn complete_loopback_oauth(
     callback_url: &str,
     expected_state: &str,
@@ -1506,16 +1646,15 @@ pub async fn complete_loopback_oauth(
     let params = parse_query_params(callback_url);
     let expected = expected_state.trim();
     if !expected.is_empty() {
-        if let Some(got_state) = params
+        let got_state = params
             .get("state")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-        {
-            if got_state != expected {
-                return Err(AppError::invalid(
-                    "商汤小浣熊 OAuth 回调 state 不匹配，请重新发起登录",
-                ));
-            }
+            .ok_or_else(|| AppError::unauthorized("商汤小浣熊授权回调缺少 state 参数，已拦截"))?;
+        if got_state != expected {
+            return Err(AppError::unauthorized(
+                "商汤小浣熊 OAuth 回调 state 不匹配，请重新发起登录",
+            ));
         }
     }
     let code = params
@@ -1628,6 +1767,20 @@ pub async fn poll_wechat_qr(
 
     match qr_status {
         "success" => {
+            let has_access_token = data
+                .get("access_token")
+                .or_else(|| data.get("accessToken"))
+                .and_then(Value::as_str)
+                .map(strip_bearer)
+                .is_some_and(|s| !s.is_empty());
+            if !has_access_token {
+                return Ok(RaccoonQrPoll {
+                    status: "logging".into(),
+                    message: "微信扫码已确认，正在等待令牌下发…".into(),
+                    expired_at,
+                    credentials: None,
+                });
+            }
             let creds = decode_auth_data_credentials(data)?;
             let finalized = finalize_raccoon_login(&client, base, creds).await;
             Ok(RaccoonQrPoll {
@@ -1704,22 +1857,52 @@ fn local_auth_candidates() -> Vec<PathBuf> {
     paths
 }
 
-fn find_local_auth_file() -> Option<(PathBuf, Option<RaccoonCredentials>)> {
-    let mut first_existing: Option<PathBuf> = None;
-    for path in local_auth_candidates() {
+fn file_mtime_nanos(path: &Path) -> u128 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn find_local_auth_in_candidates(
+    candidates: &[PathBuf],
+) -> Option<(PathBuf, Option<RaccoonCredentials>)> {
+    let mut newest_existing: Option<(u128, PathBuf)> = None;
+    let mut newest_valid: Option<(u128, PathBuf, RaccoonCredentials)> = None;
+
+    for path in candidates {
         if !path.is_file() {
             continue;
         }
-        if first_existing.is_none() {
-            first_existing = Some(path.clone());
+        let mtime = file_mtime_nanos(path);
+        if newest_existing
+            .as_ref()
+            .is_none_or(|(best_t, _)| mtime > *best_t)
+        {
+            newest_existing = Some((mtime, path.clone()));
         }
-        if let Ok(creds) = read_auth_file(&path) {
-            if !creds.access_token.is_empty() || creds.refresh_token.is_some() {
-                return Some((path, Some(creds)));
+        if let Ok(creds) = read_auth_file(path) {
+            if (!creds.access_token.is_empty() || creds.refresh_token.is_some())
+                && newest_valid
+                    .as_ref()
+                    .is_none_or(|(best_t, _, _)| mtime > *best_t)
+            {
+                newest_valid = Some((mtime, path.clone(), creds));
             }
         }
     }
-    first_existing.map(|p| (p, None))
+
+    if let Some((_, path, creds)) = newest_valid {
+        Some((path, Some(creds)))
+    } else {
+        newest_existing.map(|(_, path)| (path, None))
+    }
+}
+
+fn find_local_auth_file() -> Option<(PathBuf, Option<RaccoonCredentials>)> {
+    find_local_auth_in_candidates(&local_auth_candidates())
 }
 
 fn read_auth_file(path: &Path) -> std::result::Result<RaccoonCredentials, String> {
@@ -2010,7 +2193,7 @@ mod tests {
             .all(|c| matches!(c, '0'..='9' | 'a'..='f')));
         assert_eq!(oauth.redirect_uri, "http://127.0.0.1:45678/auth/callback");
         assert!(oauth.auth_url.starts_with(
-            "https://xiaohuanxiong.com/authorize?login_source=desktop&appname=%E5%95%86%E6%B1%A4%E5%B0%8F%E6%B5%A3%E7%86%8A&desktop_callback=loopback&redirect=http://127.0.0.1:45678/auth/callback&state="
+            "https://xiaohuanxiong.com/authorize?login_source=desktop&appname=%E5%95%86%E6%B1%A4%E5%B0%8F%E6%B5%A3%E7%86%8A&desktop_callback=loopback&redirect=http%3A%2F%2F127.0.0.1%3A45678%2Fauth%2Fcallback&state="
         ));
 
         let qr = start_wechat_qr();
@@ -2018,16 +2201,18 @@ mod tests {
         assert!(qr
             .qr_url
             .starts_with("https://xiaohuanxiong.com/login/mp?code="));
-        assert!(qr.qr_url.ends_with("&appname=小浣熊官网"));
+        assert!(qr
+            .qr_url
+            .ends_with("&appname=%E5%B0%8F%E6%B5%A3%E7%86%8A%E5%AE%98%E7%BD%91"));
         assert!(
-            qr.qr_url.len() <= 134,
-            "QR URL must fit within V6 134-byte cap"
+            qr.qr_url.len() <= 271,
+            "QR URL must fit within V10 271-byte cap"
         );
     }
 
     #[test]
     fn sanitize_chat_body_maps_thinking_levels_and_strips_fields() {
-        // sn-sensenova-* 支持 off
+        // sn-sensenova-* 支持 off，且必须保留 stream_options
         let mut body = json!({
             "model": "sn-sensenova-6-9-flash",
             "reasoning_effort": "off",
@@ -2047,7 +2232,7 @@ mod tests {
         assert!(body.get("thinking").is_none());
         assert!(body.get("enable_thinking").is_none());
         assert!(body.get("store").is_none());
-        assert!(body.get("stream_options").is_none());
+        assert_eq!(body["stream_options"], json!({ "include_usage": true }));
         assert!(body.get("max_completion_tokens").is_none());
         assert_eq!(body["max_tokens"], 2048);
         assert_eq!(body["messages"][0]["role"], "system");
@@ -2069,12 +2254,12 @@ mod tests {
         assert_eq!(ds_none["raccoon_thinking_level"], "off");
         assert!(ds_none.get("reasoning_effort").is_none());
 
-        // minimal/low -> level_1, medium -> level_3, high/xhigh/max -> level_5
+        // 官方 5 档映射：minimal->level_1, low->level_2, medium->level_3, high->level_4, xhigh|max->level_5
         for (effort, expect) in [
             ("minimal", "level_1"),
-            ("low", "level_1"),
+            ("low", "level_2"),
             ("medium", "level_3"),
-            ("high", "level_5"),
+            ("high", "level_4"),
             ("xhigh", "level_5"),
             ("max", "level_5"),
         ] {
@@ -2266,7 +2451,7 @@ mod tests {
         let expired_jwt = fake_jwt(r#"{"sub":"u_valid","exp":1000}"#);
         let stale_raw = json!({"access_token": expired_jwt, "refresh_token": "rt_old"}).to_string();
         let http = reqwest::Client::new();
-        let (tok, refreshed) = resolve_access_token_inner(
+        let (creds, refreshed) = resolve_credentials_inner(
             &http,
             "raccoon:raccoon-reread-1",
             &stale_raw,
@@ -2277,12 +2462,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tok, valid_jwt);
+        assert_eq!(creds.access_token, valid_jwt);
         assert!(!refreshed);
 
         // 传入裸过期 JWT（不含 refresh_token）时也必须进锁重读 SQLite，复用已轮换的新令牌
         let bare_expired_jwt = fake_jwt(r#"{"sub":"u_valid","exp":1000}"#);
-        let (tok2, refreshed2) = resolve_access_token_inner(
+        let (creds2, refreshed2) = resolve_credentials_inner(
             &http,
             "raccoon:raccoon-reread-2",
             &bare_expired_jwt,
@@ -2293,8 +2478,302 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tok2, valid_jwt);
+        assert_eq!(creds2.access_token, valid_jwt);
         assert!(!refreshed2);
+    }
+
+    #[tokio::test]
+    async fn loopback_oauth_rejects_missing_empty_and_mismatched_state() {
+        let missing = complete_loopback_oauth(
+            "http://127.0.0.1:45678/auth/callback?authorization_code=abc",
+            "expected_csrf_state_123",
+            None,
+            Some("http://127.0.0.1:1"),
+        )
+        .await
+        .expect_err("missing state must be rejected");
+        assert!(
+            missing
+                .to_string()
+                .contains("商汤小浣熊授权回调缺少 state 参数，已拦截"),
+            "unexpected error: {missing}"
+        );
+
+        let empty = complete_loopback_oauth(
+            "http://127.0.0.1:45678/auth/callback?authorization_code=abc&state=",
+            "expected_csrf_state_123",
+            None,
+            Some("http://127.0.0.1:1"),
+        )
+        .await
+        .expect_err("empty state must be rejected");
+        assert!(
+            empty
+                .to_string()
+                .contains("商汤小浣熊授权回调缺少 state 参数，已拦截"),
+            "unexpected error: {empty}"
+        );
+
+        let mismatched = complete_loopback_oauth(
+            "http://127.0.0.1:45678/auth/callback?authorization_code=abc&state=wrong_state",
+            "expected_csrf_state_123",
+            None,
+            Some("http://127.0.0.1:1"),
+        )
+        .await
+        .expect_err("mismatched state must be rejected");
+        assert!(
+            mismatched.to_string().contains("state 不匹配"),
+            "unexpected error: {mismatched}"
+        );
+    }
+
+    #[test]
+    fn refresh_response_filters_personal_office_identity_and_preserves_metadata() {
+        let resp_personal = json!({
+            "code": 0,
+            "data": {
+                "access_token": "iam_tok_new",
+                "refresh_token": "rt_new",
+                "office_identity": "personal",
+                "expires_in": 3600
+            }
+        });
+        let updated = parse_refresh_response_credentials(
+            &resp_personal,
+            "rt_old".into(),
+            Some("org_prev".into()),
+            Some("client-uuid-1".into()),
+            Some("uid_iam_99".into()),
+            "raccoon:test",
+        )
+        .expect("refresh parse should succeed");
+        assert_eq!(updated.access_token, "iam_tok_new");
+        assert_eq!(updated.refresh_token.as_deref(), Some("rt_new"));
+        assert_eq!(updated.office_identity, None);
+        assert_eq!(updated.device_id.as_deref(), Some("client-uuid-1"));
+        assert_eq!(updated.user_id.as_deref(), Some("uid_iam_99"));
+
+        // 未返回 office_identity 时继承旧值，但若旧值为 "personal" 也必须过滤
+        let resp_omitted = json!({
+            "code": 0,
+            "data": { "access_token": "iam_tok_2" }
+        });
+        let kept_org = parse_refresh_response_credentials(
+            &resp_omitted,
+            "rt_old".into(),
+            Some("org_ent_1".into()),
+            Some("client-uuid-1".into()),
+            Some("uid_iam_99".into()),
+            "raccoon:test",
+        )
+        .unwrap();
+        assert_eq!(kept_org.office_identity.as_deref(), Some("org_ent_1"));
+        assert_eq!(kept_org.refresh_token.as_deref(), Some("rt_old"));
+
+        let stripped_personal = parse_refresh_response_credentials(
+            &resp_omitted,
+            "rt_old".into(),
+            Some("Personal".into()),
+            None,
+            None,
+            "raccoon:test",
+        )
+        .unwrap();
+        assert_eq!(stripped_personal.office_identity, None);
+    }
+
+    #[test]
+    fn extract_account_identity_uses_user_id_for_non_jwt_iam_tokens() {
+        let creds = RaccoonCredentials {
+            access_token: "iam_opaque_non_jwt_token_xyz".into(),
+            refresh_token: Some("rt_1".into()),
+            expires_at: None,
+            office_identity: Some("org_7".into()),
+            device_id: Some("dev-uuid-7".into()),
+            user_id: Some("iam_user_555".into()),
+        };
+        let stored = creds.to_stored_json();
+        let reparsed = RaccoonCredentials::parse(&stored);
+        assert_eq!(reparsed.user_id.as_deref(), Some("iam_user_555"));
+        assert_eq!(
+            extract_account_identity(&stored).as_deref(),
+            Some("iam_user_555")
+        );
+        // 支持数字型 user_id
+        assert_eq!(
+            extract_account_identity(r#"{"access_token":"opaque","user_id":88001}"#).as_deref(),
+            Some("88001")
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_wechat_qr_early_success_without_token_returns_logging_and_finalize_preserves_client_device_id(
+    ) {
+        use axum::extract::State;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct MockState {
+            bind_hits: AtomicUsize,
+        }
+        let st = Arc::new(MockState {
+            bind_hits: AtomicUsize::new(0),
+        });
+
+        let app = Router::new()
+            .route(
+                "/api/web/auth/v1/login_with_qrcode_code",
+                post(|Json(body): Json<Value>| async move {
+                    let code = body["qrcode_code"].as_str().unwrap_or("");
+                    if code == "early_no_tok" {
+                        Json(json!({
+                            "code": 0,
+                            "data": {
+                                "status": "success",
+                                "expired_at": "2099-01-01T00:00:00Z"
+                            }
+                        }))
+                    } else {
+                        Json(json!({
+                            "code": 0,
+                            "data": {
+                                "status": "success",
+                                "access_token": "iam_qr_tok_1",
+                                "refresh_token": "iam_qr_rt_1"
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/web/auth/v1/user_info",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "id": "usr_from_userinfo_42",
+                            "office_identity": "org_bound_9",
+                            "trusted_device": { "device_id": "server_trusted_dev_999" }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/web/auth/v1/devices_current_bind",
+                post(|State(s): State<Arc<MockState>>| async move {
+                    s.bind_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "code": 0, "data": { "device_id": "server_bind_id" } }))
+                }),
+            )
+            .route(
+                "/api/web/desktop/v1/login/points/grant",
+                post(|| async { Json(json!({ "code": 0 })) }),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let origin = format!("http://{addr}");
+
+        // 1. status == "success" 但无 access_token -> 返回 logging 继续轮询，绝不报错
+        let early = poll_wechat_qr("early_no_tok", None, Some(&origin))
+            .await
+            .expect("early success without token should return logging");
+        assert_eq!(early.status, "logging");
+        assert!(early.credentials.is_none());
+
+        // 2. status == "success" 带 access_token -> 捕获 user_info.data.id，不覆盖 client UUID，且已绑定设备时跳过 devices_current_bind
+        let ok = poll_wechat_qr("ready_tok", None, Some(&origin))
+            .await
+            .expect("qr poll with token should succeed");
+        assert_eq!(ok.status, "success");
+        let creds = ok.credentials.expect("credentials must be present");
+        assert_eq!(creds.user_id.as_deref(), Some("usr_from_userinfo_42"));
+        assert_eq!(creds.office_identity.as_deref(), Some("org_bound_9"));
+        assert_ne!(
+            creds.device_id.as_deref(),
+            Some("server_trusted_dev_999"),
+            "client UUID device_id must not be overwritten by trusted_device.device_id"
+        );
+        assert!(creds.device_id.as_deref().is_some_and(|s| s.len() == 36));
+        assert_eq!(
+            st.bind_hits.load(Ordering::SeqCst),
+            0,
+            "devices_current_bind must be skipped when user_info indicates device already bound"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn find_local_auth_picks_newest_mtime_across_all_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("auth_older.json");
+        let newer = dir.path().join("auth_newer.json");
+
+        std::fs::write(
+            &older,
+            r#"{"access_token":"old_tok","refresh_token":"old_rt"}"#,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(
+            &newer,
+            r#"{"access_token":"new_tok","refresh_token":"new_rt"}"#,
+        )
+        .unwrap();
+
+        // 即使 older 排在 candidates 前面，也必须选中 mtime 更新的 newer
+        let (picked_path, picked_creds) =
+            find_local_auth_in_candidates(&[older.clone(), newer.clone()])
+                .expect("should find local auth");
+        assert_eq!(picked_path, newer);
+        assert_eq!(picked_creds.unwrap().access_token, "new_tok");
+    }
+
+    #[tokio::test]
+    async fn resolve_credentials_returns_full_refreshed_metadata_from_sqlite() {
+        let valid_jwt = fake_jwt(r#"{"sub":"u_meta","exp":4102444800}"#);
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db);
+        let pid = "raccoon-meta-1";
+        let latest_json = json!({
+            "access_token": valid_jwt,
+            "refresh_token": "rt_meta_new",
+            "office_identity": "org_latest_88",
+            "device_id": "client-dev-88",
+            "user_id": "uid_88"
+        })
+        .to_string();
+        super::super::persist_provider_secret(&secrets, pid, &latest_json).unwrap();
+
+        let expired_jwt = fake_jwt(r#"{"sub":"u_meta","exp":1000}"#);
+        let stale_raw = json!({
+            "access_token": expired_jwt,
+            "refresh_token": "rt_meta_old",
+            "office_identity": "org_stale_1"
+        })
+        .to_string();
+        let http = reqwest::Client::new();
+        let resolved = resolve_credentials(
+            &http,
+            "raccoon:raccoon-meta-1",
+            &stale_raw,
+            Some(pid),
+            Some(&secrets),
+        )
+        .await
+        .expect("resolve_credentials should succeed");
+        assert_eq!(resolved.access_token, valid_jwt);
+        assert_eq!(resolved.office_identity.as_deref(), Some("org_latest_88"));
+        assert_eq!(resolved.device_id.as_deref(), Some("client-dev-88"));
+        assert_eq!(resolved.user_id.as_deref(), Some("uid_88"));
     }
 
     #[test]

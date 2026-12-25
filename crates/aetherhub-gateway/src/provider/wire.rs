@@ -384,7 +384,13 @@ async fn passthrough(
                     if let Some(err) = classify_provider_error(target, 200, &ev.data) {
                         return Err(err);
                     }
-                } else if matches!(target.format, ApiFormat::Workbuddy | ApiFormat::Codearts) {
+                } else if matches!(
+                    target.format,
+                    ApiFormat::Workbuddy
+                        | ApiFormat::Codearts
+                        | ApiFormat::Loomy
+                        | ApiFormat::Raccoon
+                ) {
                     if let Some(err) = classify_provider_error(target, 200, &ev.data) {
                         acc.error = Some((err.kind, err.status, err.message));
                     }
@@ -511,7 +517,10 @@ async fn translate(
                             }
                         } else if matches!(
                             target.format,
-                            ApiFormat::Workbuddy | ApiFormat::Codearts
+                            ApiFormat::Workbuddy
+                                | ApiFormat::Codearts
+                                | ApiFormat::Loomy
+                                | ApiFormat::Raccoon
                         ) {
                             if let Some(err) = classify_provider_error(target, 200, &ev.data) {
                                 acc.error = Some((err.kind, err.status, err.message));
@@ -561,7 +570,13 @@ async fn translate(
                     if let Some(err) = classify_provider_error(target, 200, &ev.data) {
                         return Err(err);
                     }
-                } else if matches!(target.format, ApiFormat::Workbuddy | ApiFormat::Codearts) {
+                } else if matches!(
+                    target.format,
+                    ApiFormat::Workbuddy
+                        | ApiFormat::Codearts
+                        | ApiFormat::Loomy
+                        | ApiFormat::Raccoon
+                ) {
                     if let Some(err) = classify_provider_error(target, 200, &ev.data) {
                         acc.error = Some((err.kind, err.status, err.message));
                     }
@@ -957,6 +972,7 @@ async fn send_shared(
 ) -> Result<UpResp, UpstreamError> {
     let http = client_for(target);
     let mut retried_auth = false;
+    let mut retried_codearts_benefit = false;
     loop {
         let mut req = match target.format {
             ApiFormat::Workbuddy => {
@@ -1067,12 +1083,13 @@ async fn send_shared(
                     .get("model")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let signed = super::codearts::build_chat_headers(
+                let signed = super::codearts::build_signed_chat_headers_with_benefit(
                     url,
                     &effective_key,
                     model,
                     headers,
                     &bytes,
+                    retried_codearts_benefit,
                 );
                 let mut r = http.post(url).body(bytes);
                 for (k, v) in signed {
@@ -1165,8 +1182,8 @@ async fn send_shared(
             }
             ApiFormat::Raccoon => {
                 let cache_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
-                let access = if retried_auth {
-                    super::raccoon::resolve_access_token_forced(
+                let creds = if retried_auth {
+                    super::raccoon::resolve_credentials_forced(
                         &http,
                         cache_key,
                         &target.api_key,
@@ -1175,7 +1192,7 @@ async fn send_shared(
                     )
                     .await?
                 } else {
-                    super::raccoon::resolve_access_token(
+                    super::raccoon::resolve_credentials(
                         &http,
                         cache_key,
                         &target.api_key,
@@ -1184,8 +1201,6 @@ async fn send_shared(
                     )
                     .await?
                 };
-                let mut creds = super::raccoon::RaccoonCredentials::parse(&target.api_key);
-                creds.access_token = access;
                 let mut r = http.post(url).json(body);
                 for (k, v) in super::raccoon::build_headers(&creds) {
                     r = r.header(k, v);
@@ -1244,12 +1259,107 @@ async fn send_shared(
             .map_err(|e| net_err(target, e.is_timeout(), &e))?;
 
         let status = resp.status().as_u16();
-        let can_retry_codearts = target.format == ApiFormat::Codearts
-            && target.provider_id.is_some()
-            && target.secrets.is_some()
-            && super::codearts::CodeArtsCredentials::parse(&target.api_key).can_refresh();
+        let can_retry_codearts = if target.format == ApiFormat::Codearts {
+            if let (Some(pid), Some(sec)) =
+                (target.provider_id.as_deref(), target.secrets.as_deref())
+            {
+                let latest_raw = key_providers::load_key(sec, pid)
+                    .ok()
+                    .map(|s| s.expose().to_string());
+                super::codearts::CodeArtsCredentials::parse(
+                    latest_raw.as_deref().unwrap_or(&target.api_key),
+                )
+                .can_refresh()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let can_retry_raccoon = if target.format == ApiFormat::Raccoon {
+            let latest_raw = target
+                .provider_id
+                .as_deref()
+                .zip(target.secrets.as_deref())
+                .and_then(|(pid, sec)| key_providers::load_key(sec, pid).ok())
+                .map(|s| s.expose().to_string());
+            super::raccoon::RaccoonCredentials::parse(
+                latest_raw.as_deref().unwrap_or(&target.api_key),
+            )
+            .refresh_token
+            .is_some()
+        } else {
+            false
+        };
 
-        if !retried_auth && (status == 401 || (status == 403 && can_retry_codearts)) {
+        // CodeArts 非 2xx 先读正文并分类：
+        // - `002002009` / `"not registered"`：单次携带已签名 `maas_type: benefit` 重试；
+        // - 仅当 `classify_codearts_error` 判定为 `UpstreamKind::Auth`（或未识别的 401/403）时才触发 STS 强刷，
+        //   绝不对 `81003.401`（ModelUnsupported）或 `81011.403`（BadRequest）做无谓强刷。
+        if target.format == ApiFormat::Codearts
+            && !(200..300).contains(&status)
+            && ((!retried_auth && can_retry_codearts) || !retried_codearts_benefit)
+        {
+            let text = resp.text().await.unwrap_or_default();
+            if !retried_codearts_benefit && super::codearts::is_benefit_registration_error(&text) {
+                retried_codearts_benefit = true;
+                tracing::info!(
+                    provider = %target.name,
+                    status,
+                    "CodeArts 返回福利通道未注册错误（002002009 / not registered），携带签名 maas_type: benefit 重试 1 次"
+                );
+                continue;
+            }
+            let classified = super::codearts::classify_codearts_error(&target.name, status, &text);
+            let is_auth = classified
+                .as_ref()
+                .map_or(matches!(status, 401 | 403), |e| {
+                    e.kind == UpstreamKind::Auth
+                });
+            if is_auth && !retried_auth && can_retry_codearts {
+                retried_auth = true;
+                tracing::info!(
+                    provider = %target.name,
+                    status,
+                    "CodeArts 返回鉴权错误，触发 1 次 DPoP/STS 单飞刷新重试"
+                );
+                continue;
+            }
+            if let Some(err) = classified {
+                return Err(err);
+            }
+            return Err(http_err(&target.name, status, &text));
+        }
+
+        // 商汤小浣熊 HTTP 403 先读正文分类：排除 200108 等非鉴权风控拒绝后再触发强刷重试。
+        if target.format == ApiFormat::Raccoon
+            && !retried_auth
+            && status == 403
+            && can_retry_raccoon
+        {
+            let text = resp.text().await.unwrap_or_default();
+            let classified = super::raccoon::classify_raccoon_error(&target.name, status, &text);
+            let is_auth = classified
+                .as_ref()
+                .is_none_or(|e| e.kind == UpstreamKind::Auth);
+            if is_auth {
+                retried_auth = true;
+                let cache_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
+                super::raccoon::invalidate_cached_token(cache_key);
+                tracing::info!(
+                    provider = %target.name,
+                    status,
+                    "商汤小浣熊返回 HTTP 403 鉴权错误，已驱逐缓存并触发 1 次强刷自愈重试"
+                );
+                continue;
+            }
+            if let Some(err) = classified {
+                return Err(err);
+            }
+            return Err(http_err(&target.name, status, &text));
+        }
+
+        if !retried_auth && status == 401 {
             let can_retry_auth = match target.format {
                 ApiFormat::Workbuddy => {
                     target.provider_id.is_some()
@@ -1257,13 +1367,10 @@ async fn send_shared(
                         && super::workbuddy::WorkBuddyCredentials::parse(&target.api_key)
                             .has_refresh_token()
                 }
-                ApiFormat::Raccoon => super::raccoon::RaccoonCredentials::parse(&target.api_key)
-                    .refresh_token
-                    .is_some(),
+                ApiFormat::Raccoon => can_retry_raccoon,
                 ApiFormat::Kimicode => super::kimicode::KimiCodeCredentials::parse(&target.api_key)
                     .refresh_token
                     .is_some(),
-                ApiFormat::Codearts => can_retry_codearts,
                 _ => false,
             };
             if can_retry_auth {
@@ -1284,27 +1391,13 @@ async fn send_shared(
             }
         }
 
-        // CodeArts 华为云 APIG.0602（STS token 过期）常以 HTTP 400 返回，按 Auth 分类触发 1 次 DPoP/STS 刷新重试。
-        if !retried_auth && status == 400 && can_retry_codearts {
-            let text = resp.text().await.unwrap_or_default();
-            if let Some(err) = classify_provider_error(target, status, &text) {
-                if err.kind == UpstreamKind::Auth {
-                    retried_auth = true;
-                    tracing::info!(
-                        provider = %target.name,
-                        status,
-                        "CodeArts 返回 HTTP 400 鉴权错误（如 APIG.0602），触发 1 次 DPoP/STS 单飞刷新重试"
-                    );
-                    continue;
-                }
-                return Err(err);
-            }
-            return Err(http_err(&target.name, status, &text));
-        }
-
         let mut resp = resp;
         let mut prefix = Vec::new();
-        if status == 200 && can_retry_codearts && !retried_auth {
+        let should_sniff_200 = status == 200
+            && ((target.format == ApiFormat::Codearts
+                && ((!retried_auth && can_retry_codearts) || !retried_codearts_benefit))
+                || (target.format == ApiFormat::Raccoon && !retried_auth && can_retry_raccoon));
+        if should_sniff_200 {
             while prefix.len() < 2048 {
                 match resp
                     .chunk()
@@ -1341,36 +1434,85 @@ async fn send_shared(
             }
             if !prefix.is_empty() {
                 let head_text = String::from_utf8_lossy(&prefix);
-                let mut is_auth_err =
-                    super::codearts::classify_codearts_error(&target.name, 200, &head_text)
-                        .is_some_and(|e| e.kind == UpstreamKind::Auth);
-                if !is_auth_err {
-                    for line in head_text.lines() {
-                        let t = line.trim();
-                        if let Some(rest) = t.strip_prefix("data:") {
-                            let payload = rest.trim();
-                            if payload.starts_with('{')
-                                && payload.contains("\"error_code\"")
-                                && super::codearts::classify_codearts_error(
-                                    &target.name,
-                                    200,
-                                    payload,
-                                )
-                                .is_some_and(|e| e.kind == UpstreamKind::Auth)
-                            {
-                                is_auth_err = true;
-                                break;
+                if target.format == ApiFormat::Codearts {
+                    if !retried_codearts_benefit
+                        && !head_text.contains("\"choices\"")
+                        && super::codearts::is_benefit_registration_error(&head_text)
+                    {
+                        retried_codearts_benefit = true;
+                        tracing::info!(
+                            provider = %target.name,
+                            "CodeArts 返回 HTTP 200 福利通道未注册错误（002002009），携带签名 maas_type: benefit 重试 1 次"
+                        );
+                        continue;
+                    }
+                    if !retried_auth && can_retry_codearts {
+                        let mut is_auth_err =
+                            super::codearts::classify_codearts_error(&target.name, 200, &head_text)
+                                .is_some_and(|e| e.kind == UpstreamKind::Auth);
+                        if !is_auth_err {
+                            for line in head_text.lines() {
+                                let t = line.trim();
+                                if let Some(rest) = t.strip_prefix("data:") {
+                                    let payload = rest.trim();
+                                    if payload.starts_with('{')
+                                        && payload.contains("\"error_code\"")
+                                        && super::codearts::classify_codearts_error(
+                                            &target.name,
+                                            200,
+                                            payload,
+                                        )
+                                        .is_some_and(|e| e.kind == UpstreamKind::Auth)
+                                    {
+                                        is_auth_err = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if is_auth_err {
+                            retried_auth = true;
+                            tracing::info!(
+                                provider = %target.name,
+                                "CodeArts 返回 HTTP 200 鉴权业务码（STS5.1804 / APIG.0301 等），触发 1 次 OAuth/STS 单飞刷新重试"
+                            );
+                            continue;
+                        }
+                    }
+                } else if target.format == ApiFormat::Raccoon && !retried_auth && can_retry_raccoon
+                {
+                    let mut is_auth_err =
+                        super::raccoon::classify_raccoon_error(&target.name, 200, &head_text)
+                            .is_some_and(|e| e.kind == UpstreamKind::Auth);
+                    if !is_auth_err {
+                        for line in head_text.lines() {
+                            let t = line.trim();
+                            if let Some(rest) = t.strip_prefix("data:") {
+                                let payload = rest.trim();
+                                if payload.starts_with('{')
+                                    && super::raccoon::classify_raccoon_error(
+                                        &target.name,
+                                        200,
+                                        payload,
+                                    )
+                                    .is_some_and(|e| e.kind == UpstreamKind::Auth)
+                                {
+                                    is_auth_err = true;
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                if is_auth_err {
-                    retried_auth = true;
-                    tracing::info!(
-                        provider = %target.name,
-                        "CodeArts 返回 HTTP 200 鉴权业务码（STS5.1804 / APIG.0301 等），触发 1 次 OAuth/STS 单飞刷新重试"
-                    );
-                    continue;
+                    if is_auth_err {
+                        retried_auth = true;
+                        let cache_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
+                        super::raccoon::invalidate_cached_token(cache_key);
+                        tracing::info!(
+                            provider = %target.name,
+                            "商汤小浣熊返回 HTTP 200 鉴权业务码（200003 等），已驱逐缓存并触发 1 次强刷自愈重试"
+                        );
+                        continue;
+                    }
                 }
             }
         }

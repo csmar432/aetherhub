@@ -342,12 +342,14 @@ pub async fn resolve_access_token(
         secrets,
         REFRESH_MARGIN_SECS,
         false,
+        None,
     )
     .await?;
     Ok((access, dev))
 }
 
-/// 强制驱逐缓存并在单飞锁下执行一次 Kimi Code OAuth 刷新（供 `wire.rs` 收到 HTTP 401 后 1 次自愈重试）。
+/// 强制在单飞锁下执行一次 Kimi Code OAuth 刷新（若 SQLite 已由其他并发请求轮换出更新的未过期令牌则直接复用；
+/// 无 `refresh_token` 且无更新令牌时返回 401 Auth 错误，避免重放同一个失效令牌）。
 pub async fn resolve_access_token_forced(
     http: &reqwest::Client,
     base_url: &str,
@@ -356,7 +358,6 @@ pub async fn resolve_access_token_forced(
     provider_id: Option<&str>,
     secrets: Option<&dyn SecretStore>,
 ) -> std::result::Result<(String, String), UpstreamError> {
-    invalidate_cached_token(provider_key);
     let (access, dev, _) = resolve_access_token_inner(
         http,
         base_url,
@@ -366,6 +367,38 @@ pub async fn resolve_access_token_forced(
         secrets,
         REFRESH_MARGIN_SECS,
         true,
+        None,
+    )
+    .await?;
+    Ok((access, dev))
+}
+
+/// 收到上游 HTTP 401 后携带已知失效的 `failed_access_token` 进入单飞锁：
+/// - 若内存缓存或 SQLite 已由并发协程/本机同步轮换出新的未过期令牌（`latest != failed_access_token`），直接复用且不调用 OAuth；
+/// - 否则若存在 `refresh_token`，执行一次单飞 OAuth 刷新；
+/// - 若缺少 `refresh_token` 且 SQLite 仍只有相同的 `failed_access_token`，返回 401 Auth 错误而非死循环重放。
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_access_token_after_401(
+    http: &reqwest::Client,
+    base_url: &str,
+    provider_key: &str,
+    raw_credential: &str,
+    provider_id: Option<&str>,
+    secrets: Option<&dyn SecretStore>,
+    failed_access_token: &str,
+) -> std::result::Result<(String, String), UpstreamError> {
+    let failed = failed_access_token.trim();
+    let failed_opt = (!failed.is_empty()).then_some(failed);
+    let (access, dev, _) = resolve_access_token_inner(
+        http,
+        base_url,
+        provider_key,
+        raw_credential,
+        provider_id,
+        secrets,
+        REFRESH_MARGIN_SECS,
+        true,
+        failed_opt,
     )
     .await?;
     Ok((access, dev))
@@ -406,6 +439,7 @@ async fn resolve_access_token_inner(
     secrets: Option<&dyn SecretStore>,
     margin_secs: i64,
     force_refresh: bool,
+    failed_access_token: Option<&str>,
 ) -> std::result::Result<(String, String, bool), UpstreamError> {
     let parsed = KimiCodeCredentials::parse(raw_credential);
     let source_hash = sha256_hex(raw_credential.trim().as_bytes());
@@ -476,6 +510,14 @@ async fn resolve_access_token_inner(
     // 3. 无 refresh_token 且无法回查 SQLite 时无法刷新；若已绑定 provider_id + secrets 则进锁重读 SQLite。
     let has_store_lookup = provider_id.is_some_and(|s| !s.trim().is_empty()) && secrets.is_some();
     if parsed.refresh_token.is_none() && !has_store_lookup {
+        if force_refresh {
+            invalidate_cached_token(&account_key);
+            return Err(UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                format!("Kimi Code 账号「{provider_key}」缺少 refresh_token，无法刷新失效令牌"),
+            ));
+        }
         if !parsed.access_token.is_empty() {
             return Ok((parsed.access_token, device_id, false));
         }
@@ -495,11 +537,15 @@ async fn resolve_access_token_inner(
         let map = token_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&account_key) {
             if entry.matches_hash(&source_hash) {
-                if !force_refresh
+                let cache_not_expired = !entry.creds.access_token.is_empty()
                     && !entry
                         .creds
-                        .needs_refresh_at_with_margin(now_after_lock, margin_secs)
-                {
+                        .needs_refresh_at_with_margin(now_after_lock, margin_secs);
+                let cache_replaces_failed = force_refresh
+                    && cache_not_expired
+                    && failed_access_token
+                        .is_some_and(|failed| entry.creds.access_token.as_str() != failed);
+                if (!force_refresh && cache_not_expired) || cache_replaces_failed {
                     let effective_dev = if entry
                         .creds
                         .device_id
@@ -527,6 +573,7 @@ async fn resolve_access_token_inner(
     // 拿锁后重读 SQLite 最新密文，若其他并发请求或本机热同步已轮换凭证则直接复用，绝不重放旧 RT！
     let mut latest_rt: Option<String> = None;
     let mut latest_access: Option<String> = None;
+    let mut sqlite_same_as_failed = false;
     let mut effective_device_id = device_id;
     let mut effective_parsed_base_url = parsed.base_url.clone();
     if let (Some(pid), Some(sec)) = (
@@ -538,10 +585,17 @@ async fn resolve_access_token_inner(
             let latest_hash = sha256_hex(latest_raw.trim().as_bytes());
             let latest = KimiCodeCredentials::parse(latest_raw);
             let latest_dev = resolve_device_id(&latest, pinned_device_id.as_deref(), &account_key);
-            if !force_refresh
-                && !latest.access_token.is_empty()
-                && !latest.needs_refresh_at_with_margin(now_after_lock, margin_secs)
-            {
+            let latest_not_expired = !latest.access_token.is_empty()
+                && !latest.needs_refresh_at_with_margin(now_after_lock, margin_secs);
+            let latest_replaces_failed = force_refresh
+                && latest_not_expired
+                && match failed_access_token {
+                    Some(failed) => latest.access_token.as_str() != failed,
+                    None => {
+                        latest_hash != source_hash && latest.access_token != parsed.access_token
+                    }
+                };
+            if (!force_refresh && latest_not_expired) || latest_replaces_failed {
                 let mut map = token_cache().lock().unwrap_or_else(|e| e.into_inner());
                 map.insert(
                     account_key.clone(),
@@ -553,6 +607,9 @@ async fn resolve_access_token_inner(
                     },
                 );
                 return Ok((latest.access_token, latest_dev, false));
+            }
+            if failed_access_token.is_some_and(|failed| latest.access_token.as_str() == failed) {
+                sqlite_same_as_failed = true;
             }
             if latest_hash != source_hash {
                 latest_rt = latest.refresh_token;
@@ -577,6 +634,21 @@ async fn resolve_access_token_inner(
         .or_else(|| parsed.refresh_token.clone());
 
     let Some(rt) = current_rt.filter(|s| !s.trim().is_empty()) else {
+        if force_refresh {
+            if let Some(acc) = latest_access.filter(|a| {
+                !sqlite_same_as_failed
+                    && failed_access_token.is_none_or(|failed| a.as_str() != failed)
+                    && a != &parsed.access_token
+            }) {
+                return Ok((acc, device_id, false));
+            }
+            invalidate_cached_token(&account_key);
+            return Err(UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                format!("Kimi Code 账号「{provider_key}」缺少 refresh_token，无法刷新失效令牌"),
+            ));
+        }
         if let Some(acc) = latest_access {
             return Ok((acc, device_id, false));
         }
@@ -751,6 +823,7 @@ pub async fn keepalive_refresh_if_due(
         Some(secrets),
         margin_secs,
         false,
+        None,
     )
     .await
     .map_err(|e| AppError::upstream(e.message))?;
@@ -886,6 +959,7 @@ pub async fn keepalive_kimicode(
             Some(secrets),
             margin_secs,
             false,
+            None,
         )
         .await
         {
@@ -1863,7 +1937,17 @@ fn save_device_oauth_provider(
     let (matched_provider, name) = match account_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => {
             if let Some(same) = key_providers::find_by_name(db, custom).map_err(|e| e.message)? {
-                (Some(same), custom.to_string())
+                if same.api_format == ApiFormat::Kimicode {
+                    (Some(same), custom.to_string())
+                } else {
+                    let all_names: Vec<String> = existing.iter().map(|p| p.name.clone()).collect();
+                    let disambiguated = super::common::next_unused_name(&all_names, custom);
+                    if let Some(id_hit) = identity_match {
+                        (Some(id_hit.clone()), disambiguated)
+                    } else {
+                        (None, disambiguated)
+                    }
+                }
             } else if let Some(id_hit) = identity_match {
                 (Some(id_hit.clone()), custom.to_string())
             } else {
@@ -1909,13 +1993,10 @@ fn usages_url_for_base_url(base_url: &str) -> String {
         return format!("{DEFAULT_BASE_URL}/usages");
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with("/coding/v1") {
+    if lower.ends_with("/coding/v1") || lower.ends_with("/v1") {
         format!("{trimmed}/usages")
     } else if lower.ends_with("/coding") {
         format!("{trimmed}/v1/usages")
-    } else if lower.ends_with("/v1") {
-        let without_v1 = &trimmed[..trimmed.len() - 3];
-        format!("{without_v1}/usages")
     } else {
         format!("{trimmed}/coding/v1/usages")
     }
@@ -1937,14 +2018,42 @@ fn json_num_str(v: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+fn parse_quota_f64(v: &Value, keys: &[&str]) -> Option<f64> {
+    for &k in keys {
+        if let Some(n) = v.get(k).and_then(value_as_f64).filter(|f| f.is_finite()) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn format_quota_number(v: f64) -> String {
+    let clamped = if v.abs() < 1e-9 { 0.0 } else { v };
+    if (clamped - clamped.round()).abs() < 1e-6 {
+        format!("{}", clamped.round() as i64)
+    } else {
+        let s = format!("{clamped:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
 fn format_quota_bucket(label: &str, detail: &Value) -> Option<String> {
-    let limit = json_num_str(detail, &["limit", "total", "quota"]);
-    let used = json_num_str(detail, &["used", "consumed"]);
-    let remaining = json_num_str(detail, &["remaining", "remain", "left"]).or_else(|| {
-        let l = limit.as_deref()?.parse::<i64>().ok()?;
-        let u = used.as_deref()?.parse::<i64>().ok()?;
-        Some((l - u).max(0).to_string())
+    let limit_num = parse_quota_f64(detail, &["limit", "total", "quota"]);
+    let used_num = parse_quota_f64(detail, &["used", "consumed"]);
+    let remaining_num = parse_quota_f64(detail, &["remaining", "remain", "left"]).or_else(|| {
+        let l = limit_num?;
+        let u = used_num?;
+        Some((l - u).max(0.0))
     });
+    let limit = limit_num
+        .map(format_quota_number)
+        .or_else(|| json_num_str(detail, &["limit", "total", "quota"]));
+    let used = used_num
+        .map(format_quota_number)
+        .or_else(|| json_num_str(detail, &["used", "consumed"]));
+    let remaining = remaining_num
+        .map(format_quota_number)
+        .or_else(|| json_num_str(detail, &["remaining", "remain", "left"]));
     match (remaining, limit, used) {
         (Some(rem), Some(lim), Some(u)) => Some(format!("{label} 剩余 {rem}/{lim}（已用 {u}）")),
         (Some(rem), Some(lim), None) => Some(format!("{label} 剩余 {rem}/{lim}")),
@@ -2066,13 +2175,14 @@ pub async fn fetch_usage_summary(
                 .as_ref()
                 .is_some_and(|e| e.kind == UpstreamKind::Auth);
         if is_auth && attempt == 0 {
-            if let Ok((fresh_access, fresh_dev)) = resolve_access_token_forced(
+            if let Ok((fresh_access, fresh_dev)) = resolve_access_token_after_401(
                 &http,
                 &provider.base_url,
                 &scope,
                 raw_key,
                 Some(&provider.id),
                 Some(secrets),
+                &access,
             )
             .await
             {
@@ -2577,6 +2687,7 @@ mod tests {
             Some(&secrets),
             300,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -2721,6 +2832,7 @@ mod tests {
             Some(&secrets),
             300,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -2772,6 +2884,18 @@ mod tests {
             usages_url_for_base_url("https://api.kimi.com/coding/v1"),
             "https://api.kimi.com/coding/v1/usages"
         );
+        assert_eq!(
+            usages_url_for_base_url("https://api.kimi.com/v1"),
+            "https://api.kimi.com/v1/usages"
+        );
+        assert_eq!(
+            usages_url_for_base_url("https://api.kimi.com/coding"),
+            "https://api.kimi.com/coding/v1/usages"
+        );
+        assert_eq!(
+            usages_url_for_base_url("https://api.kimi.com"),
+            "https://api.kimi.com/coding/v1/usages"
+        );
         let summary = format_usage_summary_json(&json!({
             "usage": { "limit": "100", "used": "12", "remaining": "88" },
             "limits": [
@@ -2783,5 +2907,138 @@ mod tests {
         }));
         assert!(summary.contains("5h 剩余 45/50（已用 5）"));
         assert!(summary.contains("周额度 剩余 88/100（已用 12）"));
+
+        // 5. 浮点额度字符串（如 "50.0" / "5.0"）必须仍能准确算出剩余并格式化为整数
+        let float_summary = format_usage_summary_json(&json!({
+            "limits": [
+                {
+                    "window": { "duration": 300, "timeUnit": "TIME_UNIT_MINUTE" },
+                    "detail": { "limit": "50.0", "used": "5.0" }
+                }
+            ]
+        }));
+        assert_eq!(float_summary, "5h 剩余 45/50（已用 5）");
+    }
+
+    #[tokio::test]
+    async fn save_device_oauth_never_overwrites_other_format_and_401_handles_sqlite_freshness_and_no_rt(
+    ) {
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db.clone());
+
+        // 1. 同名但不同 ApiFormat 的供应商绝不被覆盖，自动消歧为 "SharedName-2"
+        let openai = key_providers::save(
+            &db,
+            &secrets,
+            KeyProviderInput {
+                id: None,
+                name: "SharedName".into(),
+                website: Some("https://api.openai.com".into()),
+                base_url: "https://api.openai.com/v1".into(),
+                api_format: ApiFormat::OpenaiChat,
+                auth_field: AuthField::AuthToken,
+                api_key: Some("sk-openai-keep-me-12345678".into()),
+                models: vec!["gpt-5".into()],
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+        let kimi_creds = KimiCodeCredentials {
+            access_token: "kimi_tok_new".into(),
+            refresh_token: Some("kimi_rt_new".into()),
+            expires_at: None,
+            device_id: Some("dev_k1".into()),
+            base_url: Some(DEFAULT_BASE_URL.into()),
+        };
+        let saved_kimi = save_device_oauth_provider(
+            &db,
+            &secrets,
+            &kimi_creds,
+            DEFAULT_BASE_URL,
+            "https://kimi.com",
+            Some("SharedName"),
+        )
+        .unwrap();
+        assert_ne!(saved_kimi.id, openai.id);
+        assert_eq!(saved_kimi.name, "SharedName-2");
+        assert_eq!(saved_kimi.api_format, ApiFormat::Kimicode);
+        let kept = key_providers::get(&db, &openai.id).unwrap();
+        assert_eq!(kept.api_format, ApiFormat::OpenaiChat);
+        assert_eq!(
+            key_providers::load_key(&secrets, &openai.id)
+                .unwrap()
+                .expose(),
+            "sk-openai-keep-me-12345678"
+        );
+
+        // 2. 401 强制刷新：SQLite 已有并发协程轮换出的新未过期令牌时直接采用，不调用 OAuth
+        let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let fresh_pay = URL_SAFE_NO_PAD.encode(r#"{"sub":"k401","exp":4102444800}"#);
+        let fresh_jwt = format!("{hdr}.{fresh_pay}.fresh");
+        let old_pay = URL_SAFE_NO_PAD.encode(r#"{"sub":"k401","exp":4102444800}"#);
+        let old_jwt = format!("{hdr}.{old_pay}.old");
+        let pid = "kimi-401-fresh";
+        super::super::persist_provider_secret(
+            &secrets,
+            pid,
+            &json!({
+                "access_token": fresh_jwt,
+                "refresh_token": "rt_new",
+                "device_id": "dev_401"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let old_raw = json!({
+            "access_token": old_jwt,
+            "refresh_token": "rt_old",
+            "device_id": "dev_401"
+        })
+        .to_string();
+        let http = reqwest::Client::new();
+        let (tok, dev) = resolve_access_token_after_401(
+            &http,
+            DEFAULT_BASE_URL,
+            "kimicode:kimi-401-fresh",
+            &old_raw,
+            Some(pid),
+            Some(&secrets),
+            &old_jwt,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tok, fresh_jwt);
+        assert_eq!(dev, "dev_401");
+
+        // 3. 无 refresh_token 且 SQLite 仍是同一个失效令牌时，401 刷新必须返回 Auth 401 而非原样重放
+        let bare_pid = "kimi-401-no-rt";
+        super::super::persist_provider_secret(&secrets, bare_pid, &old_jwt).unwrap();
+        let err = resolve_access_token_after_401(
+            &http,
+            DEFAULT_BASE_URL,
+            "kimicode:kimi-401-no-rt",
+            &old_jwt,
+            Some(bare_pid),
+            Some(&secrets),
+            &old_jwt,
+        )
+        .await
+        .expect_err("no-RT 401 must fail with Auth 401 instead of looping same token");
+        assert_eq!(err.kind, UpstreamKind::Auth);
+        assert_eq!(err.status, 401);
+
+        // 无 store 绑定的裸令牌 forced 刷新同样必须返回 Auth 401
+        let err_bare = resolve_access_token_forced(
+            &http,
+            DEFAULT_BASE_URL,
+            "kimicode:bare-no-store",
+            "bare_failed_tok",
+            None,
+            None,
+        )
+        .await
+        .expect_err("bare token forced refresh without RT must return 401");
+        assert_eq!(err_bare.kind, UpstreamKind::Auth);
+        assert_eq!(err_bare.status, 401);
     }
 }

@@ -653,17 +653,38 @@ fn unwrap_trae_storage_object(
         .map(str::to_string);
 
     let mut device_id: Option<String> = None;
+    let mut private_key_pem: Option<String> = None;
+    let mut public_key_pem: Option<String> = None;
     for (k, v) in obj {
         if let Some(rest) = k.strip_prefix("iCubeAuthInfo://icube-dc:") {
             let trimmed = rest.trim();
             if !trimmed.is_empty() {
                 device_id = Some(trimmed.to_string());
-                break;
-            }
-            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            } else if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 device_id = Some(s.to_string());
-                break;
             }
+            let decoded_dc: Option<Value> = match v {
+                Value::Object(_) => Some(v.clone()),
+                Value::String(s) => {
+                    let t = s.trim();
+                    let raw_json = if t.starts_with('{') {
+                        Some(t.to_string())
+                    } else {
+                        crate::provider::trae::decrypt_tc_blob(t).ok()
+                    };
+                    raw_json
+                        .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+                        .filter(|val| val.is_object())
+                }
+                _ => None,
+            };
+            if let Some(dc) = decoded_dc {
+                private_key_pem = str_field(&dc, &["privateKeyPEM", "device_private_key_pem"])
+                    .map(str::to_string);
+                public_key_pem =
+                    str_field(&dc, &["publicKeyPEM", "device_public_key_pem"]).map(str::to_string);
+            }
+            break;
         }
     }
 
@@ -713,6 +734,19 @@ fn unwrap_trae_storage_object(
     if let Some(did) = device_id {
         if !auth_obj.contains_key("deviceId") && !auth_obj.contains_key("device_id") {
             auth_obj.insert("deviceId".to_string(), Value::String(did));
+        }
+    }
+    if let Some(priv_pem) = private_key_pem {
+        if !auth_obj.contains_key("privateKeyPEM")
+            && !auth_obj.contains_key("device_private_key_pem")
+        {
+            auth_obj.insert("privateKeyPEM".to_string(), Value::String(priv_pem));
+        }
+    }
+    if let Some(pub_pem) = public_key_pem {
+        if !auth_obj.contains_key("publicKeyPEM") && !auth_obj.contains_key("device_public_key_pem")
+        {
+            auth_obj.insert("publicKeyPEM".to_string(), Value::String(pub_pem));
         }
     }
 
@@ -926,14 +960,26 @@ fn has_direct_credential_fields(map: &Map<String, Value>) -> bool {
         "QURIVS_LLM_API_KEY",
         "accessKey",
         "access_key",
+        "access_key_id",
+        "accessKeyId",
+        "ak",
         "secretKey",
         "secret_key",
+        "secret_access_key",
+        "secretAccessKey",
+        "sk",
+        "securityToken",
+        "security_token",
+        "securitytoken",
+        "dpop_private_key_jwk",
+        "dpopPrivateKeyJwk",
         "auth_token",
         "authToken",
         "credentials",
         "tokens",
         "auth",
         "claudeAiOauth",
+        "sncsSession",
         "pat",
         "tasksEnabled",
         "office_identity",
@@ -985,6 +1031,39 @@ fn extract_raw_entries(raw_text: &str, global_repairs: &mut Vec<String>) -> Vec<
         if parsed_any && stream_err && last_good_offset < trimmed.len() {
             // 对流式解析中断后的剩余尾部按行兜底解析
             parse_mixed_lines(&trimmed[last_good_offset..], &mut entries, global_repairs);
+            return entries;
+        }
+    }
+
+    // 1.5 单份多行 QuWork `.credentials.yaml` 文件：整份作为一条凭证保留，防止按行拆成多个非法账号。
+    if !trimmed.starts_with('{')
+        && !trimmed.starts_with('[')
+        && trimmed.lines().count() > 1
+        && trimmed.to_ascii_lowercase().contains("qurivs_llm_api_key:")
+    {
+        let non_comment_lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"))
+            .collect();
+        let yaml_key_count = non_comment_lines
+            .iter()
+            .filter(|l| {
+                let t = l.trim_start_matches('-').trim();
+                t.split_once(':').is_some_and(|(k, _)| {
+                    k.trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .eq_ignore_ascii_case("QURIVS_LLM_API_KEY")
+                })
+            })
+            .count();
+        let looks_like_yaml = non_comment_lines
+            .iter()
+            .all(|l| l.contains(':') || l.starts_with('-'));
+        if yaml_key_count == 1 && looks_like_yaml {
+            entries.push(RawEntry::PlainLine {
+                line: trimmed.to_string(),
+            });
             return entries;
         }
     }
@@ -1390,18 +1469,20 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
         }
     }
 
-    if str_field(
-        item,
-        &[
-            "ws_host",
-            "wsHost",
-            "outpostId",
-            "outpost_id",
-            "actor_arn",
-            "actorArn",
-        ],
-    )
-    .is_some()
+    if item.get("sncsSession").is_some()
+        || creds.get("sncsSession").is_some()
+        || str_field(
+            item,
+            &[
+                "ws_host",
+                "wsHost",
+                "outpostId",
+                "outpost_id",
+                "actor_arn",
+                "actorArn",
+            ],
+        )
+        .is_some()
         || str_field(
             creds,
             &[
@@ -1449,17 +1530,35 @@ pub fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&
         return Some("raccoon");
     }
 
-    let has_ak_sk = (str_field(item, &["accessKey", "access_key"]).is_some()
-        && str_field(item, &["secretKey", "secret_key"]).is_some())
-        || (str_field(creds, &["accessKey", "access_key"]).is_some()
-            && str_field(creds, &["secretKey", "secret_key"]).is_some());
+    let ak_keys = &[
+        "accessKey",
+        "access_key",
+        "access_key_id",
+        "accessKeyId",
+        "ak",
+        "access",
+    ];
+    let sk_keys = &[
+        "secretKey",
+        "secret_key",
+        "secret_access_key",
+        "secretAccessKey",
+        "sk",
+        "secret",
+    ];
+    let has_ak_sk = (str_field(item, ak_keys).is_some() && str_field(item, sk_keys).is_some())
+        || (str_field(creds, ak_keys).is_some() && str_field(creds, sk_keys).is_some());
     if has_ak_sk
-        || str_field(item, &["securitytoken", "security_token"]).is_some()
-        || str_field(creds, &["securitytoken", "security_token"]).is_some()
+        || str_field(item, &["securitytoken", "security_token", "securityToken"]).is_some()
+        || str_field(creds, &["securitytoken", "security_token", "securityToken"]).is_some()
         || item.get("dpopKeyPair").is_some()
         || creds.get("dpopKeyPair").is_some()
         || item.get("dpop_key_pair").is_some()
         || creds.get("dpop_key_pair").is_some()
+        || item.get("dpop_private_key_jwk").is_some()
+        || creds.get("dpop_private_key_jwk").is_some()
+        || item.get("dpopPrivateKeyJwk").is_some()
+        || creds.get("dpopPrivateKeyJwk").is_some()
     {
         return Some("codearts");
     }
@@ -1812,7 +1911,7 @@ pub fn audit_and_sanitize(
                 }
 
                 // 提取身份与标签（在清洗之后，保证准确）
-                let primary_token = extract_primary_json_token(&value);
+                let primary_token = extract_primary_json_token(platform, &value);
                 let has_refresh = has_json_refresh_token(&value);
                 let (label, identity_key, lookup_keys) =
                     extract_json_identity(platform, &value, primary_token.as_deref(), idx);
@@ -2223,7 +2322,20 @@ fn sanitize_json_tokens_inner(
     };
 
     for (k, v) in map.iter_mut() {
-        if TOKEN_FIELDS.contains(&k.as_str()) {
+        if v.is_object()
+            && matches!(
+                k.as_str(),
+                "credentials"
+                    | "tokens"
+                    | "auth"
+                    | "claudeAiOauth"
+                    | "data"
+                    | "session"
+                    | "sncsSession"
+            )
+        {
+            sanitize_json_tokens_inner(v, modified, item_notes, global_repairs, depth + 1);
+        } else if TOKEN_FIELDS.contains(&k.as_str()) {
             if let Value::String(s) = v {
                 let cleaned = clean_token_string(s);
                 if cleaned != *s {
@@ -2245,12 +2357,6 @@ fn sanitize_json_tokens_inner(
                     push_unique(global_repairs, msg);
                 }
             }
-        } else if matches!(
-            k.as_str(),
-            "credentials" | "tokens" | "auth" | "claudeAiOauth"
-        ) && v.is_object()
-        {
-            sanitize_json_tokens_inner(v, modified, item_notes, global_repairs, depth + 1);
         }
     }
 }
@@ -2269,6 +2375,8 @@ fn sanitize_plain_line(
 
     let cleaned = if is_cookie {
         clean_cookie_string(line)
+    } else if line.contains("QURIVS_LLM_API_KEY:") {
+        line.trim().to_string()
     } else {
         let stripped = strip_bearer_prefix(line.trim());
         let decoded = stripped.replace("%3A%3A", "::").replace("%3a%3a", "::");
@@ -2291,7 +2399,14 @@ fn sanitize_plain_line(
 }
 
 fn clean_token_string(raw: &str) -> String {
-    let stripped = strip_bearer_prefix(raw.trim());
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.contains(';') && trimmed.contains('='))
+        || trimmed.contains("QURIVS_LLM_API_KEY:")
+    {
+        return trimmed.to_string();
+    }
+    let stripped = strip_bearer_prefix(trimmed);
     let decoded = stripped.replace("%3A%3A", "::").replace("%3a%3a", "::");
     decoded
         .chars()
@@ -2322,21 +2437,39 @@ fn looks_like_jwt_prefix(raw: &str) -> bool {
     cand.starts_with("eyJ")
 }
 
-fn extract_primary_json_token(item: &Value) -> Option<String> {
+fn extract_primary_json_token(platform: &str, item: &Value) -> Option<String> {
     let containers = nested_cred_containers(item);
-    for key in [
-        "access_token",
-        "accessToken",
-        "token",
-        "auth_token",
-        "authToken",
-        "aiOnlyToken",
-        "llmToken",
-        "llm_token",
-        "QURIVS_LLM_API_KEY",
-        "api_key",
-        "apiKey",
-    ] {
+    let keys: &[&str] = if platform == "quwork" {
+        &[
+            "llmToken",
+            "llm_token",
+            "QURIVS_LLM_API_KEY",
+            "apiKey",
+            "api_key",
+            "key",
+            "access_token",
+            "accessToken",
+            "token",
+            "auth_token",
+            "authToken",
+            "aiOnlyToken",
+        ]
+    } else {
+        &[
+            "access_token",
+            "accessToken",
+            "token",
+            "auth_token",
+            "authToken",
+            "aiOnlyToken",
+            "llmToken",
+            "llm_token",
+            "QURIVS_LLM_API_KEY",
+            "api_key",
+            "apiKey",
+        ]
+    };
+    for key in keys {
         for obj in &containers {
             if let Some(s) = str_field(obj, &[key]) {
                 return Some(s.to_string());
@@ -2481,7 +2614,13 @@ fn repair_expiry_in_object(
             }
         } else if matches!(
             k.as_str(),
-            "credentials" | "tokens" | "auth" | "claudeAiOauth"
+            "credentials"
+                | "tokens"
+                | "auth"
+                | "claudeAiOauth"
+                | "data"
+                | "session"
+                | "sncsSession"
         ) && v.is_object()
         {
             repair_expiry_in_object(v, jwt_exp, now_unix, fixed, depth + 1);
@@ -2532,8 +2671,30 @@ fn validate_channel_json_rules(
             }
         }
         "codearts" => {
-            let has_ak = find_in_containers(&containers, &["accessKey", "access_key"]).is_some();
-            let has_sk = find_in_containers(&containers, &["secretKey", "secret_key"]).is_some();
+            let has_ak = find_in_containers(
+                &containers,
+                &[
+                    "accessKey",
+                    "access_key",
+                    "access_key_id",
+                    "accessKeyId",
+                    "ak",
+                    "access",
+                ],
+            )
+            .is_some();
+            let has_sk = find_in_containers(
+                &containers,
+                &[
+                    "secretKey",
+                    "secret_key",
+                    "secret_access_key",
+                    "secretAccessKey",
+                    "sk",
+                    "secret",
+                ],
+            )
+            .is_some();
             let has_tok = find_in_containers(
                 &containers,
                 &[
@@ -2547,7 +2708,14 @@ fn validate_channel_json_rules(
                 ],
             )
             .is_some();
-            if !(has_ak && has_sk) && !has_tok {
+            let has_dpop_refresh = has_refresh
+                && containers.iter().any(|c| {
+                    c.get("dpop_private_key_jwk").is_some()
+                        || c.get("dpopPrivateKeyJwk").is_some()
+                        || c.get("dpopKeyPair").is_some()
+                        || c.get("dpop_key_pair").is_some()
+                });
+            if !(has_ak && has_sk) && !has_tok && !has_dpop_refresh {
                 return Err(
                     "CodeArts 凭证缺少 (accessKey + secretKey) 或 auth_token，已拦截".to_string(),
                 );
@@ -2570,28 +2738,31 @@ fn validate_channel_json_rules(
                     }
                 }
             }
-            let has_any_cred = primary_token.is_some()
-                || has_refresh
-                || find_in_containers(
-                    &containers,
-                    &[
-                        "outpostId",
-                        "outpost_id",
-                        "cookie",
-                        "cookies",
-                        "session",
-                        "sncs_session",
-                    ],
-                )
-                .is_some();
-            if !has_any_cred {
-                return Err("Amazon Quick 凭证缺少有效令牌或会话字段，已拦截".to_string());
+            let has_client_creds = find_in_containers(&containers, &["client_id", "clientId"])
+                .is_some()
+                && find_in_containers(&containers, &["client_secret", "clientSecret"]).is_some();
+            let has_id_tok = find_in_containers(&containers, &["id_token", "idToken"]).is_some();
+            let has_valid_cred =
+                primary_token.is_some() || has_id_tok || (has_refresh && has_client_creds);
+            if !has_valid_cred {
+                return Err(
+                    "Amazon Quick 凭证缺少有效访问令牌（或 refresh_token + client_id/client_secret），已拦截"
+                        .to_string(),
+                );
             }
         }
         "catpaw" => {
             let has_tok = find_in_containers(
                 &containers,
-                &["accessToken", "access_token", "token", "api_key", "apiKey"],
+                &[
+                    "accessToken",
+                    "access_token",
+                    "passportToken",
+                    "passport_token",
+                    "token",
+                    "api_key",
+                    "apiKey",
+                ],
             )
             .is_some();
             if !has_tok {
@@ -2599,8 +2770,16 @@ fn validate_channel_json_rules(
             }
         }
         "loomy" => {
-            if find_in_containers(&containers, &["session"]).is_none() {
-                return Err("Loomy 凭证缺少非空 session 字段，已拦截".to_string());
+            let has_valid_loomy =
+                find_in_containers(&containers, &["api_key", "apiKey"]).is_some_and(|raw_k| {
+                    let parsed = crate::provider::loomy::LoomyCredentials::parse(raw_k);
+                    !parsed.session.is_empty() && !parsed.session.trim_start().starts_with('{')
+                }) || containers.iter().any(|c| {
+                    let parsed = crate::provider::loomy::LoomyCredentials::parse(&c.to_string());
+                    !parsed.session.is_empty() && !parsed.session.trim_start().starts_with('{')
+                });
+            if !has_valid_loomy {
+                return Err("Loomy 凭证缺少非空 session / token 字段，已拦截".to_string());
             }
         }
         "quwork" => {
@@ -2615,6 +2794,7 @@ fn validate_channel_json_rules(
                     "token",
                     "api_key",
                     "apiKey",
+                    "key",
                 ],
             )
             .is_some();
@@ -3055,9 +3235,25 @@ fn plain_line_has_refresh(platform: &str, line: &str) -> bool {
 
 fn nested_cred_containers(item: &Value) -> Vec<&Value> {
     let mut out = vec![item];
-    for key in ["credentials", "tokens", "auth", "account", "claudeAiOauth"] {
+    for key in [
+        "credentials",
+        "tokens",
+        "auth",
+        "account",
+        "claudeAiOauth",
+        "data",
+        "session",
+        "sncsSession",
+    ] {
         if let Some(sub) = item.get(key).filter(|v| v.is_object()) {
             out.push(sub);
+            if key == "credentials" {
+                for sub_key in ["auth", "tokens", "session", "data", "sncsSession"] {
+                    if let Some(grandchild) = sub.get(sub_key).filter(|v| v.is_object()) {
+                        out.push(grandchild);
+                    }
+                }
+            }
         }
     }
     out
@@ -3561,5 +3757,154 @@ mod tests {
             Some("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
         );
         assert_eq!(val["deviceId"].as_str(), Some("device-abc-999999"));
+    }
+
+    #[test]
+    fn loomy_export_roundtrip_and_dsh_state_pass_validation() {
+        // 1. AetherHub exported bundle with JSON secret inside credentials.api_key
+        let exported = json!({
+            "platform": "loomy",
+            "name": "Loomy-1",
+            "credentials": {
+                "api_key": "{\"session\": \"sess_abc_123\", \"userid\": \"u100\"}"
+            }
+        })
+        .to_string();
+        let batch = audit_and_sanitize(
+            &exported,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(batch.ready.len(), 1, "{:?}", batch.inspect.items);
+        assert_eq!(batch.ready[0].platform, "loomy");
+        let PreparedPayload::Json(val) = &batch.ready[0].payload else {
+            panic!("expected Json");
+        };
+        // Spaces inside JSON string under api_key must NOT be stripped by clean_token_string
+        assert_eq!(
+            val["credentials"]["api_key"].as_str(),
+            Some("{\"session\": \"sess_abc_123\", \"userid\": \"u100\"}")
+        );
+
+        // 2. DSH / desktop JSON with `state.sessionToken`
+        let dsh = json!({
+            "state": {
+                "sessionToken": "sess_dsh_999",
+                "user": { "id": "u200" }
+            }
+        })
+        .to_string();
+        let batch2 = audit_and_sanitize(
+            &dsh,
+            &GuardOptions {
+                platform_hint: Some("loomy".into()),
+                ..GuardOptions::default()
+            },
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(batch2.ready.len(), 1, "{:?}", batch2.inspect.items);
+
+        // 3. Empty Loomy JSON without any token must still be blocked
+        let bad = json!({ "platform": "loomy", "name": "empty" }).to_string();
+        let batch3 =
+            audit_and_sanitize(&bad, &GuardOptions::default(), &ExistingCredSnapshot::new());
+        assert_eq!(batch3.ready.len(), 0);
+        assert_eq!(batch3.inspect.blocked_count, 1);
+    }
+
+    #[test]
+    fn codearts_huawei_session_and_amazon_quick_sncs_and_quwork_yaml() {
+        // 1. CodeArts HuaweiCloudSession.json auto-detected & validated
+        let huawei = json!({
+            "credentials": {
+                "access_key_id": "AK_HW_1",
+                "secret_access_key": "SK_HW_1",
+                "securityToken": "STS_HW_1"
+            },
+            "refresh_token": "rt_hw_1",
+            "dpop_private_key_jwk": { "kty": "EC", "crv": "P-256" }
+        })
+        .to_string();
+        let ca_batch = audit_and_sanitize(
+            &huawei,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(ca_batch.ready.len(), 1, "{:?}", ca_batch.inspect.items);
+        assert_eq!(ca_batch.ready[0].platform, "codearts");
+
+        // 2. Amazon Quick {"sncsSession": {...}} passes when token present, blocked when only outpostId
+        let future_exp = current_unix_secs() + 3600;
+        let jwt = make_jwt(json!({"sub": "aq_sncs", "exp": future_exp}));
+        let sncs_ok = json!({
+            "sncsSession": {
+                "accessToken": jwt,
+                "wsHost": "demo.plato.ai.aws.dev"
+            }
+        })
+        .to_string();
+        let aq_ok = audit_and_sanitize(
+            &sncs_ok,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(aq_ok.ready.len(), 1, "{:?}", aq_ok.inspect.items);
+        assert_eq!(aq_ok.ready[0].platform, "amazon-quick");
+
+        let sncs_bad = json!({
+            "sncsSession": {
+                "outpostId": "outpost-only-no-token"
+            }
+        })
+        .to_string();
+        let aq_bad = audit_and_sanitize(
+            &sncs_bad,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(aq_bad.ready.len(), 0);
+        assert_eq!(aq_bad.inspect.blocked_count, 1);
+
+        // 3. QuWork YAML preserved intact (both as multi-line raw text & inside api_key)
+        let yaml = "QURIVS_ENV: prod\nQURIVS_LLM_API_KEY: qw_live_abc123\n";
+        let qw_yaml_batch = audit_and_sanitize(
+            yaml,
+            &GuardOptions {
+                platform_hint: Some("quwork".into()),
+                ..GuardOptions::default()
+            },
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(
+            qw_yaml_batch.ready.len(),
+            1,
+            "{:?}",
+            qw_yaml_batch.inspect.items
+        );
+        let PreparedPayload::PlainLine(kept_yaml) = &qw_yaml_batch.ready[0].payload else {
+            panic!("expected PlainLine");
+        };
+        assert!(kept_yaml.contains('\n'), "YAML newlines must be preserved");
+        assert!(kept_yaml.contains("QURIVS_LLM_API_KEY: qw_live_abc123"));
+
+        // 4. QuWork JSON with valid llmToken + expired web accessToken must NOT be blocked
+        let expired_jwt = make_jwt(json!({"sub": "qw_web", "exp": current_unix_secs() - 3600}));
+        let qw_mixed = json!({
+            "platform": "quwork",
+            "llmToken": "qw_static_llm_token",
+            "accessToken": expired_jwt
+        })
+        .to_string();
+        let qw_mixed_batch = audit_and_sanitize(
+            &qw_mixed,
+            &GuardOptions::default(),
+            &ExistingCredSnapshot::new(),
+        );
+        assert_eq!(
+            qw_mixed_batch.ready.len(),
+            1,
+            "valid llmToken should not be blocked by expired web accessToken: {:?}",
+            qw_mixed_batch.inspect.items
+        );
     }
 }

@@ -278,6 +278,10 @@ pub struct TraeCredentials {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_surface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_private_key_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_public_key_pem: Option<String>,
@@ -299,6 +303,8 @@ impl fmt::Debug for TraeCredentials {
             .field("machine_id", &self.machine_id)
             .field("email", &self.email)
             .field("client_surface", &self.client_surface)
+            .field("oauth_client_id", &self.oauth_client_id)
+            .field("platform_code", &self.platform_code)
             .field(
                 "device_private_key_pem",
                 &self.device_private_key_pem.as_ref().map(|_| "[REDACTED]"),
@@ -921,6 +927,18 @@ pub async fn complete_oauth_callback(
         user_id = extract_jwt_uid(&token);
     }
 
+    let oauth_client_id = if start.client_id.trim().is_empty() {
+        if is_solo {
+            CLIENT_ID_SOLO
+        } else {
+            CLIENT_ID_IDE
+        }
+        .to_string()
+    } else {
+        start.client_id.clone()
+    };
+    let platform_code = if is_solo { "SOLO_PC" } else { "IDE_PC" }.to_string();
+
     Ok(TraeCredentials {
         token,
         refresh_token,
@@ -932,6 +950,8 @@ pub async fn complete_oauth_callback(
         machine_id: start.machine_id.clone(),
         email: email_or_nick,
         client_surface: Some(start.surface.clone()),
+        oauth_client_id: Some(oauth_client_id),
+        platform_code: Some(platform_code),
         device_private_key_pem: Some(start.device_private_key_pem.clone()),
         device_public_key_pem: Some(start.device_public_key_pem.clone()),
     })
@@ -1030,6 +1050,7 @@ fn infer_realm_from_str(s: &str) -> Option<&'static str> {
     if lower == "cn"
         || lower == "solo"
         || lower.contains("trae.cn")
+        || lower.contains("trae.com.cn")
         || lower.contains("mchost.guru")
         || lower.contains("marscode.cn")
         || lower.contains("api-cn")
@@ -1438,6 +1459,8 @@ impl TraeCredentials {
                 "/realm",
                 "/region",
                 "/userRegion",
+                "/userRegion/region",
+                "/userRegion/Region",
                 "/storeRegion",
                 "/aiRegion",
                 "/account/storeRegion",
@@ -1452,6 +1475,16 @@ impl TraeCredentials {
             .or_else(|| machine_id_hint.map(str::to_string));
         let client_surface =
             pick_json_field(val, &["/client_surface", "/clientSurface", "/surface"]);
+        let oauth_client_id = pick_json_field(
+            val,
+            &[
+                "/oauth_client_id",
+                "/oauthClientId",
+                "/client_id",
+                "/clientId",
+            ],
+        );
+        let platform_code = pick_json_field(val, &["/platform_code", "/platformCode"]);
         let pick_pem = |ptrs: &[&str]| -> Option<String> {
             for ptr in ptrs {
                 if let Some(s) = val.pointer(ptr).and_then(Value::as_str) {
@@ -1487,6 +1520,8 @@ impl TraeCredentials {
             base_url_hint,
         );
         creds.client_surface = client_surface;
+        creds.oauth_client_id = oauth_client_id;
+        creds.platform_code = platform_code;
         creds.device_private_key_pem = device_private_key_pem;
         creds.device_public_key_pem = device_public_key_pem;
         Ok(creds)
@@ -1531,7 +1566,12 @@ impl TraeCredentials {
             .or(refresh_token.as_deref().filter(|s| !s.is_empty()))
             .unwrap_or(token.as_str());
 
-        let device_id = normalize_device_id(device_id, seed);
+        // 保留真实桌面端 15–19 位 ByteDance `device_id`（供 v3 DeviceProof 刷新 `DeviceInfo.DeviceID` 验签），
+        // 聊天线头 `< 4e15` 规整仅在 `wire_chat_device_id()` 中按需计算，绝不篡改持久化凭证。
+        let device_id = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| deterministic_device_id(seed));
         let machine_id = machine_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -1548,6 +1588,8 @@ impl TraeCredentials {
             machine_id,
             email,
             client_surface: None,
+            oauth_client_id: None,
+            platform_code: None,
             device_private_key_pem: None,
             device_public_key_pem: None,
         }
@@ -1568,12 +1610,49 @@ impl TraeCredentials {
             || self.edition.to_ascii_lowercase().contains("solo")
     }
 
-    pub fn client_id(&self) -> &'static str {
+    pub fn client_id(&self) -> &str {
+        if let Some(cid) = self
+            .oauth_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return cid;
+        }
         if self.is_solo() {
             CLIENT_ID_SOLO
         } else {
             CLIENT_ID_IDE
         }
+    }
+
+    pub fn effective_platform_code(&self) -> &str {
+        if let Some(pc) = self
+            .platform_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return pc;
+        }
+        if self.is_solo() {
+            "SOLO_PC"
+        } else {
+            "IDE_PC"
+        }
+    }
+
+    /// 专供聊天请求头 `X-Device-Id` 使用的安全设备号（严格规整至 `< 4_000_000_000_000_000`），
+    /// 绝不修改持久化在凭证内的真实桌面端 `device_id`。
+    pub fn wire_chat_device_id(&self) -> String {
+        let seed = self
+            .user_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(self.email.as_deref().filter(|s| !s.is_empty()))
+            .or(self.refresh_token.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or(self.token.as_str());
+        normalize_device_id(Some(self.device_id.clone()), seed)
     }
 
     pub fn ide_version(&self) -> &'static str {
@@ -1620,14 +1699,31 @@ impl TraeCredentials {
         self.default_base_url().to_string()
     }
 
-    /// 若该账号在网关运行时绑定了固定机器码，则覆盖 `machine_id`（`X-Machine-Id`）
-    /// 并由其确定性派生稳定的 <= 16 位纯数字 `device_id`（`< 4_000_000_000_000_000`，避免触发 4011 风控）。
-    pub fn with_pinned_machine_id(mut self, scope_key: &str) -> Self {
-        if let Some(pin) = crate::outbound::pinned_machine_id_for_scope(scope_key) {
+    fn apply_pinned_machine_id(mut self, pin: Option<String>) -> Self {
+        if self
+            .device_private_key_pem
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && !self.device_id.trim().is_empty()
+            && !self.machine_id.trim().is_empty()
+        {
+            return self;
+        }
+        if let Some(pin) = pin {
             self.device_id = deterministic_device_id(&pin);
             self.machine_id = pin;
         }
         self
+    }
+
+    /// 若该账号在网关运行时绑定了固定机器码，则覆盖 `machine_id`（`X-Machine-Id`）
+    /// 并由其确定性派生稳定的 <= 16 位纯数字 `device_id`（`< 4_000_000_000_000_000`，避免触发 4011 风控）。
+    ///
+    /// 注意：若凭证已持有 OAuth / 桌面端绑定的 v3 ECDSA 设备私钥且 `device_id`/`machine_id` 非空，
+    /// 则严禁覆盖，确保 v3 `DeviceProof` 刷新始终与已注册的 `(DeviceID, MachineID, DevicePublicKey)` 一致。
+    pub fn with_pinned_machine_id(self, scope_key: &str) -> Self {
+        let pin = crate::outbound::pinned_machine_id_for_scope(scope_key);
+        self.apply_pinned_machine_id(pin)
     }
 }
 
@@ -1784,6 +1880,20 @@ fn read_storage_json_account(
             TraeClientSurface::Ide.as_str().to_string()
         });
     }
+    let harvested_solo = creds.is_solo();
+    if creds.oauth_client_id.is_none() {
+        creds.oauth_client_id = Some(
+            if harvested_solo {
+                CLIENT_ID_SOLO
+            } else {
+                CLIENT_ID_IDE
+            }
+            .to_string(),
+        );
+    }
+    if creds.platform_code.is_none() {
+        creds.platform_code = Some(if harvested_solo { "SOLO_PC" } else { "IDE_PC" }.to_string());
+    }
 
     let info = TraeLocalAccountInfo {
         display_name: display_name.to_string(),
@@ -1814,7 +1924,7 @@ fn read_fallback_jwt_account(
     } else {
         DEFAULT_INTL_BASE_URL
     };
-    let creds = TraeCredentials::parse_with_hints(
+    let mut creds = TraeCredentials::parse_with_hints(
         trimmed,
         Some(default_base),
         Some(default_edition),
@@ -1822,6 +1932,20 @@ fn read_fallback_jwt_account(
         None,
     )
     .ok()?;
+    let harvested_solo = creds.is_solo();
+    if creds.oauth_client_id.is_none() {
+        creds.oauth_client_id = Some(
+            if harvested_solo {
+                CLIENT_ID_SOLO
+            } else {
+                CLIENT_ID_IDE
+            }
+            .to_string(),
+        );
+    }
+    if creds.platform_code.is_none() {
+        creds.platform_code = Some(if harvested_solo { "SOLO_PC" } else { "IDE_PC" }.to_string());
+    }
 
     let info = TraeLocalAccountInfo {
         display_name: display_name.to_string(),
@@ -2177,16 +2301,18 @@ async fn refresh_token_inner(
     }
 
     // 关键：拿锁后重读 SQLite 最新密文，避免重放已被并发协程或本地同步轮换的旧 refresh_token！
+    let mut stored_creds: Option<TraeCredentials> = None;
     if let (Some(pid), Some(sec)) = (
         provider_id.map(str::trim).filter(|s| !s.is_empty()),
         secrets,
     ) {
         if let Ok(Some(latest_sec)) = sec.get(&aetherhub_store::keys::key_provider_secret(pid)) {
-            if let Ok(latest) = TraeCredentials::parse_with_base_url(
+            if let Ok(latest_raw) = TraeCredentials::parse_with_base_url(
                 latest_sec.expose(),
                 fallback_base_url.unwrap_or(""),
             ) {
-                let latest = latest.with_pinned_machine_id(&format!("trae:{pid}"));
+                stored_creds = Some(latest_raw.clone());
+                let latest = latest_raw.with_pinned_machine_id(&format!("trae:{pid}"));
                 if !force_refresh && !needs_token_refresh(&latest.token, now2, margin_secs) {
                     let exp_unix = jwt_exp_unix(&latest.token);
                     let mut map = token_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -2219,8 +2345,20 @@ async fn refresh_token_inner(
                 if latest.client_surface.is_some() {
                     creds.client_surface = latest.client_surface;
                 }
+                if latest.oauth_client_id.is_some() {
+                    creds.oauth_client_id = latest.oauth_client_id;
+                }
+                if latest.platform_code.is_some() {
+                    creds.platform_code = latest.platform_code;
+                }
                 if latest.device_private_key_pem.is_some() {
                     creds.device_private_key_pem = latest.device_private_key_pem;
+                    if !latest.device_id.trim().is_empty() {
+                        creds.device_id = latest.device_id;
+                    }
+                    if !latest.machine_id.trim().is_empty() {
+                        creds.machine_id = latest.machine_id;
+                    }
                 }
                 if latest.device_public_key_pem.is_some() {
                     creds.device_public_key_pem = latest.device_public_key_pem;
@@ -2319,7 +2457,7 @@ async fn refresh_token_inner(
                 "DeviceInfo": {
                     "DeviceID": creds.device_id,
                     "MachineID": creds.machine_id,
-                    "PlatformCode": if creds.is_solo() { "SOLO_PC" } else { "IDE_PC" },
+                    "PlatformCode": creds.effective_platform_code(),
                     "DeviceType": "PC",
                     "ClientVersion": creds.ide_version(),
                     "DevicePublicKey": pub_key,
@@ -2501,12 +2639,34 @@ async fn refresh_token_inner(
     creds.token = tok.clone();
     creds.refresh_token = new_refresh.clone();
 
-    // 在单飞互斥锁内将轮换后的 token + refresh_token 原子写回 SQLite，防止重启丢失新凭证。
+    // 在单飞互斥锁内将轮换后的 token + refresh_token 原子写回 SQLite，防止重启丢失新凭证，
+    // 同时完整保留原库中的设备身份与 OAuth 注册元数据（device_id/machine_id/oauth_client_id/platform_code/ECDSA 密钥对）。
     if let (Some(pid), Some(sec)) = (
         provider_id.map(str::trim).filter(|s| !s.is_empty()),
         secrets,
     ) {
-        if let Ok(json_str) = serde_json::to_string(&creds) {
+        let mut to_persist = creds.clone();
+        if let Some(orig) = stored_creds {
+            if !orig.device_id.trim().is_empty() {
+                to_persist.device_id = orig.device_id;
+            }
+            if !orig.machine_id.trim().is_empty() {
+                to_persist.machine_id = orig.machine_id;
+            }
+            if orig.oauth_client_id.is_some() {
+                to_persist.oauth_client_id = orig.oauth_client_id;
+            }
+            if orig.platform_code.is_some() {
+                to_persist.platform_code = orig.platform_code;
+            }
+            if orig.device_private_key_pem.is_some() {
+                to_persist.device_private_key_pem = orig.device_private_key_pem;
+            }
+            if orig.device_public_key_pem.is_some() {
+                to_persist.device_public_key_pem = orig.device_public_key_pem;
+            }
+        }
+        if let Ok(json_str) = serde_json::to_string(&to_persist) {
             if let Err(err) = super::persist_provider_secret(sec, pid, &json_str) {
                 tracing::warn!(
                     provider_id = pid,
@@ -2773,7 +2933,7 @@ pub fn build_chat_headers(
         ("X-Ide-Version-Code".into(), IDE_VERSION_CODE.into()),
         ("X-Ide-Version-Type".into(), "stable".into()),
         ("X-Plugin-Channel".into(), "icube-ai".into()),
-        ("X-Device-Id".into(), creds.device_id.clone()),
+        ("X-Device-Id".into(), creds.wire_chat_device_id()),
         ("X-Machine-Id".into(), creds.machine_id.clone()),
         ("X-Request-Id".into(), Uuid::new_v4().to_string()),
         ("X-Device-Type".into(), device_type.into()),
@@ -3018,6 +3178,13 @@ pub fn encode_chat_body(creds: &TraeCredentials, model: &str, request: &ChatRequ
     }
     if !request.sampling.stop_sequences.is_empty() {
         body["stop"] = json!(request.sampling.stop_sequences);
+    }
+    if !request.is_thinking_disabled() {
+        if let Some(effort) = request.requested_reasoning_effort() {
+            if !effort.trim().is_empty() {
+                body["reasoning_effort"] = Value::String(effort.to_string());
+            }
+        }
     }
 
     body
@@ -3536,15 +3703,38 @@ fn parse_finish_reason(raw: &str) -> FinishReason {
 
 // ---------- 原生流式推理执行入口 ----------
 
+fn is_burst_rate_limit_error(err: &UpstreamError) -> bool {
+    err.kind == UpstreamKind::RateLimit
+        && matches!(err.cursor_code.as_deref(), Some("4011" | "4017" | "3004"))
+}
+
+fn burst_retry_backoff(attempt: usize) -> Duration {
+    #[cfg(test)]
+    {
+        let _ = attempt;
+        Duration::from_millis(5)
+    }
+    #[cfg(not(test))]
+    {
+        match attempt {
+            0 => Duration::from_millis(1500),
+            _ => Duration::from_millis(3000),
+        }
+    }
+}
+
 /// 执行一次完整的 Trae `llm_utils_chat` 原生流式推理请求。
 ///
 /// - 严格使用 `crate::outbound::http_client_for_account(scope_key)` 做账号级出站代理隔离；
-/// - 发送前自动检查 JWT 过期时间并单飞刷新，遇到 401 / 1001 且具备 `refresh_token` 时自动强制刷新重试一次。
+/// - 发送前自动检查 JWT 过期时间并单飞刷新，遇到 401 / 1001 且具备 `refresh_token` 时自动强制刷新重试一次；
+/// - 尚未吐字前遇到瞬时突发限流码 `4011` / `4017` / `3004` 时，在同账号上短暂退避重试最多 2 次（1.5s、3.0s）再交由号池故障转移。
 pub async fn execute(
     target: &super::wire::Target,
     request: &ChatRequest,
     on_delta: &mut (dyn FnMut(Delta) + Send),
 ) -> std::result::Result<Completion, UpstreamError> {
+    const MAX_BURST_RETRIES: usize = 2;
+
     let started = Instant::now();
     let scope_key = target.scope_key.as_deref().unwrap_or(target.name.as_str());
     let client = crate::outbound::http_client_for_account(scope_key);
@@ -3574,6 +3764,7 @@ pub async fn execute(
     let body = encode_chat_body(&creds, &target.upstream_model, request);
 
     let mut retried_auth = false;
+    let mut burst_retries: usize = 0;
     loop {
         let headers = build_chat_headers(&creds, &target.extra_headers);
         let mut req_builder = client.post(&url).json(&body);
@@ -3637,6 +3828,19 @@ pub async fn execute(
                     target.secrets.as_deref(),
                 )
                 .await?;
+                continue;
+            }
+            if is_burst_rate_limit_error(&err) && burst_retries < MAX_BURST_RETRIES {
+                let delay = burst_retry_backoff(burst_retries);
+                burst_retries += 1;
+                tracing::info!(
+                    provider = %target.name,
+                    code = ?err.cursor_code,
+                    attempt = burst_retries,
+                    delay_ms = delay.as_millis() as u64,
+                    "Trae 上游返回瞬时突发限流码，同账号短暂退避重试"
+                );
+                tokio::time::sleep(delay).await;
                 continue;
             }
             return Err(err);
@@ -3726,6 +3930,19 @@ pub async fn execute(
                         target.secrets.as_deref(),
                     )
                     .await?;
+                    continue;
+                }
+                if is_burst_rate_limit_error(&err) && burst_retries < MAX_BURST_RETRIES {
+                    let delay = burst_retry_backoff(burst_retries);
+                    burst_retries += 1;
+                    tracing::info!(
+                        provider = %target.name,
+                        code = ?err.cursor_code,
+                        attempt = burst_retries,
+                        delay_ms = delay.as_millis() as u64,
+                        "Trae 流式首包返回瞬时突发限流码，同账号短暂退避重试"
+                    );
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 return Err(err);
@@ -4218,13 +4435,24 @@ mod tests {
             );
         }
 
-        // 超出上界的 19 位旧 device_id 也会自动规整到安全区间内
+        // 真实 19 位 ByteDance 桌面端 device_id 在持久化凭证内必须原样保留（供 v3 DeviceProof 刷新），
+        // 仅在聊天线头 wire_chat_device_id() / X-Device-Id 中规整至 < 4e15！
         let c = TraeCredentials::parse(
             r#"{"token":"tok","user_id":"u1","device_id":"7891234567891234567"}"#,
         )
         .unwrap();
-        let n: u64 = c.device_id.parse().unwrap();
-        assert!(c.device_id.len() <= 16 && n < 4_000_000_000_000_000);
+        assert_eq!(c.device_id, "7891234567891234567");
+        let wire_id = c.wire_chat_device_id();
+        let n: u64 = wire_id.parse().unwrap();
+        assert!(wire_id.len() <= 16 && n < 4_000_000_000_000_000);
+        let hdrs = build_chat_headers(&c, &[]);
+        let sent_did = hdrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-device-id"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert_eq!(sent_did, wire_id);
+        assert_eq!(c.device_id, "7891234567891234567");
     }
 
     #[test]
@@ -4487,8 +4715,327 @@ mod tests {
         assert_eq!(refreshed.token, "jwt_refreshed_2");
         assert_eq!(refreshed.refresh_token.as_deref(), Some("rt_refreshed_2"));
         assert_eq!(refreshed.client_surface.as_deref(), Some("trae-ide"));
+        assert_eq!(refreshed.oauth_client_id.as_deref(), Some(CLIENT_ID_IDE));
+        assert_eq!(refreshed.platform_code.as_deref(), Some("IDE_PC"));
         assert!(refreshed.device_private_key_pem.is_some());
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn auth_bound_device_and_machine_id_survive_pinned_machine_id_and_surface_switch() {
+        let (priv_pem, pub_pem) = generate_p256_device_keypair().unwrap();
+        let bound = TraeCredentials::parse(
+            &json!({
+                "token": "tok_1",
+                "refresh_token": "rt_1",
+                "user_id": "u_bound",
+                "device_id": "7891234567891234567",
+                "machine_id": "auth-bound-machine-uuid-1234",
+                "client_surface": "trae-ide",
+                "oauth_client_id": CLIENT_ID_IDE,
+                "platform_code": "IDE_PC",
+                "device_private_key_pem": priv_pem,
+                "device_public_key_pem": pub_pem,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // P0-1: 携带 ECDSA 私钥且 device_id/machine_id 非空时，pin 绝不覆盖绑定设备对
+        let after_pin = bound
+            .clone()
+            .apply_pinned_machine_id(Some("pinned-machine-override-9999".into()));
+        assert_eq!(after_pin.device_id, "7891234567891234567");
+        assert_eq!(after_pin.machine_id, "auth-bound-machine-uuid-1234");
+
+        // 无 ECDSA 私钥的旧凭据仍可应用 pinned machine_id
+        let unbound = TraeCredentials::parse(
+            r#"{"token":"tok_u","user_id":"u_plain","device_id":"1234567890123456","machine_id":"orig-mid"}"#,
+        )
+        .unwrap();
+        let unbound_pinned = unbound.apply_pinned_machine_id(Some("pinned-override-abc".into()));
+        assert_eq!(unbound_pinned.machine_id, "pinned-override-abc");
+        assert_eq!(
+            unbound_pinned.device_id,
+            deterministic_device_id("pinned-override-abc")
+        );
+
+        // P1-3: 切换 client_surface 到 trae-solo 后，client_id() 与 effective_platform_code() 仍锁定初始注册值
+        let mut switched = after_pin.clone();
+        switched.client_surface = Some("trae-solo".into());
+        assert!(switched.is_solo());
+        assert_eq!(switched.client_id(), CLIENT_ID_IDE);
+        assert_eq!(switched.effective_platform_code(), "IDE_PC");
+
+        // JSON 别名与持久化往返
+        let alias = TraeCredentials::parse(
+            r#"{"token":"tok_a","oauthClientId":"en1oxy7wnw8j9n","platformCode":"SOLO_PC"}"#,
+        )
+        .unwrap();
+        assert_eq!(alias.client_id(), CLIENT_ID_SOLO);
+        assert_eq!(alias.effective_platform_code(), "SOLO_PC");
+        let rt = TraeCredentials::parse(&alias.to_stored_json()).unwrap();
+        assert_eq!(rt.oauth_client_id.as_deref(), Some(CLIENT_ID_SOLO));
+        assert_eq!(rt.platform_code.as_deref(), Some("SOLO_PC"));
+    }
+
+    #[tokio::test]
+    async fn refresh_preserves_original_sqlite_device_metadata_and_uses_immutable_oauth_client_id()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (priv_pem, pub_pem) = generate_p256_device_keypair().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req_str.starts_with("POST /trae/api/v3/oauth/ExchangeToken "));
+            // 即便 client_surface 切成了 trae-solo，ExchangeToken 必须继续发初始注册的 IDE ClientID 与 PlatformCode 与真实 19 位 DeviceID
+            assert!(req_str.contains(&format!("\"ClientID\":\"{CLIENT_ID_IDE}\"")));
+            assert!(req_str.contains("\"PlatformCode\":\"IDE_PC\""));
+            assert!(req_str.contains("\"DeviceID\":\"7489123456789123456\""));
+            assert!(req_str.contains("\"MachineID\":\"orig-desktop-machine-id\""));
+            let body = r#"{"Result":{"Token":"jwt_new_v3","RefreshToken":"rt_new_v3"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db);
+        let pid = "trae-preserve-meta-1";
+        let stored = json!({
+            "token": "jwt_old",
+            "refresh_token": "rt_old",
+            "user_id": "uid_meta",
+            "realm": "cn",
+            "edition": "cn",
+            "device_id": "7489123456789123456",
+            "machine_id": "orig-desktop-machine-id",
+            "client_surface": "trae-solo",
+            "oauth_client_id": CLIENT_ID_IDE,
+            "platform_code": "IDE_PC",
+            "device_private_key_pem": priv_pem,
+            "device_public_key_pem": pub_pem,
+        })
+        .to_string();
+        super::super::persist_provider_secret(&secrets, pid, &stored).unwrap();
+
+        let runtime_creds = TraeCredentials::parse(&stored).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let host = format!("http://{addr}");
+        let (refreshed, did_refresh) = refresh_token_inner(
+            &client,
+            "Trae Preserve",
+            runtime_creds,
+            Some(&host),
+            true,
+            300,
+            Some(pid),
+            Some(&secrets),
+        )
+        .await
+        .unwrap();
+        assert!(did_refresh);
+        assert_eq!(refreshed.token, "jwt_new_v3");
+
+        let persisted_raw = secrets
+            .get(&aetherhub_store::keys::key_provider_secret(pid))
+            .unwrap()
+            .unwrap();
+        let persisted = TraeCredentials::parse(persisted_raw.expose()).unwrap();
+        assert_eq!(persisted.token, "jwt_new_v3");
+        assert_eq!(persisted.refresh_token.as_deref(), Some("rt_new_v3"));
+        assert_eq!(persisted.device_id, "7489123456789123456");
+        assert_eq!(persisted.machine_id, "orig-desktop-machine-id");
+        assert_eq!(persisted.oauth_client_id.as_deref(), Some(CLIENT_ID_IDE));
+        assert_eq!(persisted.platform_code.as_deref(), Some("IDE_PC"));
+        assert_eq!(
+            persisted.device_private_key_pem.as_deref(),
+            Some(priv_pem.as_str())
+        );
+        assert_eq!(
+            persisted.device_public_key_pem.as_deref(),
+            Some(pub_pem.as_str())
+        );
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn encode_chat_body_honors_reasoning_effort_and_realm_inference_handles_com_cn_and_object_user_region(
+    ) {
+        let creds = TraeCredentials::parse(
+            r#"{"token":"tok","user_id":"u1","userRegion":{"region":"SG"}}"#,
+        )
+        .unwrap();
+        assert_eq!(creds.realm, "intl");
+        assert_eq!(creds.edition, "sg");
+        assert!(is_cn_base_url("https://api.trae.com.cn"));
+        assert_eq!(infer_realm_from_str("https://api.trae.com.cn"), Some("cn"));
+
+        let creds_cn_obj = TraeCredentials::parse(
+            r#"{"token":"tok","user_id":"u1","userRegion":{"region":"CN"}}"#,
+        )
+        .unwrap();
+        assert_eq!(creds_cn_obj.realm, "cn");
+        assert_eq!(creds_cn_obj.edition, "cn");
+
+        // reasoning_effort enabled
+        let mut req_high = ChatRequest {
+            model: "glm-5.3".into(),
+            messages: vec![Message::text(Role::User, "hi")],
+            raw_inbound: Some(crate::normalized::RawInbound {
+                dialect: crate::inbound::Dialect::OpenAiChat,
+                body: std::sync::Arc::new(json!({ "reasoning_effort": "high" })),
+                headers: Vec::new(),
+                stream: true,
+            }),
+            ..Default::default()
+        };
+        let body_high = encode_chat_body(&creds, "glm-5.3", &req_high);
+        assert_eq!(body_high["reasoning_effort"], "high");
+
+        // thinking disabled -> omit reasoning_effort
+        req_high.raw_inbound = Some(crate::normalized::RawInbound {
+            dialect: crate::inbound::Dialect::OpenAiChat,
+            body: std::sync::Arc::new(json!({
+                "reasoning_effort": "high",
+                "thinking": { "type": "disabled" }
+            })),
+            headers: Vec::new(),
+            stream: true,
+        });
+        let body_disabled = encode_chat_body(&creds, "glm-5.3", &req_high);
+        assert!(body_disabled.get("reasoning_effort").is_none());
+
+        // local desktop harvest sets oauth_client_id & platform_code and preserves 19-digit device_id
+        let tmp_dir =
+            std::env::temp_dir().join(format!("trae_harvest_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let storage_path = tmp_dir.join("storage.json");
+        std::fs::write(
+            &storage_path,
+            json!({
+                "telemetry.machineId": "desktop-mid-77",
+                "iCubeAuthInfo://icube-dc:7891234567891234567": {
+                    "privateKeyPEM": "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n"
+                },
+                "iCubeAuthInfo://icube.cloudide": {
+                    "token": "tok_desk",
+                    "refreshToken": "rt_desk",
+                    "userId": "u_desk"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let harvested =
+            read_storage_json_account(&storage_path, "Trae SOLO CN", "cn", "solo").unwrap();
+        assert_eq!(harvested.creds.device_id, "7891234567891234567");
+        assert_eq!(
+            harvested.creds.oauth_client_id.as_deref(),
+            Some(CLIENT_ID_SOLO)
+        );
+        assert_eq!(harvested.creds.platform_code.as_deref(), Some("SOLO_PC"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_retries_same_account_on_burst_4011_4017_and_fails_after_2_retries_on_3004() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Case 1: 4011 (HTTP 429) -> 4017 (HTTP 200 SSE error) -> 200 SSE success on attempt 3
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = tokio::spawn(async move {
+            for step in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let resp = match step {
+                    0 => {
+                        let b = r#"{"code":4011,"message":"burst throttle"}"#;
+                        format!("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                    }
+                    1 => {
+                        let b =
+                            "event: error\ndata: {\"code\":4017,\"message\":\"temp burst\"}\n\n";
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                    }
+                    _ => {
+                        let b = "event: output\ndata: {\"response\":\"recovered\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n";
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                    }
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let fresh_payload = URL_SAFE_NO_PAD.encode(r#"{"user_id":"u_burst","exp":4102444800}"#);
+        let fresh_jwt = format!("hdr.{fresh_payload}.sig");
+        let target = super::super::wire::Target {
+            name: "Trae Burst".into(),
+            provider_id: None,
+            secrets: None,
+            scope_key: Some("trae:burst-test-1".into()),
+            base_url: format!("http://{addr}"),
+            api_key: json!({"token": fresh_jwt, "user_id": "u_burst"}).to_string(),
+            format: ApiFormat::Trae,
+            auth: aetherhub_store::key_providers::AuthField::AuthToken,
+            upstream_model: "glm-5.3".into(),
+            extra_headers: Vec::new(),
+            claude_oauth: None,
+        };
+        let req = ChatRequest {
+            model: "glm-5.3".into(),
+            messages: vec![Message::text(Role::User, "hello")],
+            ..Default::default()
+        };
+        let mut noop = |_: Delta| {};
+        let done = execute(&target, &req, &mut noop).await.unwrap();
+        assert_eq!(done.text, "recovered");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        server.await.unwrap();
+
+        // Case 2: 3 consecutive 3004 errors -> 2 retries (3 total requests), then returns RateLimit
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let hits2_srv = hits2.clone();
+        let server2 = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener2.accept().await.unwrap();
+                hits2_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let b = r#"{"code":3004,"message":"persistent burst"}"#;
+                let resp = format!("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let target2 = super::super::wire::Target {
+            base_url: format!("http://{addr2}"),
+            scope_key: Some("trae:burst-test-2".into()),
+            ..target
+        };
+        let err = execute(&target2, &req, &mut noop).await.unwrap_err();
+        assert_eq!(err.kind, UpstreamKind::RateLimit);
+        assert_eq!(err.cursor_code.as_deref(), Some("3004"));
+        assert_eq!(hits2.load(Ordering::SeqCst), 3);
+        server2.await.unwrap();
     }
 }

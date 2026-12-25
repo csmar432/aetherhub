@@ -976,7 +976,7 @@ async fn a_tunnel_upgrade_that_goes_wrong_is_explained_in_plain_language() {
     let err = open_tunnel(&client, &format!("http://{addr}"))
         .await
         .expect_err("协议名对不上必须拒绝");
-    assert!(err.contains("不像是 Nexus"), "{err}");
+    assert!(err.contains("不像是 AetherHub"), "{err}");
 }
 
 #[tokio::test]

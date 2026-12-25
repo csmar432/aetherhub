@@ -1478,9 +1478,35 @@ impl GatewayService {
     ) -> Result<usize> {
         let spec = crate::provider::builtin_pool_spec(plat)
             .ok_or_else(|| AppError::invalid(format!("未知内置号池平台：{plat}")))?;
-        let creds = item
-            .get("credentials")
-            .filter(|v| v.is_object())
+        let merged_codearts_creds: Option<Value> = if spec.format == ApiFormat::Codearts {
+            item.get("credentials")
+                .and_then(Value::as_object)
+                .map(|c_obj| {
+                    let mut merged = c_obj.clone();
+                    for k in [
+                        "refresh_token",
+                        "refreshToken",
+                        "code_verifier",
+                        "codeVerifier",
+                        "dpop_private_key_jwk",
+                        "dpopPrivateKeyJwk",
+                        "dpopKeyPair",
+                        "dpop_key_pair",
+                    ] {
+                        if !merged.contains_key(k) {
+                            if let Some(val) = item.get(k).filter(|val| !val.is_null()) {
+                                merged.insert(k.to_string(), val.clone());
+                            }
+                        }
+                    }
+                    Value::Object(merged)
+                })
+        } else {
+            None
+        };
+        let creds = merged_codearts_creds
+            .as_ref()
+            .or_else(|| item.get("credentials").filter(|v| v.is_object()))
             .unwrap_or(item);
         let existing_all = key_providers::list(&self.db).unwrap_or_default();
         let existing_names: Vec<String> = existing_all.iter().map(|p| p.name.clone()).collect();
@@ -1631,9 +1657,27 @@ impl GatewayService {
             .ok_or_else(|| AppError::invalid("Copilot JSON 缺少 token 字段"))?
             .to_string(),
             _ => {
-                // 其余高级/JSON 型渠道优先看已有 `credentials.api_key`（如 AetherHub 自身导出的包），否则保留整份已清洗的 JSON 凭证对象（含 refresh_token / device_id / ws_host 等完整字段）！
-                if let Some(raw_k) = str_field(creds, &["api_key", "apiKey"]) {
-                    raw_k.to_string()
+                // 其余高级/JSON 型渠道优先看已有 `credentials.api_key`（如 AetherHub 自身导出的包），
+                // 但 QuWork 若同时带有 `accessToken`/`refreshToken`/`user` 等字段，必须保留整份 JSON 防止丢失 `user.id` 与 `accessToken`。
+                let preserve_quwork_full_json = spec.format == ApiFormat::Quwork
+                    && creds.as_object().is_some_and(|m| {
+                        m.contains_key("accessToken")
+                            || m.contains_key("access_token")
+                            || m.contains_key("refreshToken")
+                            || m.contains_key("refresh_token")
+                            || m.contains_key("user")
+                            || m.contains_key("userInfo")
+                            || m.contains_key("llmToken")
+                            || m.contains_key("llm_token")
+                    });
+                if !preserve_quwork_full_json {
+                    if let Some(raw_k) = str_field(creds, &["api_key", "apiKey"]) {
+                        raw_k.to_string()
+                    } else {
+                        serde_json::to_string(creds).map_err(|e| {
+                            AppError::internal(format!("序列化 {plat} 凭证失败：{e}"))
+                        })?
+                    }
                 } else {
                     serde_json::to_string(creds)
                         .map_err(|e| AppError::internal(format!("序列化 {plat} 凭证失败：{e}")))?
@@ -1659,6 +1703,21 @@ impl GatewayService {
                 ApiFormat::Trae => crate::provider::trae::TraeCredentials::parse(&api_key)
                     .map(|c| c.default_base_url().to_string())
                     .unwrap_or_else(|_| spec.default_base_url.to_string()),
+                ApiFormat::Kimicode => {
+                    crate::provider::kimicode::KimiCodeCredentials::parse(&api_key)
+                        .base_url
+                        .or_else(|| {
+                            str_field(creds, &["domain"])
+                                .or_else(|| str_field(item, &["domain"]))
+                                .and_then(|d| {
+                                    crate::provider::kimicode::KimiCodeCredentials::parse(
+                                        &serde_json::json!({ "domain": d }).to_string(),
+                                    )
+                                    .base_url
+                                })
+                        })
+                        .unwrap_or_else(|| spec.default_base_url.to_string())
+                }
                 ApiFormat::AmazonQuick => {
                     crate::provider::amazon_quick::AmazonQuickCredentials::parse(
                         &api_key,

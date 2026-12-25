@@ -963,6 +963,85 @@ pub async fn sms_login_verify(
     Ok(creds)
 }
 
+/// 微信首次扫码登录（`bind == 0`）时发送手机绑定短信验证码，返回 `msgid`。
+pub async fn wechat_bind_send_msg(
+    rcode: &str,
+    phone: &str,
+    proxy_url: Option<&str>,
+    base_override: Option<&str>,
+) -> Result<String> {
+    let rcode = rcode.trim();
+    let phone = phone.trim();
+    if rcode.is_empty() || phone.is_empty() {
+        return Err(AppError::invalid("微信绑定 rcode 与手机号均不能为空"));
+    }
+    let client = build_login_http_client(proxy_url, 25)?;
+    let data = post_account_api(
+        &client,
+        "/login/thirdAccount/bind/sendMsg",
+        json!({
+            "rcode": rcode,
+            "ccode": "86",
+            "phone": phone,
+            "expire": LOOMY_SMS_CODE_TTL_SECONDS,
+        }),
+        base_override,
+    )
+    .await?;
+    extract_id_any(&data, &["msgid"])
+        .ok_or_else(|| AppError::upstream("微信绑定短信验证码响应缺少 msgid"))
+}
+
+/// 微信首次扫码登录（`bind == 0`）时校验手机绑定短信验证码，返回完整凭证并尽力触发首次登录积分初始化。
+pub async fn wechat_bind_check_code(
+    rcode: &str,
+    phone: &str,
+    code: &str,
+    msgid: &str,
+    proxy_url: Option<&str>,
+    base_override: Option<&str>,
+) -> Result<LoomyCredentials> {
+    let rcode = rcode.trim();
+    let phone = phone.trim();
+    let code = code.trim();
+    let msgid = msgid.trim();
+    if rcode.is_empty() || phone.is_empty() || code.is_empty() || msgid.is_empty() {
+        return Err(AppError::invalid(
+            "微信绑定 rcode、手机号、验证码与 msgid 均不能为空",
+        ));
+    }
+    let client = build_login_http_client(proxy_url, 25)?;
+    let data = post_account_api(
+        &client,
+        "/login/thirdAccount/bind/checkCode",
+        json!({
+            "rcode": rcode,
+            "ccode": "86",
+            "phone": phone,
+            "mcode": code,
+            "msgid": msgid,
+            "expire": LOOMY_SESSION_TTL_SECONDS,
+        }),
+        base_override,
+    )
+    .await?;
+    let session = extract_str_any(&data, &["session"])
+        .map(|s| super::common::strip_bearer(&s))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::upstream("微信绑定登录响应缺少 session"))?;
+    let userid = extract_id_any(&data, &["userid", "userId", "uid"])
+        .ok_or_else(|| AppError::upstream("微信绑定登录响应缺少 userid"))?;
+    let creds = LoomyCredentials {
+        session,
+        userid: Some(userid),
+        phone: extract_str_any(&data, &["phone"]).or_else(|| Some(phone.to_string())),
+    };
+    if base_override.is_none() {
+        trigger_first_login_points(&client, &creds).await;
+    }
+    Ok(creds)
+}
+
 fn build_wechat_auth_url(state: &str) -> String {
     format!(
         "https://open.weixin.qq.com/connect/qrconnect?appid={}&redirect_uri={}&response_type=code&scope=snsapi_login&state={}#wechat_redirect",
@@ -990,6 +1069,30 @@ fn extract_wechat_uuid(html: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+/// 校验拉取到的微信二维码字节是否为合法图片（长度 >= 200、非 `text/html` 且匹配常见图片魔数），
+/// 返回对应的图片 MIME；若校验失败返回 `None` 以便回退为官方确认链接。
+fn detect_qr_image_mime(content_type: Option<&str>, bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 200 {
+        return None;
+    }
+    if let Some(ct) = content_type {
+        if ct.to_ascii_lowercase().contains("text/html") {
+            return None;
+        }
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"\x89PNG") {
+        Some("image/png")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 /// 发起 Loomy 微信开放平台扫码登录：拉取微信 `qrconnect` 页提取 `uuid` 与二维码 URL。
 pub async fn start_wechat_qr(proxy_url: Option<&str>) -> Result<LoomyWechatQrStart> {
     let state = Uuid::new_v4().to_string();
@@ -1013,7 +1116,12 @@ pub async fn start_wechat_qr(proxy_url: Option<&str>) -> Result<LoomyWechatQrSta
         "https://open.weixin.qq.com/connect/qrcode/{}",
         escape_rfc3986(&uuid)
     );
-    // 直接通过同出口代理拉取微信官方二维码图片并转为 data URI，避免前端把图片 URL 二次编码进 SVG 导致扫码无效。
+    let fallback_qr_url = format!(
+        "https://open.weixin.qq.com/connect/confirm?uuid={}",
+        escape_rfc3986(&uuid)
+    );
+    // 直接通过同出口代理拉取微信官方二维码图片并转为 data URI，避免前端把图片 URL 二次编码进 SVG 导致扫码无效；
+    // 严格校验长度、Content-Type 非 text/html 及图片魔数，防止误把 HTML 错误页编码成损坏的 data:image/jpeg。
     let qr_url = match client
         .get(&qr_img_url)
         .header("User-Agent", WECHAT_UA)
@@ -1022,30 +1130,26 @@ pub async fn start_wechat_qr(proxy_url: Option<&str>) -> Result<LoomyWechatQrSta
         .await
     {
         Ok(img_resp) if img_resp.status().is_success() => {
-            let mime = img_resp
+            let content_type = img_resp
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(';').next())
-                .map(str::trim)
-                .filter(|s| s.starts_with("image/"))
-                .unwrap_or("image/jpeg")
-                .to_string();
+                .map(str::to_string);
             match img_resp.bytes().await {
-                Ok(bytes) if !bytes.is_empty() => format!(
-                    "data:{mime};base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(&bytes)
-                ),
-                _ => format!(
-                    "https://open.weixin.qq.com/connect/confirm?uuid={}",
-                    escape_rfc3986(&uuid)
-                ),
+                Ok(bytes) => {
+                    if let Some(mime) = detect_qr_image_mime(content_type.as_deref(), &bytes) {
+                        format!(
+                            "data:{mime};base64,{}",
+                            base64::engine::general_purpose::STANDARD.encode(&bytes)
+                        )
+                    } else {
+                        fallback_qr_url
+                    }
+                }
+                Err(_) => fallback_qr_url,
             }
         }
-        _ => format!(
-            "https://open.weixin.qq.com/connect/confirm?uuid={}",
-            escape_rfc3986(&uuid)
-        ),
+        _ => fallback_qr_url,
     };
     Ok(LoomyWechatQrStart {
         uuid,
@@ -2357,5 +2461,234 @@ mod tests {
         assert_eq!(parsed.session, "new_s_99");
         assert_eq!(parsed.userid.as_deref(), Some("u2"));
         assert_eq!(parsed.phone.as_deref(), Some("13900000000"));
+    }
+
+    #[test]
+    fn qr_image_magic_bytes_validation_rejects_html_and_short_bodies() {
+        // 合法 JPEG / PNG / GIF / WebP (>= 200 bytes)
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.resize(256, 0x11);
+        assert_eq!(
+            detect_qr_image_mime(Some("image/jpeg"), &jpeg),
+            Some("image/jpeg")
+        );
+        // 即使缺失 Content-Type，魔数有效且长度达标仍可识别
+        assert_eq!(detect_qr_image_mime(None, &jpeg), Some("image/jpeg"));
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(256, 0x22);
+        assert_eq!(
+            detect_qr_image_mime(Some("image/png"), &png),
+            Some("image/png")
+        );
+
+        let mut gif = b"GIF89a".to_vec();
+        gif.resize(256, 0x33);
+        assert_eq!(
+            detect_qr_image_mime(Some("image/gif"), &gif),
+            Some("image/gif")
+        );
+
+        let mut webp = b"RIFF\x00\x01\x00\x00WEBP".to_vec();
+        webp.resize(256, 0x44);
+        assert_eq!(
+            detect_qr_image_mime(Some("image/webp"), &webp),
+            Some("image/webp")
+        );
+
+        // text/html 必须拒绝（即使长度 >= 200 且伪造魔数）
+        assert_eq!(
+            detect_qr_image_mime(Some("text/html; charset=utf-8"), &jpeg),
+            None
+        );
+
+        // HTML 错误页主体无合法魔数，即使 Content-Type 缺失也必须拒绝
+        let mut html_page = b"<!DOCTYPE html><html><body>WeChat error</body></html>".to_vec();
+        html_page.resize(300, b' ');
+        assert_eq!(detect_qr_image_mime(None, &html_page), None);
+        assert_eq!(detect_qr_image_mime(Some("image/jpeg"), &html_page), None);
+
+        // 过短字节 (< 200) 必须拒绝
+        let short_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        assert_eq!(detect_qr_image_mime(Some("image/jpeg"), &short_jpeg), None);
+    }
+
+    #[tokio::test]
+    async fn wechat_bind_send_msg_and_check_code_sign_and_exchange_credentials() {
+        use axum::extract::State;
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Capture {
+            send_payload: Option<Value>,
+            send_auth: Option<String>,
+            send_md5: Option<String>,
+            check_payload: Option<Value>,
+            check_auth: Option<String>,
+            check_md5: Option<String>,
+        }
+
+        let state = Arc::new(Mutex::new(Capture::default()));
+
+        let app =
+            Router::new()
+                .route(
+                    "/login/thirdAccount/bind/sendMsg",
+                    post(
+                        |State(st): State<Arc<Mutex<Capture>>>,
+                         headers: HeaderMap,
+                         body: String| async move {
+                            let parsed: Value = serde_json::from_str(&body).unwrap();
+                            let date = headers.get("Date").unwrap().to_str().unwrap();
+                            let nonce = headers.get("Nonce").unwrap().to_str().unwrap();
+                            let expected_headers = sign_account_headers(
+                                "POST",
+                                "/login/thirdAccount/bind/sendMsg",
+                                &[],
+                                &body,
+                                "application/json",
+                                date,
+                                nonce,
+                            );
+                            let expected_auth = expected_headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+                                .map(|(_, v)| v.clone())
+                                .unwrap();
+                            let got_auth = headers
+                                .get("Authorization")
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .to_string();
+                            assert_eq!(got_auth, expected_auth);
+                            let mut guard = st.lock().unwrap();
+                            guard.send_payload = Some(parsed);
+                            guard.send_auth = Some(got_auth);
+                            guard.send_md5 = headers
+                                .get("Content-MD5")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            Json(json!({
+                                "code": "000000",
+                                "data": { "msgid": "wx_bind_msg_901" }
+                            }))
+                        },
+                    ),
+                )
+                .route(
+                    "/login/thirdAccount/bind/checkCode",
+                    post(
+                        |State(st): State<Arc<Mutex<Capture>>>,
+                         headers: HeaderMap,
+                         body: String| async move {
+                            let parsed: Value = serde_json::from_str(&body).unwrap();
+                            let date = headers.get("Date").unwrap().to_str().unwrap();
+                            let nonce = headers.get("Nonce").unwrap().to_str().unwrap();
+                            let expected_headers = sign_account_headers(
+                                "POST",
+                                "/login/thirdAccount/bind/checkCode",
+                                &[],
+                                &body,
+                                "application/json",
+                                date,
+                                nonce,
+                            );
+                            let expected_auth = expected_headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+                                .map(|(_, v)| v.clone())
+                                .unwrap();
+                            let got_auth = headers
+                                .get("Authorization")
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .to_string();
+                            assert_eq!(got_auth, expected_auth);
+                            let mut guard = st.lock().unwrap();
+                            guard.check_payload = Some(parsed);
+                            guard.check_auth = Some(got_auth);
+                            guard.check_md5 = headers
+                                .get("Content-MD5")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            Json(json!({
+                                "code": "000000",
+                                "data": {
+                                    "session": "wx_bound_sess_77",
+                                    "userid": "wx_bound_uid_77"
+                                }
+                            }))
+                        },
+                    ),
+                )
+                .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let origin = format!("http://{addr}");
+
+        let msgid = wechat_bind_send_msg("rc_xyz_1", "13800138000", None, Some(&origin))
+            .await
+            .expect("wechat_bind_send_msg must succeed");
+        assert_eq!(msgid, "wx_bind_msg_901");
+
+        let creds = wechat_bind_check_code(
+            "rc_xyz_1",
+            "13800138000",
+            "654321",
+            &msgid,
+            None,
+            Some(&origin),
+        )
+        .await
+        .expect("wechat_bind_check_code must succeed");
+        assert_eq!(creds.session, "wx_bound_sess_77");
+        assert_eq!(creds.userid.as_deref(), Some("wx_bound_uid_77"));
+        assert_eq!(creds.phone.as_deref(), Some("13800138000"));
+
+        {
+            let cap = state.lock().unwrap();
+            let sp = cap.send_payload.as_ref().unwrap();
+            assert_eq!(sp["base"]["appid"], ACCOUNT_APP_ID);
+            assert_eq!(sp["param"]["rcode"], "rc_xyz_1");
+            assert_eq!(sp["param"]["ccode"], "86");
+            assert_eq!(sp["param"]["phone"], "13800138000");
+            assert_eq!(sp["param"]["expire"], 300);
+            assert!(cap
+                .send_auth
+                .as_deref()
+                .unwrap()
+                .starts_with(&format!("account {ACCOUNT_ACCESS_KEY_ID}:")));
+            assert!(cap.send_md5.is_some());
+
+            let cp = cap.check_payload.as_ref().unwrap();
+            assert_eq!(cp["param"]["rcode"], "rc_xyz_1");
+            assert_eq!(cp["param"]["ccode"], "86");
+            assert_eq!(cp["param"]["phone"], "13800138000");
+            assert_eq!(cp["param"]["mcode"], "654321");
+            assert_eq!(cp["param"]["msgid"], "wx_bind_msg_901");
+            assert_eq!(cp["param"]["expire"], 1_209_600);
+            assert!(cap.check_md5.is_some());
+        }
+
+        // 空参数校验
+        assert!(wechat_bind_send_msg("", "13800138000", None, Some(&origin))
+            .await
+            .is_err());
+        assert!(
+            wechat_bind_check_code("rc", "13800138000", "", "msg", None, Some(&origin))
+                .await
+                .is_err()
+        );
+
+        server.abort();
     }
 }

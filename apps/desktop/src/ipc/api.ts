@@ -47,6 +47,8 @@ import type {
   KimiCodeDeviceStart,
   LoomySmsSendResult,
   LoomySmsVerifyResult,
+  LoomyWechatBindSendResult,
+  LoomyWechatBindVerifyResult,
   LoomyWechatQrPoll,
   LoomyWechatQrStart,
   NodeEvaluationResult,
@@ -1102,6 +1104,36 @@ export const keyProviders = {
     call<LoomyWechatQrPoll>("loomy_wechat_qr_poll", {
       uuid: opts.uuid,
       lastErrcode: opts.lastErrcode ?? null,
+      accountName: opts.accountName?.trim() || null,
+      proxyNodeId: opts.proxyNodeId?.trim() || null,
+      autoPinMachineId: opts.autoPinMachineId ?? true,
+    }),
+  /** Loomy 原生微信首次登录绑定手机：发送短信验证码。 */
+  loomyWechatBindSend: (opts: {
+    rcode: string;
+    phone: string;
+    proxyNodeId?: string | null;
+  }) =>
+    call<LoomyWechatBindSendResult>("loomy_wechat_bind_send", {
+      rcode: opts.rcode,
+      phone: opts.phone,
+      proxyNodeId: opts.proxyNodeId?.trim() || null,
+    }),
+  /** Loomy 原生微信首次登录绑定手机：校验短信验证码并入池。 */
+  loomyWechatBindVerify: (opts: {
+    rcode: string;
+    phone: string;
+    code: string;
+    msgid: string;
+    accountName?: string | null;
+    proxyNodeId?: string | null;
+    autoPinMachineId?: boolean;
+  }) =>
+    call<LoomyWechatBindVerifyResult>("loomy_wechat_bind_verify", {
+      rcode: opts.rcode,
+      phone: opts.phone,
+      code: opts.code,
+      msgid: opts.msgid,
       accountName: opts.accountName?.trim() || null,
       proxyNodeId: opts.proxyNodeId?.trim() || null,
       autoPinMachineId: opts.autoPinMachineId ?? true,

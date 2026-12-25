@@ -3059,25 +3059,56 @@ async fn execute_loomy_action(
                 return ActionExecutionOutcome::error(format!("Loomy 任务接口返回 HTTP {code}"));
             }
             let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            if is_loomy_auth_code(&val) {
-                return ActionExecutionOutcome::auth_expired(
-                    "Loomy 会话失效（业务码 100002/020002）",
-                );
-            }
-            let tasks = parse_loomy_onboarding_tasks(&val);
+            let tasks = match evaluate_loomy_onboarding_list(&val) {
+                Ok(t) => t,
+                Err(outcome) => return outcome,
+            };
             let complete_url = format!("{api_base}/onboarding/tasks/complete");
             let mut completed = 0usize;
             let mut latest_bal: Option<String> = None;
+            let mut last_err: Option<String> = None;
             for task_key in &tasks {
                 stagger_jittered().await;
-                if let Ok(r) = build_req(reqwest::Method::POST, &complete_url)
+                match build_req(reqwest::Method::POST, &complete_url)
                     .json(&json!({ "key": task_key }))
                     .send()
                     .await
                 {
-                    if r.status().is_success() {
+                    Ok(r) => {
+                        let c_status = r.status().as_u16();
                         let c_text = r.text().await.unwrap_or_default();
+                        if c_status == 401 || c_status == 403 {
+                            return ActionExecutionOutcome::auth_expired(format!(
+                                "Loomy 任务领取鉴权失效（HTTP {c_status}）"
+                            ));
+                        }
+                        if !(200..300).contains(&c_status) {
+                            last_err =
+                                Some(format!("Loomy 任务 {task_key} 领取返回 HTTP {c_status}"));
+                            continue;
+                        }
                         let c_val: Value = serde_json::from_str(&c_text).unwrap_or(Value::Null);
+                        if !c_val.is_object() {
+                            last_err = Some(format!("Loomy 任务 {task_key} 领取返回非 JSON 响应"));
+                            continue;
+                        }
+                        if is_loomy_auth_code(&c_val) {
+                            return ActionExecutionOutcome::auth_expired(
+                                "Loomy 会话失效（业务码 100002/020002）",
+                            );
+                        }
+                        if let Some(biz_code) = loomy_biz_error(&c_val) {
+                            let msg = pick_str_any(&c_val, &["message", "msg"]).unwrap_or_default();
+                            last_err = Some(format!(
+                                "Loomy 任务 {task_key} 返回业务码 {biz_code}{}",
+                                if msg.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(": {msg}")
+                                }
+                            ));
+                            continue;
+                        }
                         let c_data = c_val
                             .get("data")
                             .filter(|d| d.is_object())
@@ -3091,6 +3122,9 @@ async fn execute_loomy_action(
                             completed += 1;
                         }
                     }
+                    Err(e) => {
+                        last_err = Some(format!("Loomy 任务 {task_key} 领取异常：{e}"));
+                    }
                 }
             }
             if completed > 0 {
@@ -3099,6 +3133,8 @@ async fn execute_loomy_action(
                     Some(format!("{completed} 项任务")),
                     latest_bal,
                 )
+            } else if let Some(err) = last_err {
+                ActionExecutionOutcome::error(err)
             } else {
                 ActionExecutionOutcome::already_done("Loomy 日常任务已全部完成", latest_bal)
             }
@@ -3140,18 +3176,23 @@ async fn execute_loomy_action(
 
 pub fn parse_loomy_points_balance(v: &Value) -> Option<String> {
     let data = v.get("data").filter(|d| d.is_object()).unwrap_or(v);
-    let avail = pick_f64_any(
+    let explicit_avail = pick_f64_any(
         data,
         &[
             "availableBalance",
             "available_balance",
-            "balance",
             "totalPoints",
             "total_points",
             "points",
         ],
     );
+    let base_balance = pick_f64_any(data, &["balance"]);
     let daily = pick_f64_any(data, &["dailyBalance", "daily_balance"]);
+    let avail = explicit_avail.or(match (base_balance, daily) {
+        (Some(b), Some(d)) => Some(b + d),
+        (Some(b), None) => Some(b),
+        (None, _) => None,
+    });
     match (avail, daily) {
         (Some(a), Some(d)) if d > 0.0 && (a - d).abs() > 1e-6 => Some(format!(
             "可用 {} 积分（当日 {}）",
@@ -3169,7 +3210,47 @@ fn is_loomy_auth_code(v: &Value) -> bool {
     matches!(code.as_deref(), Some("100002" | "020002"))
 }
 
+fn loomy_biz_error(v: &Value) -> Option<String> {
+    let code = pick_id_any(v, &["code", "errCode", "error_code"])?;
+    let trimmed = code.trim();
+    if trimmed.is_empty() || matches!(trimmed, "0" | "000000" | "200") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn evaluate_loomy_onboarding_list(
+    v: &Value,
+) -> std::result::Result<Vec<String>, ActionExecutionOutcome> {
+    if !v.is_object() {
+        return Err(ActionExecutionOutcome::error(
+            "Loomy 任务接口返回非 JSON 响应",
+        ));
+    }
+    if is_loomy_auth_code(v) {
+        return Err(ActionExecutionOutcome::auth_expired(
+            "Loomy 会话失效（业务码 100002/020002）",
+        ));
+    }
+    if let Some(biz_code) = loomy_biz_error(v) {
+        let msg = pick_str_any(v, &["message", "msg"]).unwrap_or_default();
+        return Err(ActionExecutionOutcome::error(format!(
+            "Loomy 任务接口返回业务码 {biz_code}{}",
+            if msg.is_empty() {
+                String::new()
+            } else {
+                format!(": {msg}")
+            }
+        )));
+    }
+    Ok(parse_loomy_onboarding_tasks(v))
+}
+
 pub fn parse_loomy_first_login(v: &Value) -> ActionExecutionOutcome {
+    if !v.is_object() {
+        return ActionExecutionOutcome::error("Loomy 首登接口返回非 JSON 响应");
+    }
     if is_loomy_auth_code(v) {
         return ActionExecutionOutcome::auth_expired("Loomy 登录会话已失效");
     }
@@ -3233,18 +3314,15 @@ pub fn parse_loomy_first_login(v: &Value) -> ActionExecutionOutcome {
         return ActionExecutionOutcome::already_done(summary, balance);
     }
 
-    let code = pick_i64_any(v, &["code", "errCode"]);
-    if let Some(c) = code {
-        if c != 0 && c != 200 {
-            return ActionExecutionOutcome::error(format!(
-                "Loomy 首登领积分返回业务码 {c}{}",
-                if msg.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {msg}")
-                }
-            ));
-        }
+    if let Some(c) = loomy_biz_error(v) {
+        return ActionExecutionOutcome::error(format!(
+            "Loomy 首登领积分返回业务码 {c}{}",
+            if msg.is_empty() {
+                String::new()
+            } else {
+                format!(": {msg}")
+            }
+        ));
     }
 
     let reward = extract_reward_text(v).or_else(|| {
@@ -3673,7 +3751,11 @@ async fn execute_quwork_action(
                     "QuWork 福利接口返回 HTTP {code}（已平滑忽略）"
                 ));
             }
-            let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                return ActionExecutionOutcome::skipped(
+                    "QuWork 福利接口返回非 JSON 内容（已平滑忽略）",
+                );
+            };
             parse_quwork_monthly_gifts(&val, self_bal)
         }
         "credits_sync" | "quota_sync" => {
@@ -3724,6 +3806,38 @@ pub fn parse_quwork_monthly_gifts(
     v: &Value,
     balance_text: Option<String>,
 ) -> ActionExecutionOutcome {
+    if !v.is_object() && !v.is_array() {
+        return ActionExecutionOutcome::skipped("QuWork 福利接口返回非有效 JSON（已平滑忽略）");
+    }
+    if v.is_object() {
+        if pick_bool_any(v, &["success", "ok"]) == Some(false) {
+            let msg = pick_str_any(v, &["message", "msg", "error"]).unwrap_or_default();
+            return ActionExecutionOutcome::skipped(if msg.is_empty() {
+                "QuWork 福利接口返回失败状态（已平滑忽略）".to_string()
+            } else {
+                format!("QuWork 福利接口返回失败（已平滑忽略）：{msg}")
+            });
+        }
+        if let Some(biz) = pick_id_any(v, &["code", "errCode", "error_code"]) {
+            let t = biz.trim();
+            if !t.is_empty() && !matches!(t, "0" | "000000" | "200") {
+                let msg = pick_str_any(v, &["message", "msg"]).unwrap_or_default();
+                return ActionExecutionOutcome::skipped(format!(
+                    "QuWork 福利接口返回业务码 {t}{}",
+                    if msg.is_empty() {
+                        "（已平滑忽略）".to_string()
+                    } else {
+                        format!("（已平滑忽略）：{msg}")
+                    }
+                ));
+            }
+        }
+        if v.get("error")
+            .is_some_and(|e| !e.is_null() && e.as_bool() != Some(false))
+        {
+            return ActionExecutionOutcome::skipped("QuWork 福利接口返回错误对象（已平滑忽略）");
+        }
+    }
     let data = v.get("data").unwrap_or(v);
     if let Some(arr) = data
         .as_array()
@@ -3754,7 +3868,7 @@ pub fn parse_quwork_monthly_gifts(
             Some(bal),
         );
     }
-    ActionExecutionOutcome::already_done("月度福利状态已核对", None)
+    ActionExecutionOutcome::skipped("QuWork 福利接口未含有效月度福利字段（已平滑忽略）")
 }
 
 // ── 5. Trae 字节 IDE（成长积分签到 / 额度余额同步）────────────────────────────
@@ -3915,7 +4029,12 @@ async fn execute_trae_action(
                 .map_err(|e| e.to_string())?;
             let code = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
-            if code == 401 && attempt == 0 && creds.refresh_token.is_some() {
+            let body_auth_1001 = (200..300).contains(&code)
+                && serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| pick_i64_any(&v, &["code", "errCode"]))
+                    == Some(1001);
+            if (code == 401 || body_auth_1001) && attempt == 0 && creds.refresh_token.is_some() {
                 if let Ok(refreshed) = trae::refresh_token_if_needed(
                     &client,
                     &provider.name,
@@ -3960,17 +4079,10 @@ async fn execute_trae_action(
                 return ActionExecutionOutcome::error(format!("Trae 签到状态返回 HTTP {code}"));
             }
             let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            let parsed = parse_trae_checkin_status(&val);
-            if parsed.disabled {
-                return ActionExecutionOutcome::skipped("Trae 成长积分签到活动未启用");
-            }
-            if !parsed.can_checkin {
-                let summary = match parsed.streak_days {
-                    Some(d) if d > 0 => format!("Trae 今日已签到（连签 {d} 天）"),
-                    _ => "Trae 今日已签到".to_string(),
-                };
-                return ActionExecutionOutcome::already_done(summary, parsed.balance_text);
-            }
+            let parsed = match evaluate_trae_checkin_status(&val) {
+                Ok(p) => p,
+                Err(outcome) => return outcome,
+            };
 
             // 最多尝试 generation 0，遇上游 9074 换 generation 1 重试一次
             for gen in [0u32, 1u32] {
@@ -4069,6 +4181,9 @@ async fn execute_trae_action(
                 return ActionExecutionOutcome::error(format!("Trae 额度接口返回 HTTP {code}"));
             }
             let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if let Some(err_outcome) = check_trae_biz_error(&val, "额度接口") {
+                return err_outcome;
+            }
             match parse_trae_ent_usage(&val) {
                 Some(bal) => ActionExecutionOutcome::done(
                     format!("Trae 额度已同步（{bal}）"),
@@ -4082,9 +4197,67 @@ async fn execute_trae_action(
     }
 }
 
+fn check_trae_biz_error(v: &Value, endpoint_label: &str) -> Option<ActionExecutionOutcome> {
+    if !v.is_object() {
+        return Some(ActionExecutionOutcome::error(format!(
+            "Trae {endpoint_label}返回非 JSON 响应"
+        )));
+    }
+    let biz_code = pick_i64_any(v, &["code", "errCode"])?;
+    if biz_code == 0 {
+        return None;
+    }
+    if biz_code == 1001 || biz_code == 401 {
+        return Some(ActionExecutionOutcome::auth_expired(format!(
+            "Trae 登录态失效（业务码 {biz_code}）"
+        )));
+    }
+    let msg = pick_str_any(v, &["message", "msg"]).unwrap_or_default();
+    Some(ActionExecutionOutcome::error(format!(
+        "Trae {endpoint_label}返回业务码 {biz_code}{}",
+        if msg.is_empty() {
+            String::new()
+        } else {
+            format!(": {msg}")
+        }
+    )))
+}
+
+pub fn evaluate_trae_checkin_status(
+    v: &Value,
+) -> std::result::Result<ParsedTraeCheckinStatus, ActionExecutionOutcome> {
+    if let Some(err_outcome) = check_trae_biz_error(v, "签到状态") {
+        return Err(err_outcome);
+    }
+    let parsed = parse_trae_checkin_status(v);
+    if parsed.disabled {
+        return Err(ActionExecutionOutcome::skipped(
+            "Trae 成长积分签到活动未启用",
+        ));
+    }
+    if parsed.checked_in.is_none() {
+        return Err(ActionExecutionOutcome::skipped(
+            "Trae 签到状态响应缺少有效签到字段",
+        ));
+    }
+    if !parsed.can_checkin {
+        let summary = match parsed.streak_days {
+            Some(d) if d > 0 => format!("Trae 今日已签到（连签 {d} 天）"),
+            _ => "Trae 今日已签到".to_string(),
+        };
+        return Err(ActionExecutionOutcome::already_done(
+            summary,
+            parsed.balance_text,
+        ));
+    }
+    Ok(parsed)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedTraeCheckinStatus {
     pub can_checkin: bool,
+    pub checked_in: Option<bool>,
+    pub biz_code: Option<i64>,
     pub disabled: bool,
     pub streak_days: Option<i64>,
     pub daily_credits: Option<f64>,
@@ -4092,18 +4265,30 @@ pub struct ParsedTraeCheckinStatus {
 }
 
 pub fn parse_trae_checkin_status(v: &Value) -> ParsedTraeCheckinStatus {
-    let data = v
+    let biz_code = pick_i64_any(v, &["code", "errCode"]);
+    let has_nonzero_code = biz_code.is_some_and(|c| c != 0);
+    let data_opt = v
         .get("data")
         .or_else(|| v.get("Result"))
         .filter(|d| d.is_object())
-        .unwrap_or(v);
+        .or_else(|| v.is_object().then_some(v));
+    if has_nonzero_code || data_opt.is_none() {
+        return ParsedTraeCheckinStatus {
+            can_checkin: false,
+            checked_in: None,
+            biz_code,
+            disabled: false,
+            streak_days: None,
+            daily_credits: None,
+            balance_text: None,
+        };
+    }
+    let data = data_opt.expect("data object");
     let disabled = pick_bool_any(data, &["enable", "enabled"]) == Some(false);
-    let can_checkin = pick_bool_any(data, &["can_checkin", "canCheckin", "can_sign_in"])
-        .unwrap_or_else(|| {
-            let checked = pick_bool_any(data, &["checked_in", "checkedIn", "today_checked_in"])
-                .unwrap_or(true);
-            !checked
-        });
+    let explicit_can = pick_bool_any(data, &["can_checkin", "canCheckin", "can_sign_in"]);
+    let explicit_checked = pick_bool_any(data, &["checked_in", "checkedIn", "today_checked_in"]);
+    let checked_in = explicit_checked.or_else(|| explicit_can.map(|c| !c));
+    let can_checkin = explicit_can.unwrap_or_else(|| explicit_checked == Some(false));
     let streak_days = pick_i64_any(
         data,
         &["continuous_days", "streak_days", "streakDays", "streak"],
@@ -4131,6 +4316,8 @@ pub fn parse_trae_checkin_status(v: &Value) -> ParsedTraeCheckinStatus {
 
     ParsedTraeCheckinStatus {
         can_checkin,
+        checked_in,
+        biz_code,
         disabled,
         streak_days,
         daily_credits,
@@ -4928,10 +5115,10 @@ async fn execute_codearts_action(
             let resp = req.send().await.map_err(|e| e.to_string())?;
             let code = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
-            let is_auth = code == 401
-                || code == 403
-                || codearts::classify_codearts_error(&provider.name, code, &text)
-                    .is_some_and(|e| e.kind == crate::error::UpstreamKind::Auth);
+            let is_auth = codearts::classify_codearts_error(&provider.name, code, &text)
+                .map_or(matches!(code, 401 | 403), |e| {
+                    e.kind == crate::error::UpstreamKind::Auth
+                });
             if is_auth && attempt == 0 {
                 if let Some(sec) = secrets {
                     if codearts::CodeArtsCredentials::parse(effective_key).can_refresh() {
@@ -6458,5 +6645,68 @@ mod tests {
         let ca_out = execute_codearts_action(&ca_provider, &ca_key, "daily_checkin", None).await;
         assert_eq!(ca_out.status, "skipped");
         assert!(ca_out.summary.contains("Token"));
+    }
+
+    #[test]
+    fn trae_1001_and_loomy_errors_and_quwork_html_not_false_already_done() {
+        // 1. Trae code=1001 (expired JWT) must NEVER be reported as already_done
+        let trae_1001_payload = json!({ "code": 1001, "message": "token expired" });
+        let trae_parsed = parse_trae_checkin_status(&trae_1001_payload);
+        assert_eq!(trae_parsed.biz_code, Some(1001));
+        assert_eq!(trae_parsed.checked_in, None);
+        assert!(!trae_parsed.can_checkin);
+        let trae_eval = evaluate_trae_checkin_status(&trae_1001_payload).unwrap_err();
+        assert_eq!(trae_eval.status, "auth_expired");
+
+        // Missing checked_in / data object must also NOT default to already_done
+        let trae_empty = json!({ "code": 0 });
+        assert_eq!(parse_trae_checkin_status(&trae_empty).checked_in, None);
+        let trae_empty_eval = evaluate_trae_checkin_status(&trae_empty).unwrap_err();
+        assert_eq!(trae_empty_eval.status, "skipped");
+
+        // 2. Loomy onboarding_tasks business error code & non-numeric error code detection
+        let loomy_err = evaluate_loomy_onboarding_list(&json!({
+            "code": "ERR_TASK_DISABLED",
+            "message": "disabled"
+        }))
+        .unwrap_err();
+        assert_eq!(loomy_err.status, "error");
+        assert!(loomy_err.summary.contains("ERR_TASK_DISABLED"));
+
+        let loomy_ok_000000 = evaluate_loomy_onboarding_list(&json!({
+            "code": "000000",
+            "data": { "tasks": { "t1": false, "t2": true } }
+        }))
+        .unwrap();
+        assert_eq!(loomy_ok_000000, vec!["t1"]);
+
+        let loomy_first_str_err = parse_loomy_first_login(&json!({
+            "code": "BIZ_ERR_99",
+            "msg": "service busy"
+        }));
+        assert_eq!(loomy_first_str_err.status, "error");
+        assert!(loomy_first_str_err.summary.contains("BIZ_ERR_99"));
+
+        // Loomy points balance sums balance + dailyBalance when availableBalance is absent
+        let loomy_sum = parse_loomy_points_balance(&json!({
+            "data": { "balance": 100, "dailyBalance": 25 }
+        }));
+        assert_eq!(loomy_sum.as_deref(), Some("可用 125 积分（当日 25）"));
+
+        // 3. QuWork non-JSON / Value::Null / JSON error envelopes must return skipped, NOT already_done
+        let qw_null = parse_quwork_monthly_gifts(&Value::Null, Some("500 积分".into()));
+        assert_eq!(qw_null.status, "skipped");
+
+        let qw_err_code = parse_quwork_monthly_gifts(
+            &json!({ "code": 500, "message": "internal error" }),
+            Some("500 积分".into()),
+        );
+        assert_eq!(qw_err_code.status, "skipped");
+
+        let qw_success_false = parse_quwork_monthly_gifts(
+            &json!({ "success": false, "message": "unauthorized" }),
+            None,
+        );
+        assert_eq!(qw_success_false.status, "skipped");
     }
 }

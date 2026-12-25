@@ -1272,6 +1272,7 @@ mod tests {
         upgrade: Option<&str>,
     ) -> reqwest::Response {
         let mut req = reqwest::Client::builder()
+            .no_proxy()
             .http1_only()
             .build()
             .unwrap()
@@ -1318,7 +1319,10 @@ mod tests {
             .eq_ignore_ascii_case("upgrade"));
 
         // 只开放 GET。
-        let post = reqwest::Client::new()
+        let post = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .post(url(&b, TUNNEL_UPGRADE_PATH))
             .send()
             .await

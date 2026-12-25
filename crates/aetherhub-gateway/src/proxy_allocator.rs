@@ -145,51 +145,179 @@ fn is_free_plan_name(plan: Option<&str>) -> bool {
         || lower.contains("体验")
 }
 
-fn parse_first_number_with_unit(s: &str) -> Option<f64> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ParsedLedgerCredits {
+    remaining: f64,
+    total: Option<f64>,
+}
+
+/// 判断数字后紧随的片段是否属于时间窗口单位（如 `5h` / `24h` / `7d` / `30min` / `5小时` / `7天` / `1周`）。
+fn match_time_window_unit(rest: &str) -> Option<usize> {
+    for zh in ["小时", "分钟", "秒钟", "天", "周", "日", "秒"] {
+        if rest.starts_with(zh) {
+            return Some(zh.len());
+        }
+    }
+    const ASCII_UNITS: &[&str] = &[
+        "hours", "hour", "hrs", "hr", "h", "days", "day", "d", "minutes", "minute", "mins", "min",
+        "weeks", "week", "wk", "seconds", "second", "secs", "sec",
+    ];
+    let lower = rest.to_ascii_lowercase();
+    for unit in ASCII_UNITS {
+        if lower.starts_with(unit) {
+            let after = rest.as_bytes().get(unit.len()).copied();
+            if after.is_none_or(|b| !b.is_ascii_alphabetic()) {
+                return Some(unit.len());
+            }
+        }
+    }
+    None
+}
+
+enum NumberToken {
+    Value(f64, usize),
+    Skip(usize),
+}
+
+fn parse_number_token_at(s: &str) -> Option<NumberToken> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut has_dot = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() || b == b',' {
+            i += 1;
+        } else if b == b'.' && !has_dot {
+            has_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let cleaned: String = s[..i].chars().filter(|&c| c != ',').collect();
+    let Ok(val) = cleaned.parse::<f64>() else {
+        return Some(NumberToken::Skip(i));
+    };
+    if !val.is_finite() {
+        return Some(NumberToken::Skip(i));
+    }
+    let after = &s[i..];
+    let ws = after.len() - after.trim_start().len();
+    let rest = &after[ws..];
+    // 跳过百分比（如 `80%`）与时间窗口前缀（如 `5h` / `24h` / `7d` / `5小时`）
+    if rest.starts_with('%') {
+        return Some(NumberToken::Skip(i + ws + 1));
+    }
+    if let Some(ulen) = match_time_window_unit(rest) {
+        return Some(NumberToken::Skip(i + ws + ulen));
+    }
+    let (mult, unit_bytes) = if rest.starts_with('万') {
+        (10_000.0, ws + '万'.len_utf8())
+    } else if (rest.starts_with('w') || rest.starts_with('W'))
+        && rest
+            .as_bytes()
+            .get(1)
+            .is_none_or(|b| !b.is_ascii_alphabetic())
+    {
+        (10_000.0, ws + 1)
+    } else if (rest.starts_with('k') || rest.starts_with('K'))
+        && rest
+            .as_bytes()
+            .get(1)
+            .is_none_or(|b| !b.is_ascii_alphabetic())
+    {
+        (1_000.0, ws + 1)
+    } else {
+        (1.0, 0)
+    };
+    Some(NumberToken::Value((val * mult).max(0.0), i + unit_bytes))
+}
+
+fn parse_first_number_and_ratio(s: &str) -> Option<(f64, Option<f64>)> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() {
-            let start = i;
-            let mut has_dot = false;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b.is_ascii_digit() || b == b',' {
-                    i += 1;
-                } else if b == b'.' && !has_dot {
-                    has_dot = true;
-                    i += 1;
-                } else {
-                    break;
+            match parse_number_token_at(&s[i..]) {
+                Some(NumberToken::Value(val, consumed)) => {
+                    let after = s[i + consumed..].trim_start();
+                    let total = after.strip_prefix('/').and_then(|rhs| {
+                        let rhs = rhs.trim_start();
+                        match parse_number_token_at(rhs) {
+                            Some(NumberToken::Value(lim, _)) if lim > 0.0 => Some(lim),
+                            _ => None,
+                        }
+                    });
+                    return Some((val, total));
                 }
+                Some(NumberToken::Skip(consumed)) => {
+                    i += consumed.max(1);
+                    continue;
+                }
+                None => {}
             }
-            let num_slice = &s[start..i];
-            let cleaned: String = num_slice.chars().filter(|&c| c != ',').collect();
-            let Ok(val) = cleaned.parse::<f64>() else {
-                continue;
-            };
-            if !val.is_finite() {
-                continue;
-            }
-            let rest = s[i..].trim_start();
-            // 跳过仅百分比（如 `80%`）而不把它误当作积分绝对值
-            if rest.starts_with('%') {
-                i += 1;
-                continue;
-            }
-            let mult = if rest.starts_with('万') || rest.starts_with('w') || rest.starts_with('W')
-            {
-                10_000.0
-            } else if rest.starts_with('k') || rest.starts_with('K') {
-                1_000.0
-            } else {
-                1.0
-            };
-            return Some((val * mult).max(0.0));
         }
         i += 1;
     }
     None
+}
+
+fn parse_ledger_credits(summary: &str) -> Option<ParsedLedgerCredits> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("无限") || trimmed.contains("不限量") || lower.contains("unlimited") {
+        return Some(ParsedLedgerCredits {
+            remaining: f64::INFINITY,
+            total: None,
+        });
+    }
+
+    for anchor in ["剩余", "可用", "余额", "remaining", "available"] {
+        if let Some(pos) = lower.find(anchor) {
+            let tail = &trimmed[pos + anchor.len()..];
+            if let Some((rem, total)) = parse_first_number_and_ratio(tail) {
+                return Some(ParsedLedgerCredits {
+                    remaining: rem,
+                    total,
+                });
+            }
+        }
+    }
+
+    if trimmed.contains("已耗尽") || trimmed.contains("已用尽") || lower.contains("exhausted")
+    {
+        return Some(ParsedLedgerCredits {
+            remaining: 0.0,
+            total: None,
+        });
+    }
+
+    // 仅含「已用 / used」时：仅当明确给出 `used/lim` 比例才推导剩余 `(lim - used).max(0)`，
+    // 绝不把时间窗口（如 `5h`）或纯已用值/百分比误判为剩余积分。
+    for used_anchor in ["已用", "consumed", "used"] {
+        if let Some(pos) = lower.find(used_anchor) {
+            let tail = &trimmed[pos + used_anchor.len()..];
+            if let Some((used, Some(lim))) = parse_first_number_and_ratio(tail) {
+                return Some(ParsedLedgerCredits {
+                    remaining: (lim - used).max(0.0),
+                    total: Some(lim),
+                });
+            }
+            return None;
+        }
+    }
+
+    let (rem, total) = parse_first_number_and_ratio(trimmed)?;
+    Some(ParsedLedgerCredits {
+        remaining: rem,
+        total,
+    })
 }
 
 /// 从每日账本 `balance_text` 摘要中解析剩余积分/额度数值，供智能代理分配器判定优先级与溢出降级。
@@ -200,42 +328,17 @@ fn parse_first_number_with_unit(s: &str) -> Option<f64> {
 /// - `"无限"` / `"无限额度"` -> `Some(f64::INFINITY)`
 /// - `"1.5万"` -> `Some(15000.0)`
 /// - `"120 / 500"` -> `Some(120.0)`
+/// - `"5h 剩余 45/50"` -> `Some(45.0)`
+/// - `"5h 已用 5/50"` -> `Some(45.0)`（绝不将 `5h` 误解析为 `5`）
 pub fn parse_remaining_credits(summary: &str) -> Option<f64> {
-    let trimmed = summary.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if trimmed.contains("无限") || trimmed.contains("不限量") || lower.contains("unlimited") {
-        return Some(f64::INFINITY);
-    }
-
-    for anchor in ["剩余", "可用", "余额", "remaining", "available"] {
-        if let Some(pos) = lower.find(anchor) {
-            let tail = &trimmed[pos + anchor.len()..];
-            if let Some(val) = parse_first_number_with_unit(tail) {
-                return Some(val);
-            }
-        }
-    }
-
-    if trimmed.contains("已耗尽") || trimmed.contains("已用尽") || lower.contains("exhausted")
-    {
-        return Some(0.0);
-    }
-
-    // 仅含「已用 XX%」而无剩余积分数字时不误判为剩余额度
-    if (trimmed.contains("已用") || lower.contains("used")) && trimmed.contains('%') {
-        return None;
-    }
-
-    parse_first_number_with_unit(trimmed)
+    parse_ledger_credits(summary).map(|c| c.remaining)
 }
 
 /// 将账本解析到的实时剩余积分应用到账号价值层级与优先级分数：
 /// - `0.0`（耗尽/零额度）：降至 `LowQuotaOverflow` 低分，优先把 1:1 独享节点让给有余额账号；
 /// - `INFINITY`（无限额度）：提升至 `HighValue` 高分；
-/// - `> 0.0`（有余量）：按额度对数比例加分并保底 `Standard` 独享资格。
+/// - `> 0.0`（有余量）：若账本带有 `rem/lim` 比例则按真实占比计算剩余百分比（如 `45/50` -> `90%`），
+///   否则按绝对积分对数比例加分并保底 `Standard` 独享资格。
 fn apply_ledger_credits(
     active: bool,
     tier: AccountValueTier,
@@ -269,21 +372,40 @@ fn apply_ledger_credits(
             format!("{reason} · 账本无限额度"),
         );
     }
-    let bonus = ((val.log10().max(0.0) * 60.0).round() as u32).clamp(20, 240);
-    let boosted_tier = if tier == AccountValueTier::LowQuotaOverflow {
-        AccountValueTier::Standard
-    } else if val >= 1000.0 && tier == AccountValueTier::Standard {
-        AccountValueTier::HighValue
-    } else {
-        tier
-    };
+    let ratio_total = balance_text.and_then(|t| parse_ledger_credits(t).and_then(|c| c.total));
+    let (pct, bonus, boosted_tier) =
+        if let Some(lim) = ratio_total.filter(|&l| l > 0.0 && l.is_finite()) {
+            let ratio = (val / lim).clamp(0.0, 1.0);
+            let pct = (ratio * 100.0).round().clamp(1.0, 100.0) as u8;
+            let bonus = ((ratio * 180.0).round() as u32).clamp(20, 200);
+            let boosted_tier = if pct <= 15 {
+                AccountValueTier::LowQuotaOverflow
+            } else if tier == AccountValueTier::LowQuotaOverflow {
+                AccountValueTier::Standard
+            } else {
+                tier
+            };
+            (pct, bonus, boosted_tier)
+        } else {
+            let bonus = ((val.log10().max(0.0) * 60.0).round() as u32).clamp(20, 240);
+            let boosted_tier = if tier == AccountValueTier::LowQuotaOverflow {
+                AccountValueTier::Standard
+            } else if val >= 1000.0 && tier == AccountValueTier::Standard {
+                AccountValueTier::HighValue
+            } else {
+                tier
+            };
+            let pct = ((val / 1000.0).min(1.0) * 100.0).round().clamp(1.0, 100.0) as u8;
+            (pct, bonus, boosted_tier)
+        };
     let base_score = if boosted_tier == AccountValueTier::HighValue {
         score.max(620)
+    } else if boosted_tier == AccountValueTier::LowQuotaOverflow {
+        score.min(180)
     } else {
         score.max(460)
     };
     let new_score = base_score.saturating_add(bonus).min(1000);
-    let pct = ((val / 1000.0).min(1.0) * 100.0).round().clamp(1.0, 100.0) as u8;
     let note = balance_text
         .map(|b| format!("{reason} · 账本余额 {b}"))
         .unwrap_or_else(|| format!("{reason} · 账本剩余 {val:.0} 积分"));
@@ -2019,5 +2141,57 @@ mod tests {
             assert_eq!(zb.allocation_mode, BindingAllocationMode::SharedOverflow);
             assert_eq!(zb.node_id, "n_b");
         }
+    }
+
+    #[test]
+    fn ignores_time_window_prefixes_and_computes_ratio_percentage_for_rem_over_lim() {
+        // 时间窗口前缀（5h / 24h / 7d / 周）绝不误解析为剩余额度
+        assert_eq!(parse_remaining_credits("5h 已用 5/50"), Some(45.0));
+        assert_eq!(parse_remaining_credits("5h 已用 5"), None);
+        assert_eq!(parse_remaining_credits("24h 已用 80%"), None);
+        assert_eq!(parse_remaining_credits("7d 无明细"), None);
+        assert_eq!(parse_remaining_credits("7d 剩余 88/100"), Some(88.0));
+        assert_eq!(parse_remaining_credits("周 剩余 45/50"), Some(45.0));
+
+        // rem/lim 比例：45/50 必须算出 90% 而非 45/1000 = 5%
+        let summary = "5h 剩余 45/50（已用 5）｜周额度 剩余 88/100（已用 12）";
+        let rem = parse_remaining_credits(summary);
+        assert_eq!(rem, Some(45.0));
+        let (tier, score, pct, _) = apply_ledger_credits(
+            true,
+            AccountValueTier::Standard,
+            480,
+            "标准活跃账号".into(),
+            rem,
+            Some(summary),
+        );
+        assert_eq!(tier, AccountValueTier::Standard);
+        assert!(score > 480);
+        assert_eq!(pct, Some(90));
+
+        // 5h 已用 5/50 -> 推导剩余 45/50 = 90%
+        let used_summary = "5h 已用 5/50";
+        let (_, _, used_pct, _) = apply_ledger_credits(
+            true,
+            AccountValueTier::Standard,
+            480,
+            "标准活跃账号".into(),
+            parse_remaining_credits(used_summary),
+            Some(used_summary),
+        );
+        assert_eq!(used_pct, Some(90));
+
+        // 耗尽比例：5h 已用 50/50 -> 0 剩余 -> LowQuotaOverflow 0%
+        let depleted = "5h 已用 50/50";
+        let (dep_tier, _, dep_pct, _) = apply_ledger_credits(
+            true,
+            AccountValueTier::Standard,
+            480,
+            "标准活跃账号".into(),
+            parse_remaining_credits(depleted),
+            Some(depleted),
+        );
+        assert_eq!(dep_tier, AccountValueTier::LowQuotaOverflow);
+        assert_eq!(dep_pct, Some(0));
     }
 }

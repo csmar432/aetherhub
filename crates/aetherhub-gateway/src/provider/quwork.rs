@@ -714,8 +714,62 @@ pub(crate) fn should_resync_local_quwork(
     let loc = local_user_id.map(str::trim).filter(|s| !s.is_empty());
     match (cur, loc) {
         (Some(c), Some(l)) => c.eq_ignore_ascii_case(l),
-        _ => provider_name.starts_with(LOCAL_PROVIDER_NAME),
+        // 库内账号已绑定明确身份（如 SQLite session_json 含 user_id）时，
+        // 拒绝无身份匿名本地凭证（如 .credentials.yaml）回写，避免跨号覆盖 `"QuWork 桌面端-*"` 并抹掉 user_id / access_token。
+        (Some(_), None) => false,
+        (None, Some(_)) | (None, None) => provider_name.starts_with(LOCAL_PROVIDER_NAME),
     }
+}
+
+fn check_keepalive_2xx_response(content_type: &str, body: &str) -> std::result::Result<(), String> {
+    if content_type.to_ascii_lowercase().contains("text/html") {
+        return Err("返回 text/html 页面".into());
+    }
+    let trimmed = body
+        .trim_start()
+        .trim_start_matches('\u{feff}')
+        .trim_start();
+    let head_lower: String = trimmed
+        .chars()
+        .take(32)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if head_lower.starts_with("<!doctype") || head_lower.starts_with("<html") {
+        return Err("返回 HTML 登录或错误页面".into());
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if v.get("success").and_then(Value::as_bool) == Some(false) {
+                return Err("JSON 响应声明 success=false".into());
+            }
+            let has_error_field = v.get("error").is_some_and(|e| match e {
+                Value::Null | Value::Bool(false) => false,
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Object(m) => !m.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                _ => true,
+            });
+            if has_error_field {
+                return Err("JSON 响应包含 error 字段".into());
+            }
+            for key in ["code", "errorCode"] {
+                if let Some(node) = v.get(key) {
+                    let nonzero = match node {
+                        Value::Number(n) => n.as_i64().is_some_and(|c| c != 0),
+                        Value::String(s) => {
+                            let t = s.trim();
+                            !t.is_empty() && t != "0"
+                        }
+                        _ => false,
+                    };
+                    if nonzero {
+                        return Err(format!("JSON 响应业务错误 {key}={node}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// QuWork 保活：优先发送轻量只读 `/models` 心跳校验登录态；
@@ -737,6 +791,8 @@ pub async fn keepalive_quwork(
         return super::PoolKeepaliveOutcome::Skipped("QuWork llmToken 为空".into());
     }
 
+    let current_identity = extract_account_identity(&current_raw);
+
     let url = key_providers::endpoint(&provider.base_url, ApiFormat::Quwork, Endpoint::Models);
     let client = crate::outbound::http_client_for_account(&format!("quwork:{}", provider.id));
     let mut req = client.get(&url).timeout(Duration::from_secs(15));
@@ -748,20 +804,34 @@ pub async fn keepalive_quwork(
         Ok(resp) => {
             let status = resp.status().as_u16();
             if (200..300).contains(&status) {
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let body = resp.text().await.unwrap_or_default();
+                if let Err(reason) = check_keepalive_2xx_response(&content_type, &body) {
+                    return super::PoolKeepaliveOutcome::Skipped(format!(
+                        "QuWork「{}」保活接口返回异常 2xx 响应：{reason}",
+                        provider.name
+                    ));
+                }
                 return super::PoolKeepaliveOutcome::HeartbeatOk;
             }
             if (status == 401 || status == 403)
                 && auto_resync_local
-                && (provider.name.starts_with(LOCAL_PROVIDER_NAME) || current.user_id.is_some())
+                && (provider.name.starts_with(LOCAL_PROVIDER_NAME) || current_identity.is_some())
             {
                 let (_, found) = discover_local_quwork_session();
                 if let Some(sess) = found {
                     let local_secret = sess.to_stored_secret();
+                    let local_identity = extract_account_identity(&local_secret);
                     if should_resync_local_quwork(
                         auto_resync_local,
                         &provider.name,
-                        current.user_id.as_deref(),
-                        sess.creds.user_id.as_deref(),
+                        current_identity.as_deref(),
+                        local_identity.as_deref(),
                     ) && super::common::provider_matches_local_identity(
                         secrets,
                         provider,
@@ -1025,5 +1095,139 @@ mod tests {
             Some("u1"),
             Some("u1")
         ));
+        // P2-11: 库内已有明确身份（SQLite session_json）时，绝不允许匿名 YAML（None 身份）覆盖
+        assert!(!should_resync_local_quwork(
+            true,
+            LOCAL_PROVIDER_NAME,
+            Some("u1"),
+            None
+        ));
+        assert!(!should_resync_local_quwork(
+            true,
+            "QuWork 桌面端-Alice",
+            Some("u1"),
+            None
+        ));
+        let stored_id = extract_account_identity(
+            r#"{"llmToken":"qw_old","accessToken":"acc_1","user":{"id":"u100","nickname":"Alice"}}"#,
+        );
+        let yaml_id = extract_account_identity("qw_yaml_only_key");
+        assert_eq!(stored_id.as_deref(), Some("u100"));
+        assert_eq!(yaml_id, None);
+        assert!(!should_resync_local_quwork(
+            true,
+            "QuWork 桌面端-Alice",
+            stored_id.as_deref(),
+            yaml_id.as_deref()
+        ));
+    }
+
+    #[test]
+    fn keepalive_2xx_rejects_html_and_json_business_errors() {
+        assert!(check_keepalive_2xx_response(
+            "application/json",
+            r#"{"object":"list","data":[{"id":"deepseek-v4-pro"}]}"#
+        )
+        .is_ok());
+        assert!(check_keepalive_2xx_response(
+            "application/json",
+            r#"{"code":0,"success":true,"data":[]}"#
+        )
+        .is_ok());
+        assert!(check_keepalive_2xx_response(
+            "text/html; charset=utf-8",
+            "<div>please login</div>"
+        )
+        .is_err());
+        assert!(check_keepalive_2xx_response(
+            "text/plain",
+            "  <!DOCTYPE html><html><body>Login</body></html>"
+        )
+        .is_err());
+        assert!(check_keepalive_2xx_response(
+            "application/octet-stream",
+            "<html><body>Error</body></html>"
+        )
+        .is_err());
+        assert!(check_keepalive_2xx_response(
+            "application/json",
+            r#"{"code":401,"message":"token expired"}"#
+        )
+        .is_err());
+        assert!(check_keepalive_2xx_response(
+            "application/json",
+            r#"{"error":{"message":"invalid api key"}}"#
+        )
+        .is_err());
+        assert!(check_keepalive_2xx_response(
+            "application/json",
+            r#"{"success":false,"message":"session expired"}"#
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn keepalive_quwork_rejects_html_and_business_error_on_http_200() {
+        use aetherhub_store::key_providers::{AuthField, KeyProviderInput};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Request 1: HTTP 200 HTML login page
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = "<!DOCTYPE html><html><body>Login Required</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            // Request 2: HTTP 200 JSON business error
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"code":40100,"success":false,"message":"invalid token"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db.clone());
+        let saved = key_providers::save(
+            &db,
+            &secrets,
+            KeyProviderInput {
+                id: None,
+                name: "qw-ka-test".into(),
+                website: None,
+                base_url: format!("http://{addr}/v1"),
+                api_format: ApiFormat::Quwork,
+                auth_field: AuthField::AuthToken,
+                models: vec!["deepseek-v4-pro".into()],
+                enabled: Some(true),
+                api_key: Some(r#"{"llmToken":"qw_tok_1","user":{"id":"u1"}}"#.into()),
+            },
+        )
+        .unwrap();
+
+        let r1 = keepalive_quwork(&db, &secrets, &saved, false).await;
+        assert!(
+            matches!(r1, super::super::PoolKeepaliveOutcome::Skipped(_)),
+            "HTTP 200 HTML page must not return HeartbeatOk, got {r1:?}"
+        );
+        let r2 = keepalive_quwork(&db, &secrets, &saved, false).await;
+        assert!(
+            matches!(r2, super::super::PoolKeepaliveOutcome::Skipped(_)),
+            "HTTP 200 JSON business error must not return HeartbeatOk, got {r2:?}"
+        );
+        server.await.unwrap();
     }
 }

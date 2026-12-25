@@ -9,7 +9,7 @@ const updaterPublicKey = String(process.env.TAURI_UPDATER_PUBLIC_KEY || "").trim
 // 默认从 GitHub Releases 的「最新版」取更新清单；fork 或自建分发时用环境变量覆盖。
 const updaterEndpoint = String(
   process.env.TAURI_UPDATER_ENDPOINT ||
-    "https://github.com/csmar432/nexus/releases/latest/download/latest.json",
+    "https://github.com/csmar432/aetherhub/releases/latest/download/latest.json",
 ).trim();
 const windowsCertificateThumbprint = String(
   process.env.WINDOWS_CERTIFICATE_THUMBPRINT || "",

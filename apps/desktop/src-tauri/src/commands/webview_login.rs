@@ -505,8 +505,12 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
     }
     return false;
   }
+  var companionIdentityKeys = {
+    'user':1,'userinfo':1,'user_info':1,'uid':1,'userid':1,'user_id':1,'loginname':1,'account':1
+  };
   function scanStorage(storage) {
     var found = {};
+    var companions = {};
     var hit = false;
     try {
       for (var i = 0; i < storage.length; i++) {
@@ -516,15 +520,22 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
         if (!v) continue;
         var kl = k.toLowerCase();
         var isExact = exactTokenKeys.indexOf(k) !== -1;
-        var isAuthishKey = isExact || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('auth') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('session') !== -1 || kl.indexOf('user') !== -1;
+        var isCompanion = !!companionIdentityKeys[kl];
+        var isAuthishKey = isExact || isCompanion || kl.indexOf('token') !== -1 || kl.indexOf('jwt') !== -1 || kl.indexOf('auth') !== -1 || kl.indexOf('icube') !== -1 || kl.indexOf('llm') !== -1 || kl.indexOf('passport') !== -1 || kl.indexOf('session') !== -1 || kl.indexOf('user') !== -1;
         if (!isAuthishKey) continue;
         var trimmed = v.trim();
+        var matchedAuth = false;
         if (trimmed.startsWith('{') && trimmed.length < 32768) {
           try {
             var obj = JSON.parse(trimmed);
-            if (obj && typeof obj === 'object' && objectHasUsefulAuth(obj, 0)) {
-              found[k] = obj;
-              hit = true;
+            if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+              if (objectHasUsefulAuth(obj, 0)) {
+                found[k] = obj;
+                hit = true;
+                matchedAuth = true;
+              } else if (isCompanion && trimmed.length < 8192 && Object.keys(obj).length > 0) {
+                companions[k] = obj;
+              }
             }
           } catch (_) {}
         } else {
@@ -532,18 +543,39 @@ const LOCALSTORAGE_SENTINEL_SCRIPT: &str = r#"(function(){
           if ((isStrictTokenKey && looksUseful(trimmed)) || isJwt(trimmed)) {
             found[k] = trimmed;
             hit = true;
+            matchedAuth = true;
+          } else if (isCompanion && trimmed.length > 0 && trimmed.length <= 256 && !trivialValues[trimmed.toLowerCase()] && !/[\r\n]/.test(trimmed)) {
+            companions[k] = trimmed;
           }
+        }
+        if (matchedAuth && (k in companions)) {
+          delete companions[k];
         }
       }
     } catch (_) {}
-    return hit ? found : null;
+    return { found: found, companions: companions, hit: hit };
   }
   function tick() {
-    var data = scanStorage(window.localStorage);
-    if (!data) {
-      data = scanStorage(window.sessionStorage);
-    }
-    if (!data) return;
+    var ls = scanStorage(window.localStorage);
+    var ss = scanStorage(window.sessionStorage);
+    if (!ls.hit && !ss.hit) return;
+    var data = {};
+    var mergeInto = function(src, suffix) {
+      if (!src) return;
+      var ks = Object.keys(src);
+      for (var i = 0; i < ks.length; i++) {
+        var k = ks[i];
+        if (!(k in data)) {
+          data[k] = src[k];
+        } else if (suffix && !((k + suffix) in data)) {
+          data[k + suffix] = src[k];
+        }
+      }
+    };
+    mergeInto(ls.found, '');
+    mergeInto(ss.found, '__session');
+    mergeInto(ls.companions, '');
+    mergeInto(ss.companions, '__session');
     try {
       var payload = JSON.stringify({ href: location.href, storage: data });
       if (payload.length > 60000 || payload === lastPayload) return;
@@ -967,22 +999,26 @@ fn extract_catpaw_from_cookie_pairs(pairs: &[(String, String)]) -> Option<String
 }
 
 fn extract_quwork_from_cookie_pairs(pairs: &[(String, String)]) -> Option<String> {
-    let tok = find_cookie_ci(
-        pairs,
-        &[
-            "llm_key",
-            "llmToken",
-            "access_token",
-            "accessToken",
-            "token",
-        ],
-    )?;
-    if tok.len() < 16 {
+    let llm_tok =
+        find_cookie_ci(pairs, &["llmToken", "llm_key", "llm_token"]).filter(|s| s.len() >= 16);
+    let access_tok =
+        find_cookie_ci(pairs, &["access_token", "accessToken"]).filter(|s| s.len() >= 16);
+    let fallback_tok = if llm_tok.is_none() && access_tok.is_none() {
+        find_cookie_ci(pairs, &["token"]).filter(|s| s.len() >= 16)
+    } else {
+        None
+    };
+    if llm_tok.is_none() && access_tok.is_none() && fallback_tok.is_none() {
         return None;
     }
     let uid = find_cookie_ci(pairs, &["userId", "user_id", "uid"]);
     let mut obj = serde_json::Map::new();
-    obj.insert("access_token".into(), Value::String(tok.to_string()));
+    if let Some(llm) = llm_tok {
+        obj.insert("llmToken".into(), Value::String(llm.to_string()));
+    }
+    if let Some(at) = access_tok.or(fallback_tok) {
+        obj.insert("access_token".into(), Value::String(at.to_string()));
+    }
     if let Some(u) = uid {
         obj.insert("userId".into(), Value::String(u.to_string()));
         obj.insert("user".into(), serde_json::json!({ "id": u }));
@@ -1102,24 +1138,22 @@ fn extract_from_cookies_for_platform(
     }
 }
 
-fn find_json_string_recursive(v: &Value, keys: &[&str]) -> Option<String> {
+fn find_json_single_key_recursive(v: &Value, wanted: &str) -> Option<String> {
     match v {
         Value::Object(map) => {
-            for &wanted in keys {
-                if let Some(val) = map.get(wanted) {
-                    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        return Some(s.to_string());
-                    }
-                    if let Some(n) = val.as_i64() {
-                        return Some(n.to_string());
-                    }
-                    if let Some(n) = val.as_u64() {
-                        return Some(n.to_string());
-                    }
+            if let Some(val) = map.get(wanted) {
+                if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(s.to_string());
+                }
+                if let Some(n) = val.as_i64() {
+                    return Some(n.to_string());
+                }
+                if let Some(n) = val.as_u64() {
+                    return Some(n.to_string());
                 }
             }
             for child in map.values() {
-                if let Some(hit) = find_json_string_recursive(child, keys) {
+                if let Some(hit) = find_json_single_key_recursive(child, wanted) {
                     return Some(hit);
                 }
             }
@@ -1127,9 +1161,18 @@ fn find_json_string_recursive(v: &Value, keys: &[&str]) -> Option<String> {
         }
         Value::Array(items) => items
             .iter()
-            .find_map(|item| find_json_string_recursive(item, keys)),
+            .find_map(|item| find_json_single_key_recursive(item, wanted)),
         _ => None,
     }
+}
+
+fn find_json_string_recursive(v: &Value, keys: &[&str]) -> Option<String> {
+    for &wanted in keys {
+        if let Some(hit) = find_json_single_key_recursive(v, wanted) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 fn find_json_user_id_recursive(v: &Value) -> Option<String> {
@@ -1138,7 +1181,7 @@ fn find_json_user_id_recursive(v: &Value) -> Option<String> {
     }
     match v {
         Value::Object(map) => {
-            for user_key in ["user", "userInfo", "account"] {
+            for user_key in ["user", "userInfo", "user_info", "account"] {
                 if let Some(user_obj) = map.get(user_key).filter(|u| u.is_object()) {
                     if let Some(id) =
                         find_json_string_recursive(user_obj, &["id", "userId", "user_id", "uid"])
@@ -1179,7 +1222,8 @@ fn extract_from_sentinel_payload(platform: &str, raw_json: &str) -> Option<Strin
             if tok.len() < 12 {
                 return None;
             }
-            let uid = find_json_string_recursive(storage, &["uid", "userId", "user_id", "misId"]);
+            let uid = find_json_string_recursive(storage, &["uid", "userId", "user_id", "misId"])
+                .or_else(|| find_json_user_id_recursive(storage));
             let login_name =
                 find_json_string_recursive(storage, &["loginName", "login_name", "username"]);
             let cookie = find_json_string_recursive(storage, &["cookie"]);
@@ -1361,6 +1405,19 @@ fn build_liveness_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Str
         .map_err(|e| format!("初始化探活客户端失败：{e}"))
 }
 
+fn is_html_liveness_response(content_type: &str, body: &str) -> bool {
+    if content_type.to_ascii_lowercase().contains("text/html") {
+        return true;
+    }
+    let prefix: String = body
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    prefix.starts_with("<!doctype") || prefix.starts_with("<html")
+}
+
 fn detect_json_nonzero_error_code(body: &str) -> Option<(String, Option<String>)> {
     let trimmed = body.trim();
     if !trimmed.starts_with('{') {
@@ -1368,6 +1425,16 @@ fn detect_json_nonzero_error_code(body: &str) -> Option<(String, Option<String>)
     }
     let v: Value = serde_json::from_str(trimmed).ok()?;
     let obj = v.as_object()?;
+    let extract_msg = || {
+        obj.get("message")
+            .or_else(|| obj.get("msg"))
+            .or_else(|| obj.get("desc"))
+            .or_else(|| obj.get("error"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     for key in ["code", "errcode", "error_code", "err_code", "statusCode"] {
         let Some(val) = obj.get(key) else {
             continue;
@@ -1393,17 +1460,11 @@ fn detect_json_nonzero_error_code(body: &str) -> Option<(String, Option<String>)
                 Value::String(s) => s.trim().to_string(),
                 other => other.to_string(),
             };
-            let msg = obj
-                .get("message")
-                .or_else(|| obj.get("msg"))
-                .or_else(|| obj.get("desc"))
-                .or_else(|| obj.get("error"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            return Some((code_str, msg));
+            return Some((code_str, extract_msg()));
         }
+    }
+    if obj.get("success").and_then(Value::as_bool) == Some(false) {
+        return Some(("success=false".to_string(), extract_msg()));
     }
     None
 }
@@ -1486,15 +1547,15 @@ async fn verify_captured_credential_liveness(
         }
         "raccoon" => {
             let creds = raccoon::RaccoonCredentials::parse(payload);
-            client
+            let mut r = client
                 .get(raccoon::CATALOG_URL)
-                .header(
-                    "Authorization",
-                    format!("Bearer {}", creds.access_token.trim()),
-                )
                 .header("Origin", raccoon::ORIGIN)
                 .header("Referer", format!("{}/", raccoon::ORIGIN))
-                .header("Accept", "application/json")
+                .header("Accept", "application/json");
+            for (k, v) in raccoon::build_headers(&creds) {
+                r = r.header(k, v);
+            }
+            r
         }
         "loomy" => {
             let url = key_providers::endpoint(
@@ -1539,6 +1600,12 @@ async fn verify_captured_credential_liveness(
     match req.send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let body = resp.text().await.unwrap_or_default();
             if status == 401 || status == 403 {
                 return Err(format!(
@@ -1560,6 +1627,11 @@ async fn verify_captured_credential_liveness(
                 ));
             }
             if (200..300).contains(&status) {
+                if is_html_liveness_response(&content_type, &body) {
+                    return Err(format!(
+                        "尚未完成登录校验（{platform} 上游返回 HTML 登录页而非 JSON 响应），等待页面完成登录"
+                    ));
+                }
                 if let Some((code, msg)) = detect_json_nonzero_error_code(&body) {
                     let detail = msg
                         .map(|m| format!("code={code}, {m}"))
@@ -3721,5 +3793,121 @@ mod tests {
         assert!(!is_transient_unauthenticated_error(
             "SQLite UNIQUE constraint failed: key_providers.name"
         ));
+    }
+
+    #[test]
+    fn find_json_string_recursive_respects_key_priority_across_tree() {
+        let storage = serde_json::json!({
+            "analytics": {
+                "token": "analytics_shadow_token_1234567890"
+            },
+            "quwork_state": {
+                "llmToken": "qw_real_llm_token_abcdef1234567890",
+                "accessToken": "qw_real_access_token_abcdef123456"
+            }
+        });
+        assert_eq!(
+            find_json_string_recursive(&storage, &["llmToken", "accessToken", "token"]).as_deref(),
+            Some("qw_real_llm_token_abcdef1234567890")
+        );
+
+        let sentinel = serde_json::json!({ "storage": storage }).to_string();
+        let extracted =
+            extract_from_sentinel_payload("quwork", &sentinel).expect("extract quwork sentinel");
+        let parsed: Value = serde_json::from_str(&extracted).unwrap();
+        assert_eq!(
+            parsed.get("llmToken").and_then(Value::as_str),
+            Some("qw_real_llm_token_abcdef1234567890")
+        );
+        assert_eq!(
+            parsed.get("accessToken").and_then(Value::as_str),
+            Some("qw_real_access_token_abcdef123456")
+        );
+
+        let catpaw_storage = serde_json::json!({
+            "analytics": { "token": "analytics_fake_token_1234567890" },
+            "meituan_passport": { "X-Passport-Token": "mt_real_passport_token_9876543210" },
+            "userInfo": { "id": "mt_uid_5566", "loginName": "catpaw_dev" }
+        });
+        let catpaw_sentinel = serde_json::json!({ "storage": catpaw_storage }).to_string();
+        let catpaw_extracted =
+            extract_from_sentinel_payload("catpaw", &catpaw_sentinel).expect("extract catpaw");
+        let catpaw_parsed: Value = serde_json::from_str(&catpaw_extracted).unwrap();
+        assert_eq!(
+            catpaw_parsed
+                .pointer("/auth/accessToken")
+                .and_then(Value::as_str),
+            Some("mt_real_passport_token_9876543210")
+        );
+        assert_eq!(
+            catpaw_parsed
+                .pointer("/account/uid")
+                .and_then(Value::as_str),
+            Some("mt_uid_5566")
+        );
+    }
+
+    #[test]
+    fn liveness_guard_rejects_success_false_and_html_responses() {
+        let (code, msg) =
+            detect_json_nonzero_error_code(r#"{"success": false, "message": "not authenticated"}"#)
+                .expect("success=false must be detected");
+        assert_eq!(code, "success=false");
+        assert_eq!(msg.as_deref(), Some("not authenticated"));
+
+        assert!(detect_json_nonzero_error_code(r#"{"success": true, "data": []}"#).is_none());
+
+        assert!(is_html_liveness_response("text/html; charset=utf-8", "ok"));
+        assert!(is_html_liveness_response(
+            "application/octet-stream",
+            "  <!DOCTYPE html><html><body>Login</body></html>"
+        ));
+        assert!(is_html_liveness_response(
+            "",
+            "\u{feff}<HTML><head></head></HTML>"
+        ));
+        assert!(!is_html_liveness_response(
+            "application/json",
+            r#"{"object":"list","data":[]}"#
+        ));
+    }
+
+    #[test]
+    fn extract_quwork_from_cookie_pairs_preserves_llm_token_access_token_and_uid() {
+        let pairs = vec![
+            ("llmToken".into(), "qw_llm_cookie_token_1234567890".into()),
+            (
+                "access_token".into(),
+                "qw_access_cookie_token_abcdef12".into(),
+            ),
+            ("user_id".into(), "qw_user_4242".into()),
+        ];
+        let payload = extract_quwork_from_cookie_pairs(&pairs).expect("quwork cookie payload");
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            v.get("llmToken").and_then(Value::as_str),
+            Some("qw_llm_cookie_token_1234567890")
+        );
+        assert_eq!(
+            v.get("access_token").and_then(Value::as_str),
+            Some("qw_access_cookie_token_abcdef12")
+        );
+        assert_eq!(
+            v.get("userId").and_then(Value::as_str),
+            Some("qw_user_4242")
+        );
+
+        let parsed = quwork::QuworkCredentials::parse(&payload);
+        assert_eq!(parsed.llm_key, "qw_llm_cookie_token_1234567890");
+        assert_eq!(
+            parsed.access_token.as_deref(),
+            Some("qw_access_cookie_token_abcdef12")
+        );
+        assert_eq!(parsed.user_id.as_deref(), Some("qw_user_4242"));
+
+        // Verify sentinel script scans both localStorage and sessionStorage and tracks companion keys
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("scanStorage(window.localStorage)"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("scanStorage(window.sessionStorage)"));
+        assert!(LOCALSTORAGE_SENTINEL_SCRIPT.contains("companionIdentityKeys"));
     }
 }

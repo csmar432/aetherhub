@@ -502,6 +502,12 @@ pub async fn complete_oauth_callback(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        const TICKET_POLL_MAX_ATTEMPTS: usize = 15;
+        let poll_delay = if cfg!(test) {
+            Duration::from_millis(5)
+        } else {
+            Duration::from_secs(1)
+        };
         let base_ticket_endpoint = sts_endpoint_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -513,30 +519,55 @@ pub async fn complete_oauth_callback(
             q.append_pair("ticket_id", &start.ticket_id);
             q.append_pair("secret", secret);
         }
-        let resp = client
-            .get(url)
-            .timeout(Duration::from_secs(20))
-            .header("Content-Type", "application/json;charset=UTF-8")
-            .header("plugin-name", LOGIN_PLUGIN_NAME)
-            .header("plugin-version", LOGIN_PLUGIN_VERSION)
-            .send()
-            .await
-            .map_err(|e| AppError::network(format!("CodeArts ticket 凭证换取网络失败：{e}")))?;
-        let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        if !(200..300).contains(&status) {
-            return Err(AppError::upstream(format!(
-                "CodeArts ticket 凭证换取失败（HTTP {status}）"
-            )));
+        let mut last_err: Option<AppError> = None;
+        for attempt in 0..TICKET_POLL_MAX_ATTEMPTS {
+            let resp = client
+                .get(url.clone())
+                .timeout(Duration::from_secs(20))
+                .header("Content-Type", "application/json;charset=UTF-8")
+                .header("plugin-name", LOGIN_PLUGIN_NAME)
+                .header("plugin-version", LOGIN_PLUGIN_VERSION)
+                .send()
+                .await
+                .map_err(|e| AppError::network(format!("CodeArts ticket 凭证换取网络失败：{e}")))?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            if (200..300).contains(&status) {
+                if !text.trim().is_empty() {
+                    let v: Value = serde_json::from_str(&text).map_err(|e| {
+                        AppError::upstream(format!("CodeArts ticket 响应不是合法 JSON：{e}"))
+                    })?;
+                    let data = v.get("result").filter(|n| n.is_object()).unwrap_or(&v);
+                    if let Some(mut creds) = parse_from_value(data)
+                        .or_else(|| parse_from_value(&v))
+                        .filter(CodeArtsCredentials::has_usable_auth)
+                    {
+                        if creds.domain_id.is_none() {
+                            creds.domain_id = creds
+                                .refresh_token
+                                .as_deref()
+                                .and_then(extract_refresh_token_user_profile_identity);
+                        }
+                        return Ok(creds);
+                    }
+                }
+                last_err = Some(AppError::upstream("CodeArts ticket 响应未包含有效凭证"));
+            } else if status == 404 || status == 429 || status >= 500 {
+                last_err = Some(AppError::upstream(format!(
+                    "CodeArts ticket 凭证换取失败（HTTP {status}）"
+                )));
+            } else {
+                return Err(AppError::upstream(format!(
+                    "CodeArts ticket 凭证换取失败（HTTP {status}）"
+                )));
+            }
+            if attempt + 1 < TICKET_POLL_MAX_ATTEMPTS {
+                tokio::time::sleep(poll_delay).await;
+            }
         }
-        let v: Value = serde_json::from_str(&text)
-            .map_err(|e| AppError::upstream(format!("CodeArts ticket 响应不是合法 JSON：{e}")))?;
-        let data = v.get("result").filter(|n| n.is_object()).unwrap_or(&v);
-        let creds = parse_from_value(data)
-            .or_else(|| parse_from_value(&v))
-            .filter(CodeArtsCredentials::has_usable_auth)
-            .ok_or_else(|| AppError::upstream("CodeArts ticket 响应未包含有效凭证"))?;
-        return Ok(creds);
+        return Err(
+            last_err.unwrap_or_else(|| AppError::upstream("CodeArts ticket 响应未包含有效凭证"))
+        );
     }
 
     Err(AppError::invalid(
@@ -827,14 +858,6 @@ impl CodeArtsCredentials {
 
     pub fn can_refresh(&self) -> bool {
         self.has_dpop_refresh_material()
-            || (self
-                .refresh_token
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                && self
-                    .client_id
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty()))
     }
 
     pub fn effective_expires_at(&self) -> Option<i64> {
@@ -935,7 +958,7 @@ pub async fn refresh_if_due(
     let due = force
         || initial
             .effective_expires_at()
-            .is_some_and(|exp| now.saturating_add(margin_secs) >= exp);
+            .is_none_or(|exp| now.saturating_add(margin_secs) >= exp);
     if !due {
         return Ok(None);
     }
@@ -953,11 +976,11 @@ pub async fn refresh_if_due(
     if !creds.can_refresh() {
         return Ok(None);
     }
-    // 锁内重读：若并发进程/请求已完成一次性 RT 轮换，直接采纳新凭证
+    // 锁内重读：若并发进程/请求已完成一次性 RT 轮换（包括 force=true 并发触发 401/APIG.0602），
+    // 直接采纳新凭证，防止二次消耗一次性 refresh_token 导致 STS5.1806！
     if (creds.refresh_token != initial.refresh_token
         || creds.security_token != initial.security_token)
         && creds.has_usable_auth()
-        && !force
         && creds
             .effective_expires_at()
             .is_none_or(|exp| now_unix_secs().saturating_add(margin_secs) < exp)
@@ -968,7 +991,7 @@ pub async fn refresh_if_due(
     if !force
         && creds
             .effective_expires_at()
-            .is_none_or(|exp| now2.saturating_add(margin_secs) < exp)
+            .is_some_and(|exp| now2.saturating_add(margin_secs) < exp)
     {
         return Ok(None);
     }
@@ -1276,6 +1299,12 @@ fn try_resync_local_codearts_with(
     super::persist_provider_secret(secrets, &provider.id, &serialized).is_ok()
 }
 
+fn is_keepalive_auth_failure(provider_name: &str, status: u16, body: &str) -> bool {
+    classify_codearts_error(provider_name, status, body).map_or(matches!(status, 401 | 403), |e| {
+        e.kind == UpstreamKind::Auth
+    })
+}
+
 /// 统一保活入口（兼容 OAuth 刷新与 STS/AK/SK 只读探活 + 安全本机 `HuaweiCloudSession.json` 热同步）：
 /// - 含 `refresh_token` + `client_id`：按 `margin_secs` 触发 `refresh_if_due`；
 /// - 仅含 STS / AK / SK：经账号级代理客户端发轻量只读 `GET /v1/model/builtin`（带 `build_models_headers`），
@@ -1351,9 +1380,7 @@ pub async fn keepalive_codearts(
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
 
-    let auth_failed = matches!(status, 401 | 403)
-        || classify_codearts_error(&provider.name, status, &body)
-            .is_some_and(|e| e.kind == UpstreamKind::Auth);
+    let auth_failed = is_keepalive_auth_failure(&provider.name, status, &body);
 
     if (200..300).contains(&status) && !auth_failed {
         return super::PoolKeepaliveOutcome::HeartbeatOk;
@@ -1607,6 +1634,27 @@ fn effective_model_name(model: &str, body: &[u8]) -> String {
         .unwrap_or_default()
 }
 
+/// 判断 CodeArts 上游错误体是否为「需携带已签名 `maas_type: benefit` 头重试」的福利通道未注册错误
+/// （例如 `002002009` / `"not registered"` / `"maas_type"`）。
+pub fn is_benefit_registration_error(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('{')
+        && serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .is_some_and(|v| v.get("choices").is_some())
+    {
+        return false;
+    }
+    if trimmed.contains("002002009") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("not registered") || lower.contains("maas_type")
+}
+
 /// 为 CodeArts 聊天请求组装 Agent `26.9.902` 业务头并整体纳入 `SDK-HMAC-SHA256` 签名。
 pub fn build_chat_headers(
     url: &str,
@@ -1614,6 +1662,19 @@ pub fn build_chat_headers(
     model: &str,
     extra_headers: &[(String, String)],
     body: &[u8],
+) -> Vec<(String, String)> {
+    build_signed_chat_headers_with_benefit(url, raw_key, model, extra_headers, body, false)
+}
+
+/// 为 CodeArts 聊天请求组装 Agent `26.9.902` 业务头并整体纳入 `SDK-HMAC-SHA256` 签名；
+/// 当 `include_benefit == true` 时将 `maas_type: benefit` 纳入签名头（仅用于 `002002009` 单次兜底重试）。
+pub fn build_signed_chat_headers_with_benefit(
+    url: &str,
+    raw_key: &str,
+    model: &str,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+    include_benefit: bool,
 ) -> Vec<(String, String)> {
     let creds = CodeArtsCredentials::parse(raw_key);
     let mut base = extra_headers.to_vec();
@@ -1665,8 +1726,12 @@ pub fn build_chat_headers(
         upsert_header(&mut base, "x-auth-token", at.clone(), false);
     }
 
-    // 2026-10 起严禁附带已退役的 `maas_type: benefit` 头。
-    base.retain(|(k, _)| !k.eq_ignore_ascii_case(HEADER_MAAS_TYPE));
+    if include_benefit {
+        upsert_header(&mut base, HEADER_MAAS_TYPE, MAAS_BENEFIT.into(), true);
+    } else {
+        // 2026-10 起默认严禁附带已退役的 `maas_type: benefit` 头；仅在 `002002009` 重试时显式开启。
+        base.retain(|(k, _)| !k.eq_ignore_ascii_case(HEADER_MAAS_TYPE));
+    }
 
     if let (Some(ak), Some(sk)) = (creds.access_key.as_deref(), creds.secret_key.as_deref()) {
         base.retain(|(k, _)| {
@@ -2509,12 +2574,33 @@ mod tests {
                 .unwrap()
         );
 
-        let future = r#"{"access_key":"AK1","secret_key":"SK1","refresh_token":"RT1","client_id":"CID1","expires_at":4102444800}"#;
-        let parsed = CodeArtsCredentials::parse(future);
-        assert!(parsed.can_refresh());
-        assert_eq!(parsed.effective_expires_at(), Some(4_102_444_800));
+        // 仅含 refresh_token + client_id（缺 DPoP 私钥或 PKCE code_verifier）不得宣称可刷新
+        let non_dpop = r#"{"access_key":"AK1","secret_key":"SK1","refresh_token":"RT1","client_id":"CID1","expires_at":4102444800}"#;
+        let parsed_non_dpop = CodeArtsCredentials::parse(non_dpop);
+        assert!(!parsed_non_dpop.can_refresh());
         assert!(
-            !keepalive_refresh_if_due("ca-2", future, DEFAULT_BASE_URL, &secrets, 300)
+            !keepalive_refresh_if_due("ca-2", non_dpop, DEFAULT_BASE_URL, &secrets, 300)
+                .await
+                .unwrap()
+        );
+
+        // 完整 DPoP 材料 + 远期 expires_at：can_refresh == true 但未到期不刷新
+        let dpop_jwk = generate_dpop_key_jwk().unwrap();
+        let future_dpop = json!({
+            "access_key": "AK1",
+            "secret_key": "SK1",
+            "refresh_token": "RT1",
+            "client_id": "codearts-agent",
+            "code_verifier": "verifier_123",
+            "dpop_private_key_jwk": dpop_jwk,
+            "expires_at": 4_102_444_800i64,
+        })
+        .to_string();
+        let parsed_dpop = CodeArtsCredentials::parse(&future_dpop);
+        assert!(parsed_dpop.can_refresh());
+        assert_eq!(parsed_dpop.effective_expires_at(), Some(4_102_444_800));
+        assert!(
+            !keepalive_refresh_if_due("ca-3", &future_dpop, DEFAULT_BASE_URL, &secrets, 300)
                 .await
                 .unwrap()
         );
@@ -2841,6 +2927,239 @@ mod tests {
             Some(start.code_verifier.as_str())
         );
         assert!(refreshed.dpop_private_key_jwk.is_some());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn force_refresh_adopts_concurrent_sqlite_rotation_without_double_burning_rt() {
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db);
+        let jwk = generate_dpop_key_jwk().unwrap();
+
+        let stale_initial = json!({
+            "access_key": "AK_OLD",
+            "secret_key": "SK_OLD",
+            "security_token": "STS_OLD",
+            "refresh_token": "RT_OLD",
+            "client_id": OAUTH_CLIENT_ID,
+            "code_verifier": "cv_concurrent",
+            "dpop_private_key_jwk": jwk,
+            "expires_at": 1_500_000_000i64,
+        })
+        .to_string();
+
+        let already_rotated = json!({
+            "access_key": "AK_NEW",
+            "secret_key": "SK_NEW",
+            "security_token": "STS_NEW",
+            "refresh_token": "RT_NEW",
+            "client_id": OAUTH_CLIENT_ID,
+            "code_verifier": "cv_concurrent",
+            "dpop_private_key_jwk": jwk,
+            "expires_at": 4_102_444_800i64,
+        })
+        .to_string();
+        super::super::persist_provider_secret(&secrets, "ca-conc-1", &already_rotated).unwrap();
+
+        // force=true 且传入一个不可达端口：若未采纳 SQLite 并发轮换就会发起网络请求并失败；
+        // 正确行为是直接采纳 SQLite 中已轮换的新凭证，绝不二次消耗一次性 RT！
+        let adopted = refresh_if_due(
+            "ca-conc-1",
+            &stale_initial,
+            "http://127.0.0.1:1",
+            &secrets,
+            300,
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("must adopt concurrent rotated credentials even when force=true");
+        let parsed = CodeArtsCredentials::parse(&adopted);
+        assert_eq!(parsed.refresh_token.as_deref(), Some("RT_NEW"));
+        assert_eq!(parsed.security_token.as_deref(), Some("STS_NEW"));
+    }
+
+    #[tokio::test]
+    async fn missing_expires_at_with_dpop_material_is_due_and_refreshes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("grant_type=refresh_token"));
+            assert!(req.contains("refresh_token=RT_UNKNOWN_EXP"));
+            let body = r#"{"credentials":{"access_key_id":"AK_FRESH","secret_access_key":"SK_FRESH","security_token":"STS_FRESH","expiration":"2099-01-01T00:00:00Z"},"refresh_token":"RT_FRESH"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let secrets = aetherhub_store::SqliteSecrets::new(db);
+        let jwk = generate_dpop_key_jwk().unwrap();
+        let unknown_exp = json!({
+            "access_key": "AK_1",
+            "secret_key": "SK_1",
+            "security_token": "STS_1",
+            "refresh_token": "RT_UNKNOWN_EXP",
+            "client_id": OAUTH_CLIENT_ID,
+            "code_verifier": "cv_unknown_exp",
+            "dpop_private_key_jwk": jwk,
+        })
+        .to_string();
+        super::super::persist_provider_secret(&secrets, "ca-noexp-1", &unknown_exp).unwrap();
+
+        let refreshed = refresh_if_due(
+            "ca-noexp-1",
+            &unknown_exp,
+            &format!("http://{addr}"),
+            &secrets,
+            300,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("missing expires_at with DPoP material must be treated as due");
+        let parsed = CodeArtsCredentials::parse(&refreshed);
+        assert_eq!(parsed.access_key.as_deref(), Some("AK_FRESH"));
+        assert_eq!(parsed.refresh_token.as_deref(), Some("RT_FRESH"));
+        assert!(parsed.expires_at.is_some());
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn keepalive_auth_check_distinguishes_non_auth_401_403_and_benefit_helpers_work() {
+        // P1-2: 81003.401 / 81011.403 不得被误判为鉴权失败
+        assert!(!is_keepalive_auth_failure(
+            "ca-1",
+            401,
+            r#"{"error_code":"InferHub.ModelArts.81003.401","error_msg":"model not allowed"}"#
+        ));
+        assert!(!is_keepalive_auth_failure(
+            "ca-1",
+            403,
+            r#"{"error_code":"InferHub.ModelArts.81011.403","error_msg":"non-coding rejected"}"#
+        ));
+        assert!(is_keepalive_auth_failure(
+            "ca-1",
+            401,
+            r#"{"error_code":"STS5.1804","error_msg":"expired"}"#
+        ));
+        assert!(is_keepalive_auth_failure("ca-1", 401, ""));
+        assert!(is_keepalive_auth_failure("ca-1", 403, "Forbidden"));
+        assert!(!is_keepalive_auth_failure(
+            "ca-1",
+            200,
+            r#"{"builtinModels":[]}"#
+        ));
+
+        // P2-3: is_benefit_registration_error & build_signed_chat_headers_with_benefit
+        assert!(is_benefit_registration_error(
+            r#"{"error_code":"002002009","error_msg":"benefit not active"}"#
+        ));
+        assert!(is_benefit_registration_error(
+            r#"{"error_msg":"Account is NOT REGISTERED for model"}"#
+        ));
+        assert!(is_benefit_registration_error(
+            r#"{"error_msg":"invalid header maas_type"}"#
+        ));
+        assert!(!is_benefit_registration_error(
+            r#"{"error_code":"STS5.1804","error_msg":"expired"}"#
+        ));
+        assert!(!is_benefit_registration_error(
+            r#"{"choices":[{"message":{"content":"002002009 not registered maas_type"}}]}"#
+        ));
+
+        let url = "https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions";
+        let raw_key = r#"{"access_key":"AK1","secret_key":"SK1","security_token":"STS1"}"#;
+        let body = br#"{"model":"glm-5.3","stream":true}"#;
+
+        let without_benefit =
+            build_signed_chat_headers_with_benefit(url, raw_key, "glm-5.3", &[], body, false);
+        assert!(without_benefit
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case(HEADER_MAAS_TYPE)));
+        let auth_without = without_benefit
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(!auth_without.contains("maas_type"));
+
+        let with_benefit =
+            build_signed_chat_headers_with_benefit(url, raw_key, "glm-5.3", &[], body, true);
+        let maas_hdr = with_benefit
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(HEADER_MAAS_TYPE))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(maas_hdr, Some(MAAS_BENEFIT));
+        let auth_with = with_benefit
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(
+            auth_with.contains("maas_type"),
+            "include_benefit=true 必须把 maas_type 纳入 SDK-HMAC-SHA256 SignedHeaders"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_ticket_callback_polls_pending_responses_until_credentials_arrive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = attempts.clone();
+        let server = tokio::spawn(async move {
+            for step in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains("secret=sec_poll_1"));
+                let body = match step {
+                    0 => "",
+                    1 => r#"{"result":{}}"#,
+                    _ => {
+                        r#"{"result":{"access_key_id":"AK_TKT","secret_access_key":"SK_TKT","security_token":"STS_TKT"}}"#
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let start = prepare_oauth_login(18888).unwrap();
+        let ticket_url = format!("http://{addr}/snap-manager/v1/login/ticket");
+        let creds = complete_oauth_callback(
+            &start,
+            "http://127.0.0.1:18888/oauth/callback?secret=sec_poll_1",
+            None,
+            Some(&ticket_url),
+        )
+        .await
+        .unwrap();
+        assert_eq!(creds.access_key.as_deref(), Some("AK_TKT"));
+        assert_eq!(creds.security_token.as_deref(), Some("STS_TKT"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
 
         server.await.unwrap();
     }

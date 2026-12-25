@@ -295,11 +295,24 @@ pub fn endpoint(base_url: &str, format: ApiFormat, kind: Endpoint) -> String {
                 Endpoint::Models => format!("{base}/models"),
             }
         }
-        ApiFormat::Quwork | ApiFormat::Kimicode => {
+        ApiFormat::Quwork => {
             let base = if has_version_segment(root) {
                 root.to_string()
             } else {
                 format!("{root}/v1")
+            };
+            match kind {
+                Endpoint::Chat => format!("{base}/chat/completions"),
+                Endpoint::Models => format!("{base}/models"),
+            }
+        }
+        ApiFormat::Kimicode => {
+            let base = if has_version_segment(root) {
+                root.to_string()
+            } else if root.to_ascii_lowercase().ends_with("/coding") {
+                format!("{root}/v1")
+            } else {
+                format!("{root}/coding/v1")
             };
             match kind {
                 Endpoint::Chat => format!("{base}/chat/completions"),
@@ -1063,6 +1076,35 @@ mod tests {
         assert_eq!(
             endpoint("https://www.doubao.com", Doubao, Endpoint::Models),
             "https://www.doubao.com/alice/slot/action_bar_v3/brief_list"
+        );
+        // KimiCode：默认补 /coding/v1，结尾为 /coding 时补 /v1，已含版本段则原样保留。
+        assert_eq!(
+            endpoint("https://api.kimi.com", Kimicode, Endpoint::Chat),
+            "https://api.kimi.com/coding/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://api.kimi.com", Kimicode, Endpoint::Models),
+            "https://api.kimi.com/coding/v1/models"
+        );
+        assert_eq!(
+            endpoint("https://api.kimi.com/coding", Kimicode, Endpoint::Chat),
+            "https://api.kimi.com/coding/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://api.kimi.com/coding/", Kimicode, Endpoint::Models),
+            "https://api.kimi.com/coding/v1/models"
+        );
+        assert_eq!(
+            endpoint("https://api.kimi.com/coding/v1", Kimicode, Endpoint::Chat),
+            "https://api.kimi.com/coding/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://api.kimi.com/v1", Kimicode, Endpoint::Chat),
+            "https://api.kimi.com/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://api.kimi.com/v2", Kimicode, Endpoint::Models),
+            "https://api.kimi.com/v2/models"
         );
     }
 

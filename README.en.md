@@ -8,21 +8,19 @@
 
 Aggregate **7 major AI subscriptions + 10 built-in coding/credit pools + custom OpenAI / Anthropic / Gemini API channels** behind **1 local endpoint (`http://127.0.0.1:8787/v1`) and 1 gateway key**—with model-priority failover, isolated incognito WebView logins, S/A/B/C/F proxy grading, and live quota & daily check-in ledgers.
 
-[![Release](https://img.shields.io/github/v/release/csmar432/nexus?include_prereleases&sort=semver&style=flat-square)](https://github.com/csmar432/nexus/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/csmar432/nexus/ci.yml?branch=main&style=flat-square)](https://github.com/csmar432/nexus/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/csmar432/aetherhub?include_prereleases&sort=semver&style=flat-square)](https://github.com/csmar432/aetherhub/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/csmar432/aetherhub/ci.yml?branch=main&style=flat-square)](https://github.com/csmar432/aetherhub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-macOS%20universal%20%7C%20Windows%20x64%20%7C%20Linux%20(aetherhubd)-lightgrey?style=flat-square)
 [![LLMs.txt](https://img.shields.io/badge/GEO-llms.txt-10b981?style=flat-square)](./llms.txt)
 
-[**📥 Download Latest AetherHub v0.12.0 (macOS / Windows)**](https://github.com/csmar432/nexus/releases/latest) · [中文](./README.md) · **English** · [Changelog](./CHANGELOG.md)
+[**📥 Download Latest AetherHub v0.12.1 (macOS / Windows)**](https://github.com/csmar432/aetherhub/releases/latest) · [中文](./README.md) · **English** · [Changelog](./CHANGELOG.md)
 
 </div>
 
-> **Repository URL Note**: Release downloads and in-app updater endpoints currently point to [`csmar432/nexus`](https://github.com/csmar432/nexus/releases/latest). When renamed to `csmar432/aetherhub`, GitHub preserves automatic transparent redirects so existing installs and updates continue working seamlessly.
-
 ---
 
-## Key Features (v0.12.0)
+## Key Features (v0.12.1)
 
 ### 1. Unified Single-Key Multi-Vendor Gateway & Model Priority Failover
 - **One Localhost Port, Full Protocol Translation**: Point any client to `http://127.0.0.1:8787/v1` with a single gateway key. Serves **OpenAI Chat Completions** (`/v1/chat/completions`), **OpenAI Responses** (`/v1/responses`), **Anthropic Messages** (`/v1/messages`, `count_tokens`), and **OpenAI Images** (`/v1/images/generations`), while `/v1/models` aggregates every active channel.
@@ -75,7 +73,7 @@ Aggregate **7 major AI subscriptions + 10 built-in coding/credit pools + custom 
 ## Quick Installation
 
 ### macOS (Apple Silicon & Intel Universal)
-1. Download `AetherHub_0.12.0_macOS_universal.dmg` from [GitHub Releases](https://github.com/csmar432/nexus/releases/latest).
+1. Download `AetherHub_0.12.1_macOS_universal.dmg` from [GitHub Releases](https://github.com/csmar432/aetherhub/releases/latest).
 2. Open the DMG and drag **`AetherHub.app`** into `/Applications`.
 3. Community builds use ad-hoc signing without paid Apple Developer ID notarization. If macOS Gatekeeper reports `"AetherHub" is damaged and can't be opened`, run:
    ```bash
@@ -84,7 +82,7 @@ Aggregate **7 major AI subscriptions + 10 built-in coding/credit pools + custom 
    Or use the helper script: `bash scripts/macos-fix-quarantine.sh`.
 
 ### Windows (64-bit)
-1. Download `AetherHub_0.12.0_Windows_x64-setup.exe` from [GitHub Releases](https://github.com/csmar432/nexus/releases/latest).
+1. Download `AetherHub_0.12.1_Windows_x64-setup.exe` from [GitHub Releases](https://github.com/csmar432/aetherhub/releases/latest).
 2. Run the installer (if SmartScreen warns about an unrecognized app, click **More info → Run anyway**).
 
 ### Headless Server `aetherhubd` (Linux / Docker / NAS)
@@ -111,7 +109,7 @@ aetherhubd service install    # Install systemd / launchd daemon
 
 ### Build & Verification Commands
 ```bash
-git clone https://github.com/csmar432/nexus.git aetherhub
+git clone https://github.com/csmar432/aetherhub.git aetherhub
 cd aetherhub
 
 # Desktop app hot-reload dev mode

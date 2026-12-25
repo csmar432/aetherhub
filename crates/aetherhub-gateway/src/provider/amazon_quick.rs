@@ -212,8 +212,7 @@ impl AmazonQuickCredentials {
                 .or_else(|| fallback_base_url.and_then(extract_host_port))
                 .or_else(|| extract_host_port(DEFAULT_BASE_URL));
             let actor_arn = pick_str(&["actor_arn", "actorArn"]);
-            let outpost_id = pick_str(&["outpost_id", "outpostId"])
-                .or_else(|| Some(deterministic_uuid_v4(trimmed)));
+            let outpost_id = pick_str(&["outpost_id", "outpostId"]);
             let email = pick_str(&["email", "userEmail", "user_email"]);
             let expires_at = crate::bundle_guard::extract_jwt_exp_unix(&access_token)
                 .or_else(|| extract_expires_at(root))
@@ -240,7 +239,7 @@ impl AmazonQuickCredentials {
         let ws_host = fallback_base_url
             .and_then(extract_host_port)
             .or_else(|| extract_host_port(DEFAULT_BASE_URL));
-        let outpost_id = Some(deterministic_uuid_v4(&token));
+        let outpost_id = None;
         let expires_at = crate::bundle_guard::extract_jwt_exp_unix(&token);
         Ok(Self {
             access_token: token,
@@ -354,6 +353,74 @@ pub fn deterministic_uuid_v4(seed: &str) -> String {
 
 // ---------- 模型与思考强度路由 ----------
 
+/// 严格匹配已知 Amazon Quick 模型名，返回 `(agent_mode, default_thinking_effort)`；
+/// 仅接受 `quick-*`、`amazon-quick/*`（含 `amazon_quick/*` / `quick/*`）、`fast` / `balanced` /
+/// `smart` / `advanced`（以及带前缀的 `auto`），绝不劫持裸 `gpt-5`、`deepseek-chat`、
+/// `gemini-2.5-pro`、裸 `claude-*` 或裸 `auto`。
+pub fn match_known_model_route(model: &str) -> Option<(&'static str, &'static str)> {
+    let mut m = model.trim().to_ascii_lowercase();
+    if let Some(rest) = m.strip_prefix("provider/") {
+        m = rest.to_string();
+    }
+    let mut quick_prefixed = false;
+    for prefix in ["amazon-quick/", "amazon_quick/", "quick/"] {
+        if let Some(rest) = m.strip_prefix(prefix) {
+            m = rest.to_string();
+            quick_prefixed = true;
+            break;
+        }
+    }
+    if let Some(stripped) = m.strip_suffix("[1m]") {
+        m = stripped.trim_end().to_string();
+    }
+    if m.is_empty() {
+        return None;
+    }
+
+    match m.as_str() {
+        "quick-fast" | "fast" => return Some(("fast", "off")),
+        "quick-balanced-think" | "quick-balanced-thinking" | "balanced-think" => {
+            return Some(("balanced", "medium"))
+        }
+        "quick-balanced" | "balanced" | "quick-auto" => return Some(("balanced", "off")),
+        "quick-smart-think" | "quick-smart-thinking" | "smart-think" => {
+            return Some(("smart", "high"))
+        }
+        "quick-smart" | "smart" | "quick-opus55" => return Some(("smart", "off")),
+        "quick-advanced" | "advanced" => return Some(("advanced", "high")),
+        _ => {}
+    }
+
+    if quick_prefixed || m.starts_with("quick-") {
+        if m == "auto" {
+            return Some(("balanced", "off"));
+        }
+        if m.contains("fast") || m.contains("haiku") {
+            return Some(("fast", "off"));
+        }
+        if m.contains("balanced") && m.contains("think") {
+            return Some(("balanced", "medium"));
+        }
+        if m.contains("balanced") || m.contains("sonnet") {
+            return Some(("balanced", "off"));
+        }
+        if m.contains("smart") && m.contains("think") {
+            return Some(("smart", "high"));
+        }
+        if m.contains("smart") || m.contains("opus") {
+            return Some(("smart", "off"));
+        }
+        if m.contains("advanced") {
+            return Some(("advanced", "high"));
+        }
+        if quick_prefixed {
+            return Some(("balanced", "off"));
+        }
+    }
+
+    None
+}
+
 /// 将客户端请求的模型名与可选 `reasoning_effort` 映射为 Amazon Quick 的 `(agent_mode, thinking_effort)`。
 ///
 /// 不变量：
@@ -363,32 +430,8 @@ pub fn resolve_model_route(
     model: &str,
     reasoning_effort: Option<&str>,
 ) -> (&'static str, &'static str) {
-    let mut m = model.trim().to_ascii_lowercase();
-    for prefix in ["amazon-quick/", "amazon_quick/", "quick/", "provider/"] {
-        if let Some(rest) = m.strip_prefix(prefix) {
-            m = rest.to_string();
-        }
-    }
-    if let Some(stripped) = m.strip_suffix("[1m]") {
-        m = stripped.trim_end().to_string();
-    }
-
     let (agent_mode, default_effort) =
-        if m == "quick-fast" || m == "fast" || m.contains("haiku") || m.ends_with("-fast") {
-            ("fast", "off")
-        } else if m == "quick-balanced-think" || (m.contains("balanced") && m.contains("think")) {
-            ("balanced", "medium")
-        } else if m == "quick-balanced" || m == "balanced" || m.contains("sonnet") {
-            ("balanced", "off")
-        } else if m == "quick-smart-think" || (m.contains("smart") && m.contains("think")) {
-            ("smart", "high")
-        } else if m == "quick-smart" || m == "smart" || m == "quick-opus55" || m.contains("opus") {
-            ("smart", "off")
-        } else if m == "quick-advanced" || m == "advanced" {
-            ("advanced", "high")
-        } else {
-            ("balanced", "off")
-        };
+        match_known_model_route(model).unwrap_or(("balanced", "off"));
 
     let override_eff =
         reasoning_effort.and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
@@ -756,11 +799,13 @@ pub async fn resolve_token(
         secrets,
         TOKEN_REFRESH_MARGIN_SECS,
         false,
+        None,
     )
     .await?;
     Ok(tok)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_token_inner(
     http: &reqwest::Client,
     scope_key: &str,
@@ -769,6 +814,7 @@ async fn resolve_token_inner(
     secrets: Option<&dyn SecretStore>,
     margin_secs: i64,
     force_refresh: bool,
+    failed_access_token: Option<&str>,
 ) -> std::result::Result<(String, bool), UpstreamError> {
     let cache_key = if !scope_key.trim().is_empty() {
         scope_key.trim().to_string()
@@ -814,10 +860,12 @@ async fn resolve_token_inner(
     let cached_rt = {
         let guard = token_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.get(&cache_key) {
-            if !force_refresh
-                && !cached.access_token.is_empty()
+            let fresh_for_caller = !cached.access_token.is_empty()
                 && now_after_lock.saturating_add(margin_secs) < cached.expires_at
-            {
+                && (!force_refresh
+                    || failed_access_token
+                        .is_some_and(|failed| cached.access_token.as_str() != failed));
+            if fresh_for_caller {
                 return Ok((cached.access_token.clone(), false));
             }
             cached.refresh_token.clone()
@@ -836,12 +884,19 @@ async fn resolve_token_inner(
             if let Ok(latest) =
                 AmazonQuickCredentials::parse(latest_sec.expose(), creds.ws_host.as_deref())
             {
-                if !force_refresh
-                    && !latest.access_token.trim().is_empty()
+                let latest_not_empty = !latest.access_token.trim().is_empty();
+                let latest_fresh = latest_not_empty
                     && latest
                         .expires_at
-                        .is_some_and(|exp| now_after_lock.saturating_add(margin_secs) < exp)
-                {
+                        .is_some_and(|exp| now_after_lock.saturating_add(margin_secs) < exp);
+                let latest_replaces_failed = force_refresh
+                    && latest_not_empty
+                    && failed_access_token
+                        .is_some_and(|failed| latest.access_token.as_str() != failed)
+                    && latest
+                        .expires_at
+                        .is_none_or(|exp| now_after_lock.saturating_add(margin_secs) < exp);
+                if (!force_refresh && latest_fresh) || latest_replaces_failed {
                     if let Some(exp) = latest.expires_at {
                         let mut guard = token_cache().lock().unwrap_or_else(|e| e.into_inner());
                         guard.insert(
@@ -867,11 +922,33 @@ async fn resolve_token_inner(
     };
 
     let Some(refresh_token) = active_refresh_token.filter(|s| !s.trim().is_empty()) else {
+        if force_refresh
+            && failed_access_token
+                .is_some_and(|failed| active_creds.access_token.as_str() == failed)
+        {
+            evict_cached_token(&cache_key);
+            return Err(UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                "Amazon Quick 令牌已失效且缺少 refresh_token，无法自动刷新",
+            ));
+        }
         return Ok((active_creds.access_token.clone(), false));
     };
     let client_id = active_creds.client_id.as_deref().unwrap_or("");
     let client_secret = active_creds.client_secret.as_deref().unwrap_or("");
     if client_id.trim().is_empty() || client_secret.trim().is_empty() {
+        if force_refresh
+            && failed_access_token
+                .is_some_and(|failed| active_creds.access_token.as_str() == failed)
+        {
+            evict_cached_token(&cache_key);
+            return Err(UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                "Amazon Quick 令牌已失效且缺少 OIDC client_id/client_secret，无法自动刷新",
+            ));
+        }
         return Ok((active_creds.access_token.clone(), false));
     }
     let region = if active_creds.idc_region.trim().is_empty() {
@@ -1018,6 +1095,7 @@ pub async fn keepalive_refresh_if_due(
         Some(secrets),
         margin_secs,
         false,
+        None,
     )
     .await
     .map_err(|e| AppError::upstream(e.message))?;
@@ -1085,15 +1163,6 @@ pub fn extract_account_identity(secret_payload: &str) -> Option<String> {
         }
         if let Some(claim) = jwt_claim_identity(&creds.access_token) {
             return Some(claim);
-        }
-        if let Some(host) = creds
-            .ws_host
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let hash = sha256_hex(format!("{}:{host}", creds.idc_region.trim()).as_bytes());
-            return Some(format!("tenant:{}", &hash[..12]));
         }
     }
     jwt_claim_identity(trimmed)
@@ -1589,6 +1658,48 @@ async fn connect_tcp_for_scope(
     }
 }
 
+fn percent_decode_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn parse_proxy_authority(authority: &str) -> (Option<(String, String)>, &str) {
+    match authority.rsplit_once('@') {
+        Some((u, hp)) => {
+            let (user, pass) = u.split_once(':').unwrap_or((u, ""));
+            (
+                Some((
+                    percent_decode_component(user),
+                    percent_decode_component(pass),
+                )),
+                hp,
+            )
+        }
+        None => (None, authority),
+    }
+}
+
 async fn connect_via_proxy(
     proxy_raw: &str,
     target_host: &str,
@@ -1615,13 +1726,7 @@ async fn connect_via_proxy(
     };
 
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let (auth, hostport) = match authority.rsplit_once('@') {
-        Some((u, hp)) => {
-            let (user, pass) = u.split_once(':').unwrap_or((u, ""));
-            (Some((user.to_string(), pass.to_string())), hp)
-        }
-        None => (None, authority),
-    };
+    let (auth, hostport) = parse_proxy_authority(authority);
     let (p_host, p_port) = split_host_port(hostport, 0)?;
     if p_port == 0 {
         return Err("代理缺少端口".into());
@@ -2563,7 +2668,6 @@ pub async fn execute(
                             || err.status == 403) =>
                 {
                     retried_auth = true;
-                    evict_cached_token(&scope);
                     let (refreshed, _) = resolve_token_inner(
                         &http,
                         &scope,
@@ -2572,6 +2676,7 @@ pub async fn execute(
                         target.secrets.as_deref(),
                         TOKEN_REFRESH_MARGIN_SECS,
                         true,
+                        Some(access_token.as_str()),
                     )
                     .await?;
                     access_token = refreshed;
@@ -2600,7 +2705,6 @@ pub async fn execute(
                         || err.status == 403) =>
             {
                 retried_auth = true;
-                evict_cached_token(&scope);
                 let (refreshed, _) = resolve_token_inner(
                     &http,
                     &scope,
@@ -2609,6 +2713,7 @@ pub async fn execute(
                     target.secrets.as_deref(),
                     TOKEN_REFRESH_MARGIN_SECS,
                     true,
+                    Some(access_token.as_str()),
                 )
                 .await?;
                 access_token = refreshed;
@@ -3111,28 +3216,29 @@ async fn harvest_local_outpost_credentials() -> Result<AmazonQuickCredentials> {
     rand::rng().fill_bytes(&mut tok_bytes);
     let instance_token = hex_lower(&tok_bytes);
 
-    let mut child = tokio::process::Command::new(&binary)
-        .args([
-            "--outpost-only",
-            "--manifest",
-            "desktop",
-            "--port",
-            &port.to_string(),
-        ])
-        .env("QUICKWORK_BUILD_STAGE", "prod")
-        .env("QUICKWORK_CLOUD_MODE", "1")
-        .env("QUICKWORK_OUTPOST_PORT", port.to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            AppError::internal(format!(
-                "启动 quickwork-agent ({}) 失败：{e}",
-                binary.display()
-            ))
-        })?;
+    let mut cmd = tokio::process::Command::new(&binary);
+    cmd.args([
+        "--outpost-only",
+        "--manifest",
+        "desktop",
+        "--port",
+        &port.to_string(),
+    ])
+    .env("QUICKWORK_BUILD_STAGE", "prod")
+    .env("QUICKWORK_CLOUD_MODE", "1")
+    .env("QUICKWORK_OUTPOST_PORT", port.to_string())
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x0800_0000);
+    let mut child = cmd.spawn().map_err(|e| {
+        AppError::internal(format!(
+            "启动 quickwork-agent ({}) 失败：{e}",
+            binary.display()
+        ))
+    })?;
 
     // 写入 instanceToken 并保持 stdin 开启（部分版本检测到 stdin EOF 会提前退出）
     let mut child_stdin = child
@@ -3403,9 +3509,57 @@ mod tests {
 
     #[test]
     fn resolves_model_routes_and_effort_invariants() {
+        assert_eq!(match_known_model_route("quick-fast"), Some(("fast", "off")));
+        assert_eq!(
+            match_known_model_route("amazon-quick/claude-haiku-4-5"),
+            Some(("fast", "off"))
+        );
+        assert_eq!(
+            match_known_model_route("amazon-quick/auto"),
+            Some(("balanced", "off"))
+        );
+        assert_eq!(
+            match_known_model_route("quick/auto"),
+            Some(("balanced", "off"))
+        );
+        assert_eq!(match_known_model_route("fast"), Some(("fast", "off")));
+        assert_eq!(
+            match_known_model_route("balanced"),
+            Some(("balanced", "off"))
+        );
+        assert_eq!(match_known_model_route("smart"), Some(("smart", "off")));
+        assert_eq!(
+            match_known_model_route("advanced"),
+            Some(("advanced", "high"))
+        );
+        // 严格防劫持：非 Quick 裸模型一律返回 None
+        for foreign in [
+            "gpt-5",
+            "deepseek-chat",
+            "gemini-2.5-pro",
+            "claude-haiku-4-5",
+            "claude-sonnet-4-5",
+            "claude-opus-4-6",
+            "sonnet",
+            "auto",
+            "grok-4-fast",
+            "provider/gpt-5",
+            "provider/auto",
+        ] {
+            assert_eq!(
+                match_known_model_route(foreign),
+                None,
+                "foreign model must not match Amazon Quick: {foreign}"
+            );
+        }
+
         assert_eq!(resolve_model_route("quick-fast", None), ("fast", "off"));
         assert_eq!(
-            resolve_model_route("claude-haiku-4-5", Some("high")),
+            resolve_model_route("quick-fast", Some("high")),
+            ("fast", "off")
+        );
+        assert_eq!(
+            resolve_model_route("amazon-quick/claude-haiku-4-5", Some("high")),
             ("fast", "off")
         );
         assert_eq!(
@@ -3417,7 +3571,7 @@ mod tests {
             ("balanced", "medium")
         );
         assert_eq!(
-            resolve_model_route("sonnet", Some("low")),
+            resolve_model_route("balanced", Some("low")),
             ("balanced", "low")
         );
         assert_eq!(resolve_model_route("quick-smart", None), ("smart", "off"));
@@ -3485,8 +3639,12 @@ mod tests {
         .unwrap();
         assert_eq!(r1.access_token, "raw_jwt_token_xyz");
         assert_eq!(r1.ws_host.as_deref(), Some("cell002.example.aws.dev"));
-        assert_eq!(r1.outpost_id, r2.outpost_id);
-        let parsed_uuid = Uuid::parse_str(r1.outpost_id.as_deref().unwrap()).unwrap();
+        assert!(
+            r1.outpost_id.is_none() && r2.outpost_id.is_none(),
+            "未显式提供 outpost_id 时必须保持 None，确保 resolve_outpost_id 可达 pinned_uuid_for_scope"
+        );
+        assert_eq!(r1.effective_outpost_id(), r2.effective_outpost_id());
+        let parsed_uuid = Uuid::parse_str(&r1.effective_outpost_id()).unwrap();
         assert_eq!(parsed_uuid.get_version_num(), 4);
 
         // 缺少 expires_at 时自动回退解析 access_token 中的 JWT exp；同时 JWT exp 必须优先于陈旧 JSON expires_at
@@ -3550,11 +3708,30 @@ mod tests {
             Some(&secrets),
             300,
             false,
+            None,
         )
         .await
         .unwrap();
         assert_eq!(tok, fresh_jwt);
         assert!(!refreshed);
+
+        // 401 强制刷新竞态：若并发协程已把新令牌写入 SQLite 且与 failed_access_token 不同，
+        // 必须直接采用 SQLite 新令牌而不烧毁单次 OIDC refresh_token
+        evict_cached_token("amazon-quick:aq-reread-test");
+        let (adopted, refreshed_forced) = resolve_token_inner(
+            &http,
+            "amazon-quick:aq-reread-test",
+            &stale_creds,
+            Some(pid),
+            Some(&secrets),
+            300,
+            true,
+            Some("stale_tok"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(adopted, fresh_jwt);
+        assert!(!refreshed_forced);
     }
 
     #[test]
@@ -3852,10 +4029,45 @@ mod tests {
             Some(&secrets),
             TOKEN_REFRESH_MARGIN_SECS,
             false,
+            None,
         )
         .await
         .unwrap();
         assert_eq!(tok, "aq_fresh_from_outpost_resync");
         assert!(!refreshed);
+    }
+
+    #[test]
+    fn extract_account_identity_does_not_collide_on_shared_ws_host_and_proxy_auth_decodes_rfc3986()
+    {
+        // 1. 两个没有 email / actor_arn / JWT sub 的账号共用默认 ws_host 时必须返回 None，避免错误合并
+        assert_eq!(
+            extract_account_identity(r#"{"access_token":"opaque_tok_a"}"#),
+            None
+        );
+        assert_eq!(
+            extract_account_identity(r#"{"access_token":"opaque_tok_b"}"#),
+            None
+        );
+        assert_eq!(
+            extract_account_identity(r#"{"access_token":"opaque_tok_a","email":"a@example.com"}"#),
+            Some("a@example.com".to_string())
+        );
+
+        // 2. JSON 省略 outpost_id 时 parse() 保持 None（确保 pinned_uuid_for_scope 可达）
+        let no_oid = AmazonQuickCredentials::parse(r#"{"access_token":"tok_abc"}"#, None).unwrap();
+        assert!(no_oid.outpost_id.is_none());
+        assert!(!no_oid.effective_outpost_id().is_empty());
+
+        // 3. RFC 3986 代理账号密码百分号解码（含 @ : / + % 及 UTF-8）
+        let (auth, hp) =
+            parse_proxy_authority("user%40corp.io:p%3As%2Fw%2B1%2520%E4%B8%AD@proxy.local:8080");
+        assert_eq!(hp, "proxy.local:8080");
+        assert_eq!(
+            auth,
+            Some(("user@corp.io".to_string(), "p:s/w+1%20中".to_string()))
+        );
+        // 非法百分号序列原样保留，不把 '+' 转为空格
+        assert_eq!(percent_decode_component("a+b%ZZ%2"), "a+b%ZZ%2");
     }
 }

@@ -50,7 +50,7 @@ function builtinChannelInfo(format: ApiFormat): { id: string; label: string; pre
   return null;
 }
 
-const DAILY_CAPABLE_POOL_IDS = new Set([
+const QUOTA_CAPABLE_POOL_IDS = new Set([
   "workbuddy",
   "trae",
   "loomy",
@@ -59,6 +59,16 @@ const DAILY_CAPABLE_POOL_IDS = new Set([
   "doubao",
   "codearts",
   "kimicode",
+]);
+
+const CHECKIN_CAPABLE_POOL_IDS = new Set([
+  "workbuddy",
+  "trae",
+  "loomy",
+  "quwork",
+  "raccoon",
+  "doubao",
+  "codearts",
 ]);
 
 const WORKBUDDY_DRAWER_SURFACES: Array<{ value: string; label: string }> = [
@@ -205,8 +215,9 @@ export function ProviderDrawer({
     : mine.some((c) => isCurrentIn(c, p.id));
   const riskPlatform = builtinChannel ? builtinChannel.id : "provider";
   const showDailySection = Boolean(
-    builtinChannel && (dailyCapable ?? DAILY_CAPABLE_POOL_IDS.has(builtinChannel.id)),
+    builtinChannel && (dailyCapable ?? QUOTA_CAPABLE_POOL_IDS.has(builtinChannel.id)),
   );
+  const supportsCheckin = Boolean(builtinChannel && CHECKIN_CAPABLE_POOL_IDS.has(builtinChannel.id));
 
   async function useIt() {
     setUsing(true);
@@ -480,7 +491,7 @@ export function ProviderDrawer({
             ) : null}
             {showDailySection ? (
               <DrawerSection
-                title="额度与每日签到"
+                title={supportsCheckin ? "额度与每日签到" : "额度同步"}
                 aside={
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <button
@@ -497,16 +508,18 @@ export function ProviderDrawer({
                       />
                       {runningDailyAction === "credits_sync" ? "刷新中…" : "刷新此号额度"}
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-soft"
-                      disabled={runningDailyAction !== null || !p.enabled}
-                      title={p.enabled ? "执行此账号的每日签到或活动领奖" : "请先启用该账号"}
-                      onClick={() => void runDailyAction("daily_checkin")}
-                    >
-                      {runningDailyAction === "daily_checkin" ? <Spinner /> : <Icon name="check" size={12} />}
-                      {runningDailyAction === "daily_checkin" ? "签到中…" : "执行此号签到"}
-                    </button>
+                    {supportsCheckin ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-soft"
+                        disabled={runningDailyAction !== null || !p.enabled}
+                        title={p.enabled ? "执行此账号的每日签到或活动领奖" : "请先启用该账号"}
+                        onClick={() => void runDailyAction("daily_checkin")}
+                      >
+                        {runningDailyAction === "daily_checkin" ? <Spinner /> : <Icon name="check" size={12} />}
+                        {runningDailyAction === "daily_checkin" ? "签到中…" : "执行此号签到"}
+                      </button>
+                    ) : null}
                   </div>
                 }
               >
@@ -531,7 +544,7 @@ export function ProviderDrawer({
                             {effectiveBalance ?? "未检测（点右上角「刷新此号额度」）"}
                           </span>
                         </div>
-                        {lastCheckin ? (
+                        {supportsCheckin && lastCheckin ? (
                           <div
                             style={{
                               display: "flex",
@@ -605,7 +618,9 @@ export function ProviderDrawer({
                         ) : (
                           <p className="cgp-none">
                             {lastSummary ||
-                              "暂无签到或额度同步记录，点右上角「刷新此号额度」或「执行此号签到」立即检测。"}
+                              (supportsCheckin
+                                ? "暂无签到或额度同步记录，点右上角「刷新此号额度」或「执行此号签到」立即检测。"
+                                : "暂无额度同步记录，点右上角「刷新此号额度」立即检测。")}
                           </p>
                         )}
                       </>

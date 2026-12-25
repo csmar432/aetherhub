@@ -129,7 +129,7 @@ pub struct LatestReleaseInfo {
     pub notes: Option<String>,
 }
 
-/// 从 `csmar432/nexus` 的 GitHub Releases 查询最新版本号（通过 HTTP 重定向或 API，不依赖密钥）。
+/// 从 `csmar432/aetherhub` 的 GitHub Releases 查询最新版本号（通过 HTTP 重定向或 API，不依赖密钥）。
 /// 仅当远端版本严格高于当前 `CARGO_PKG_VERSION` 时返回 `Some`。
 #[tauri::command]
 pub async fn app_check_latest_release() -> Result<Option<LatestReleaseInfo>> {
@@ -141,7 +141,7 @@ pub async fn app_check_latest_release() -> Result<Option<LatestReleaseInfo>> {
         .map_err(|e| AppError::internal(format!("初始化 HTTP 客户端失败：{e}")))?;
 
     // 优先查 GitHub Releases latest 重定向（不消耗 API 匿名配额，也不受 60次/小时 限流影响）。
-    let latest_url = "https://github.com/csmar432/nexus/releases/latest";
+    let latest_url = "https://github.com/csmar432/aetherhub/releases/latest";
     let resp = client.get(latest_url).send().await;
     if let Ok(r) = resp {
         let final_url = r.url().as_str().to_string();

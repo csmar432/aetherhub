@@ -444,20 +444,27 @@ impl ChannelGate for ProviderGate {
         let copilot_rewritten = copilot::normalize_copilot_model(base_model);
         let kimi_rewritten = kimicode::normalize_upstream_model(base_model);
         let doubao_spec = doubao::resolve_model_spec(base_model);
-        let (aq_mode, aq_effort) = amazon_quick::resolve_model_route(base_model, None);
-        let aq_canonical = amazon_quick_canonical_id(aq_mode, aq_effort);
+        let aq_route = amazon_quick::match_known_model_route(base_model);
+        let aq_canonical = aq_route.map(|(mode, effort)| amazon_quick_canonical_id(mode, effort));
         enabled(&self.db, self.members.as_deref(), self.format_filter)
             .iter()
             .any(|p| {
                 let direct = p.serves(base_model)
                     || (p.api_format == ApiFormat::Workbuddy && p.serves(wb_rewritten))
                     || (p.api_format == ApiFormat::Copilot && p.serves(&copilot_rewritten))
-                    || (p.api_format == ApiFormat::Kimicode && p.serves(&kimi_rewritten))
+                    || (p.api_format == ApiFormat::Kimicode
+                        && (p.serves(&kimi_rewritten)
+                            || p.models.iter().any(|m| {
+                                kimicode::normalize_upstream_model(m)
+                                    .eq_ignore_ascii_case(&kimi_rewritten)
+                            })))
                     || (p.api_format == ApiFormat::Doubao
                         && (p.serves(&doubao_spec.model_item_key)
                             || p.serves(&doubao_spec.friendly_id)))
                     || (p.api_format == ApiFormat::AmazonQuick
-                        && (p.serves(aq_canonical) || p.serves(aq_mode)));
+                        && aq_route.is_some_and(|(mode, _)| {
+                            aq_canonical.is_some_and(|c| p.serves(c)) || p.serves(mode)
+                        }));
                 if direct {
                     return true;
                 }
@@ -471,9 +478,11 @@ impl ChannelGate for ProviderGate {
                                 && (s.eq_ignore_ascii_case(&doubao_spec.friendly_id)
                                     || s.eq_ignore_ascii_case(&doubao_spec.model_item_key)))
                             || (p.api_format == ApiFormat::Kimicode
-                                && s.eq_ignore_ascii_case(&kimi_rewritten))
+                                && (s.eq_ignore_ascii_case(&kimi_rewritten)
+                                    || kimicode::normalize_upstream_model(s)
+                                        .eq_ignore_ascii_case(&kimi_rewritten)))
                             || (p.api_format == ApiFormat::AmazonQuick
-                                && s.eq_ignore_ascii_case(aq_canonical))
+                                && aq_canonical.is_some_and(|c| s.eq_ignore_ascii_case(c)))
                     })
                 } else {
                     false
@@ -803,8 +812,9 @@ impl Lane for ProviderLane {
             let kimi_rewritten = kimicode::normalize_upstream_model(&want);
             let doubao_key = doubao::resolve_model_key(&want);
             let doubao_friendly = doubao::resolve_model_spec(&want).friendly_id;
-            let (aq_mode, aq_effort) = amazon_quick::resolve_model_route(&want, None);
-            let aq_canonical = amazon_quick_canonical_id(aq_mode, aq_effort);
+            let aq_route = amazon_quick::match_known_model_route(&want);
+            let aq_canonical =
+                aq_route.map(|(mode, effort)| amazon_quick_canonical_id(mode, effort));
             let providers = self.serving_pool();
             if providers.is_empty() {
                 return Err(UpstreamError::new(
@@ -825,11 +835,18 @@ impl Lane for ProviderLane {
                     p.serves(&want)
                         || (p.api_format == ApiFormat::Workbuddy && p.serves(wb_rewritten))
                         || (p.api_format == ApiFormat::Copilot && p.serves(&copilot_rewritten))
-                        || (p.api_format == ApiFormat::Kimicode && p.serves(&kimi_rewritten))
+                        || (p.api_format == ApiFormat::Kimicode
+                            && (p.serves(&kimi_rewritten)
+                                || p.models.iter().any(|m| {
+                                    kimicode::normalize_upstream_model(m)
+                                        .eq_ignore_ascii_case(&kimi_rewritten)
+                                })))
                         || (p.api_format == ApiFormat::Doubao
                             && (p.serves(&doubao_key) || p.serves(&doubao_friendly)))
                         || (p.api_format == ApiFormat::AmazonQuick
-                            && (p.serves(aq_canonical) || p.serves(aq_mode)))
+                            && aq_route.is_some_and(|(mode, _)| {
+                                aq_canonical.is_some_and(|c| p.serves(c)) || p.serves(mode)
+                            }))
                 })
                 .collect();
             if serving.is_empty() {
@@ -1521,16 +1538,77 @@ pub fn batch_import_builtin_pool(
         _ => {}
     }
 
+    let effective_lines: std::borrow::Cow<'_, str> = if spec.format == ApiFormat::Quwork
+        && !lines.trim_start().starts_with('{')
+        && !lines.trim_start().starts_with('[')
+        && lines.lines().count() > 1
+        && lines.to_ascii_lowercase().contains("qurivs_llm_api_key:")
+    {
+        let yaml_key_lines = lines
+            .lines()
+            .filter(|l| {
+                let t = l.trim().trim_start_matches('-').trim();
+                t.split_once(':').is_some_and(|(k, _)| {
+                    k.trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .eq_ignore_ascii_case("QURIVS_LLM_API_KEY")
+                })
+            })
+            .count();
+        if yaml_key_lines == 1 {
+            let parsed = quwork::QuworkCredentials::parse(lines);
+            if !parsed.llm_key.is_empty() {
+                std::borrow::Cow::Owned(parsed.llm_key)
+            } else {
+                std::borrow::Cow::Borrowed(lines)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(lines)
+        }
+    } else {
+        std::borrow::Cow::Borrowed(lines)
+    };
+
     run_guarded_pool_batch_import(
         db,
         secrets,
         spec.format,
         spec.id,
-        lines,
+        effective_lines.as_ref(),
         |payload, used_names| {
-            let (custom_name, cred) = match payload {
+            let (custom_name, cred, item_kimi_base_url) = match payload {
                 crate::bundle_guard::PreparedPayload::Json(v) => {
-                    let creds = v.get("credentials").filter(|c| c.is_object()).unwrap_or(&v);
+                    let merged_codearts_creds: Option<Value> = if spec.format == ApiFormat::Codearts
+                    {
+                        v.get("credentials")
+                            .and_then(Value::as_object)
+                            .map(|c_obj| {
+                                let mut merged = c_obj.clone();
+                                for k in [
+                                    "refresh_token",
+                                    "refreshToken",
+                                    "code_verifier",
+                                    "codeVerifier",
+                                    "dpop_private_key_jwk",
+                                    "dpopPrivateKeyJwk",
+                                    "dpopKeyPair",
+                                    "dpop_key_pair",
+                                ] {
+                                    if !merged.contains_key(k) {
+                                        if let Some(val) = v.get(k).filter(|val| !val.is_null()) {
+                                            merged.insert(k.to_string(), val.clone());
+                                        }
+                                    }
+                                }
+                                Value::Object(merged)
+                            })
+                    } else {
+                        None
+                    };
+                    let creds = merged_codearts_creds
+                        .as_ref()
+                        .or_else(|| v.get("credentials").filter(|c| c.is_object()))
+                        .unwrap_or(&v);
                     let custom_name = v
                         .get("name")
                         .or_else(|| v.get("label"))
@@ -1541,30 +1619,65 @@ pub fn batch_import_builtin_pool(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let serialized = creds
-                        .get("api_key")
-                        .or_else(|| creds.get("apiKey"))
-                        .and_then(|x| x.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| serde_json::to_string(creds).ok())
-                        .unwrap_or_default();
-                    (custom_name, serialized)
+                    let preserve_quwork_full_json = spec.format == ApiFormat::Quwork
+                        && creds.as_object().is_some_and(|m| {
+                            m.contains_key("accessToken")
+                                || m.contains_key("access_token")
+                                || m.contains_key("refreshToken")
+                                || m.contains_key("refresh_token")
+                                || m.contains_key("user")
+                                || m.contains_key("userInfo")
+                                || m.contains_key("llmToken")
+                                || m.contains_key("llm_token")
+                        });
+                    let serialized = if preserve_quwork_full_json {
+                        serde_json::to_string(creds).unwrap_or_default()
+                    } else {
+                        creds
+                            .get("api_key")
+                            .or_else(|| creds.get("apiKey"))
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| serde_json::to_string(creds).ok())
+                            .unwrap_or_default()
+                    };
+                    let item_kimi_base_url = if spec.format == ApiFormat::Kimicode {
+                        kimicode::KimiCodeCredentials::parse(&v.to_string()).base_url
+                    } else {
+                        None
+                    };
+                    (custom_name, serialized, item_kimi_base_url)
                 }
                 crate::bundle_guard::PreparedPayload::PlainLine(line) => {
-                    split_named_plain_line(&line)
+                    let (custom_name, cred) = split_named_plain_line(&line);
+                    (custom_name, cred, None)
                 }
             };
             if cred.trim().is_empty() {
                 return None;
             }
             let name = resolve_pool_item_name(custom_name, used_names, spec.short_label);
-            let resolved_url = base_url
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
+            let explicit_base = base_url.map(str::trim).filter(|s| !s.is_empty());
+            let resolved_url = if spec.format == ApiFormat::Kimicode {
+                let cred_base = kimicode::KimiCodeCredentials::parse(&cred)
+                    .base_url
+                    .or(item_kimi_base_url);
+                let is_default_arg = explicit_base.is_none_or(|u| {
+                    u.trim_end_matches('/')
+                        .eq_ignore_ascii_case(spec.default_base_url.trim_end_matches('/'))
+                });
+                if is_default_arg {
+                    cred_base.unwrap_or_else(|| spec.default_base_url.to_string())
+                } else {
+                    explicit_base
+                        .map(str::to_string)
+                        .or(cred_base)
+                        .unwrap_or_else(|| spec.default_base_url.to_string())
+                }
+            } else {
+                explicit_base.map(str::to_string).unwrap_or_else(|| {
                     if spec.format == ApiFormat::Trae {
                         trae::TraeCredentials::parse(&cred)
                             .map(|c| c.default_base_url().to_string())
@@ -1584,7 +1697,8 @@ pub fn batch_import_builtin_pool(
                     } else {
                         spec.default_base_url.to_string()
                     }
-                });
+                })
+            };
             let model_list: Vec<String> =
                 models.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| {
                     if spec.format == ApiFormat::Trae
@@ -2427,11 +2541,11 @@ pub async fn probe_provider_models(
                         let text = resp.text().await.unwrap_or_default();
                         let classified =
                             codearts::classify_codearts_error("CodeArts", status, &text);
-                        let is_auth = status == 401
-                            || status == 403
-                            || classified
-                                .as_ref()
-                                .is_some_and(|e| e.kind == UpstreamKind::Auth);
+                        let is_auth = classified
+                            .as_ref()
+                            .map_or(matches!(status, 401 | 403), |e| {
+                                e.kind == UpstreamKind::Auth
+                            });
                         if is_auth && attempt == 0 {
                             if let Some(id) = pid {
                                 if codearts::CodeArtsCredentials::parse(&effective_key)
@@ -2514,27 +2628,28 @@ pub async fn probe_provider_models(
         ApiFormat::Raccoon => {
             let url = key_providers::endpoint(&base, api_format, Endpoint::Models);
             let prov_key = scope_opt.unwrap_or("raccoon");
-            let mut access =
-                raccoon::resolve_access_token(&http, prov_key, &key, pid, Some(secrets))
-                    .await
-                    .map_err(|e| AppError::upstream(e.message))?;
+            let mut creds = raccoon::resolve_credentials(&http, prov_key, &key, pid, Some(secrets))
+                .await
+                .map_err(|e| AppError::upstream(e.message))?;
             for attempt in 0..2 {
-                let resp = http
-                    .get(&url)
-                    .timeout(Duration::from_secs(30))
-                    .bearer_auth(&access)
+                let mut req = http.get(&url).timeout(Duration::from_secs(30));
+                for (k, v) in raccoon::build_headers(&creds) {
+                    req = req.header(k, v);
+                }
+                let resp = req
                     .send()
                     .await
                     .map_err(|e| AppError::network(format!("连不上商汤小浣熊模型目录：{e}")))?;
                 let status = resp.status().as_u16();
                 let text = resp.text().await.unwrap_or_default();
                 let classified = raccoon::classify_raccoon_error("商汤小浣熊", status, &text);
-                let is_auth = status == 401
-                    || classified
-                        .as_ref()
-                        .is_some_and(|e| e.kind == UpstreamKind::Auth);
+                let is_auth = classified
+                    .as_ref()
+                    .map_or(matches!(status, 401 | 403), |e| {
+                        e.kind == UpstreamKind::Auth
+                    });
                 if is_auth && attempt == 0 {
-                    if let Ok(fresh) = raccoon::resolve_access_token_forced(
+                    if let Ok(fresh) = raccoon::resolve_credentials_forced(
                         &http,
                         prov_key,
                         &key,
@@ -2543,7 +2658,7 @@ pub async fn probe_provider_models(
                     )
                     .await
                     {
-                        access = fresh;
+                        creds = fresh;
                         continue;
                     }
                 }
@@ -2587,13 +2702,14 @@ pub async fn probe_provider_models(
                         .as_ref()
                         .is_some_and(|e| e.kind == UpstreamKind::Auth);
                 if is_auth && attempt == 0 {
-                    if let Ok((fresh_access, fresh_dev)) = kimicode::resolve_access_token_forced(
+                    if let Ok((fresh_access, fresh_dev)) = kimicode::resolve_access_token_after_401(
                         &http,
                         &base,
                         prov_key,
                         &key,
                         pid,
                         Some(secrets),
+                        &access,
                     )
                     .await
                     {
@@ -3748,5 +3864,138 @@ mod tests {
         let stored = key_providers::load_key(secrets.as_ref(), &p.id).unwrap();
         let parsed = workbuddy::WorkBuddyCredentials::parse(stored.expose());
         assert_eq!(parsed.client_surface.as_deref(), Some("codebuddy-ide"));
+    }
+
+    #[test]
+    fn amazon_quick_gate_owns_strict_and_never_hijacks_unrelated_models() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn SecretStore> = Arc::new(SqliteSecrets::new(db.clone()));
+        key_providers::save(
+            &db,
+            secrets.as_ref(),
+            KeyProviderInput {
+                id: None,
+                name: "AQ-1".into(),
+                website: Some(amazon_quick::WEBSITE.into()),
+                base_url: amazon_quick::DEFAULT_BASE_URL.into(),
+                api_format: ApiFormat::AmazonQuick,
+                auth_field: AuthField::AuthToken,
+                api_key: Some("aq_tok_1".into()),
+                models: amazon_quick::SEED_MODELS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        let gate = ProviderGate {
+            db: db.clone(),
+            members: None,
+            format_filter: Some(ApiFormat::AmazonQuick),
+        };
+        assert!(gate.owns(Capability::Chat, "quick-balanced"));
+        assert!(gate.owns(Capability::Chat, "quick-smart-think"));
+        assert!(gate.owns(Capability::Chat, "fast"));
+        assert!(!gate.owns(Capability::Chat, "gpt-5"));
+        assert!(!gate.owns(Capability::Chat, "deepseek-chat"));
+        assert!(!gate.owns(Capability::Chat, "gemini-2.5-pro"));
+        assert!(!gate.owns(Capability::Chat, "claude-sonnet-4-6"));
+    }
+
+    #[test]
+    fn kimicode_reverse_normalized_owns_and_kimi_ai_base_url_import() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn SecretStore> = Arc::new(SqliteSecrets::new(db.clone()));
+        let input = serde_json::json!({
+            "name": "kimi-ai-1",
+            "access_token": "kimi_tok_1",
+            "domain": "kimi.ai"
+        })
+        .to_string();
+        let res = batch_import_builtin_pool(
+            &db,
+            secrets.as_ref(),
+            "kimicode",
+            &input,
+            Some(kimicode::DEFAULT_BASE_URL),
+            None,
+        );
+        assert_eq!(res.imported, 1, "{:?}", res.errors);
+        let p = key_providers::find_by_name(&db, "kimi-ai-1")
+            .unwrap()
+            .unwrap();
+        assert!(
+            p.base_url.contains("kimi.ai"),
+            "expected kimi.ai base_url, got {}",
+            p.base_url
+        );
+
+        let gate = ProviderGate {
+            db: db.clone(),
+            members: None,
+            format_filter: Some(ApiFormat::Kimicode),
+        };
+        assert!(gate.owns(Capability::Chat, "k3.1-pro"));
+        assert!(gate.owns(Capability::Chat, "k2.5"));
+        assert!(!gate.owns(Capability::Chat, "gpt-5"));
+    }
+
+    #[test]
+    fn batch_import_quwork_yaml_and_full_json_and_codearts_merge() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn SecretStore> = Arc::new(SqliteSecrets::new(db.clone()));
+
+        // 1. Multi-line QuWork .credentials.yaml imports as 1 single account
+        let yaml = "# QuWork CLI\nQURIVS_ENV: prod\nQURIVS_LLM_API_KEY: qw_yaml_key_999\nQURIVS_BASE_URL: https://llm.quwork.cn/v1\n";
+        let res = batch_import_builtin_pool(&db, secrets.as_ref(), "quwork", yaml, None, None);
+        assert_eq!(res.imported, 1, "{:?}", res.errors);
+        assert_eq!(res.skipped, 0);
+
+        // 2. QuWork JSON with apiKey + accessToken + user keeps full JSON
+        let qw_json = serde_json::json!({
+            "name": "qw-full",
+            "apiKey": "qw_k_1",
+            "accessToken": "qw_at_1",
+            "refreshToken": "qw_rt_1",
+            "user": { "id": "uid_42" }
+        })
+        .to_string();
+        let res2 = batch_import_builtin_pool(&db, secrets.as_ref(), "quwork", &qw_json, None, None);
+        assert_eq!(res2.imported, 1, "{:?}", res2.errors);
+        let qw_p = key_providers::find_by_name(&db, "qw-full")
+            .unwrap()
+            .unwrap();
+        let qw_secret = key_providers::load_key(secrets.as_ref(), &qw_p.id).unwrap();
+        let qw_parsed = quwork::QuworkCredentials::parse(qw_secret.expose());
+        assert_eq!(qw_parsed.llm_key, "qw_k_1");
+        assert_eq!(qw_parsed.access_token.as_deref(), Some("qw_at_1"));
+        assert_eq!(qw_parsed.user_id.as_deref(), Some("uid_42"));
+
+        // 3. CodeArts nested credentials + top-level refresh_token/code_verifier/dpop_private_key_jwk
+        let ca_json = serde_json::json!({
+            "name": "ca-session",
+            "credentials": {
+                "access": "AK_TEST_1",
+                "secret": "SK_TEST_1",
+                "securitytoken": "STS_TEST_1"
+            },
+            "refresh_token": "ca_rt_1",
+            "code_verifier": "ca_cv_1",
+            "dpop_private_key_jwk": { "kty": "EC", "crv": "P-256" }
+        })
+        .to_string();
+        let res3 =
+            batch_import_builtin_pool(&db, secrets.as_ref(), "codearts", &ca_json, None, None);
+        assert_eq!(res3.imported, 1, "{:?}", res3.errors);
+        let ca_p = key_providers::find_by_name(&db, "ca-session")
+            .unwrap()
+            .unwrap();
+        let ca_secret = key_providers::load_key(secrets.as_ref(), &ca_p.id).unwrap();
+        let ca_val: Value = serde_json::from_str(ca_secret.expose()).unwrap();
+        assert_eq!(ca_val["refresh_token"].as_str(), Some("ca_rt_1"));
+        assert_eq!(ca_val["code_verifier"].as_str(), Some("ca_cv_1"));
+        assert!(ca_val["dpop_private_key_jwk"].is_object());
     }
 }

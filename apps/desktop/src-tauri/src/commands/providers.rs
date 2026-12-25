@@ -73,6 +73,20 @@ pub fn provider_set_client_surface(
                 ))
             })?;
             let mut creds = TraeCredentials::parse_with_base_url(raw, &provider.base_url)?;
+            if creds
+                .oauth_client_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                creds.oauth_client_id = Some(creds.client_id().to_string());
+            }
+            if creds
+                .platform_code
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                creds.platform_code = Some(creds.effective_platform_code().to_string());
+            }
             let normalized = surface.as_str().to_string();
             creds.client_surface = Some(normalized.clone());
             match surface {
@@ -459,6 +473,53 @@ pub async fn loomy_wechat_qr_poll(
         name,
         saved,
     })
+}
+
+#[tauri::command]
+pub async fn loomy_wechat_bind_send(
+    state: State<'_, AppState>,
+    rcode: String,
+    phone: String,
+    proxy_node_id: Option<String>,
+) -> Result<LoomySmsSendResp> {
+    let (resolved_node_id, proxy_url) =
+        resolve_login_proxy(&state, proxy_node_id, "发送 Loomy 微信绑定短信验证码")?;
+    let msgid = loomy::wechat_bind_send_msg(&rcode, &phone, proxy_url.as_deref(), None).await?;
+    Ok(LoomySmsSendResp {
+        msgid,
+        proxy_node_id: resolved_node_id,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn loomy_wechat_bind_verify(
+    state: State<'_, AppState>,
+    rcode: String,
+    phone: String,
+    code: String,
+    msgid: String,
+    account_name: Option<String>,
+    proxy_node_id: Option<String>,
+    auto_pin_machine_id: Option<bool>,
+) -> Result<PoolLoginSaved> {
+    let (resolved_node_id, proxy_url) = resolve_login_proxy(
+        &state,
+        proxy_node_id,
+        "通过微信扫码并绑定手机登录 Loomy 账号",
+    )?;
+    let creds =
+        loomy::wechat_bind_check_code(&rcode, &phone, &code, &msgid, proxy_url.as_deref(), None)
+            .await?;
+    save_loomy_credentials(
+        &state,
+        &creds,
+        account_name.as_deref(),
+        None,
+        resolved_node_id.as_deref(),
+        auto_pin_machine_id.unwrap_or(true),
+        "已通过微信扫码并绑定手机导入 Loomy 账号",
+    )
 }
 
 // ---------- 商汤小浣熊原生微信扫码登录 ----------

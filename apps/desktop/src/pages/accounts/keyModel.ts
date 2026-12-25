@@ -106,7 +106,7 @@ export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
     case "quwork":
       return "Bearer + X-QurWork-*";
     case "raccoon":
-      return "Bearer (桌面 1.3.3 极简头)";
+      return "Bearer (桌面 1.3.2 桌面头)";
     case "codearts":
       return "SDK-HMAC-SHA256";
     case "kimicode":
@@ -196,17 +196,17 @@ export function baseUrlHint(format: ApiFormat): string {
     case "trae":
       return "Trae IDE 后端地址（国内版 https://trae-api-cn.mchost.guru，国际版 https://coresg-normal.trae.ai）；凭证填 Cloud-IDE-JWT 或含 deviceId 的 JSON。";
     case "loomy":
-      return "Loomy 协议端点（默认 https://loomyad.xunfei.cn/api/v1）；凭证填 Bearer Token 或 token::traceparent JSON。";
+      return 'Loomy 协议端点（默认 https://loomyad.xunfei.cn/api/v1）；凭证填 session 或 {"session":"...","userid":"..."}。';
     case "quwork":
       return "QuWork 协议端点（默认 https://llm.quwork.cn/v1）；凭证填 Bearer Token 或含 X-QurWork-* 请求头字段的 JSON。";
     case "raccoon":
-      return "商汤小浣熊端点（默认 https://xiaohuanxiong.com/api/web/llm/v2）；凭证填桌面 1.3.3 Bearer Token 或本机凭证 JSON。";
+      return "商汤小浣熊端点（默认 https://xiaohuanxiong.com/api/web/llm/v2）；凭证填桌面 1.3.2 桌面头 Bearer Token 或本机凭证 JSON。";
     case "codearts":
       return "华为云 CodeArts 地址（默认 https://snap-access.cn-north-4.myhuaweicloud.com）；凭证填 ak:sk[:security_token[:auth_token]] 或 JSON。";
     case "kimicode":
       return "Kimi Code 端点（国内站 https://api.kimi.com/coding/v1，国际站 https://api.kimi.ai/coding/v1）；凭证填 OAuth access_token / refresh_token 或 Kimi CLI 本地凭证 JSON。";
     case "catpaw":
-      return "美团 CatPaw 端点（默认 https://ai.catpaw.meituan.com）；凭证填 X-Passport-Token（SSO 票据）或本机凭证 JSON。";
+      return "美团 CatPaw 端点（默认 https://ai.catpaw.meituan.com）；凭证填 X-Passport-Token / token::uid / auth.json。";
     case "workbuddy":
       return "WorkBuddy 根地址（国际版 https://www.workbuddy.ai，国内版 https://copilot.tencent.com）；凭证填 accessToken 或 token::userId。";
     case "doubao":

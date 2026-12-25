@@ -1,9 +1,10 @@
 /**
  * 零依赖纯前端 ISO/IEC 18004 标准 QR Code SVG 渲染器。
  *
- * 支持 Byte 模式 Version 1–6（纠错级 L，最长 134 UTF-8 字节）：
- * - 完整绘制 Version 2–6 强制要求的 5×5 Alignment Pattern（右下定位校准块）；
- * - 支持 Version 6 双分块 Reed-Solomon 交织编码；
+ * 支持 Byte 模式 Version 1–10（纠错级 L，最长 271 UTF-8 字节）：
+ * - 完整绘制 Version 2–10 强制要求的全部 5×5 Alignment Pattern（含 V7–V10 三坐标 6 校准块）；
+ * - 支持 Version 6–10 多分块 Reed-Solomon 交织编码（含 V10 2×68 + 2×69 不等长分组交织）；
+ * - 按 ISO/IEC 18004 Annex D 精确计算并落位 V7–V10 的 18-bit BCH(18, 6) 版本信息；
  * - 按 ISO/IEC 18004 Annex C 精确计算 15-bit BCH 格式信息并按 MSB/LSB 标准坐标落位，
  *   确保 iOS 系统相机、微信扫一扫与 Android 扫码器毫秒级识别。
  */
@@ -68,12 +69,12 @@ interface VersionSpec {
 
 // ISO/IEC 18004 Table 9 & Table E.1 (EC Level L = 0b01)
 const VERSIONS_MAX: VersionSpec = {
-  version: 6,
-  size: 41,
-  dataCap: 136,
-  blocks: 2,
+  version: 10,
+  size: 57,
+  dataCap: 274,
+  blocks: 4, // Group 1: 2 × 68 data + Group 2: 2 × 69 data = 274
   eccPerBlock: 18,
-  align: [6, 34],
+  align: [6, 28, 50],
 };
 
 const VERSIONS: readonly VersionSpec[] = [
@@ -82,8 +83,18 @@ const VERSIONS: readonly VersionSpec[] = [
   { version: 3, size: 29, dataCap: 55, blocks: 1, eccPerBlock: 15, align: [6, 22] },
   { version: 4, size: 33, dataCap: 80, blocks: 1, eccPerBlock: 20, align: [6, 26] },
   { version: 5, size: 37, dataCap: 108, blocks: 1, eccPerBlock: 26, align: [6, 30] },
+  { version: 6, size: 41, dataCap: 136, blocks: 2, eccPerBlock: 18, align: [6, 34] },
+  { version: 7, size: 45, dataCap: 156, blocks: 2, eccPerBlock: 20, align: [6, 22, 38] },
+  { version: 8, size: 49, dataCap: 194, blocks: 2, eccPerBlock: 24, align: [6, 24, 42] },
+  { version: 9, size: 53, dataCap: 232, blocks: 2, eccPerBlock: 30, align: [6, 26, 46] },
   VERSIONS_MAX,
 ];
+
+function byteHeaderReserve(version: number): number {
+  // Byte 模式头部：V1–9 为 4(mode) + 8(len) = 12 bits（预留 2 字节）；
+  // V10+ 为 4(mode) + 16(len) = 20 bits（预留 3 字节）。
+  return version >= 10 ? 3 : 2;
+}
 
 function getCell(grid: boolean[][], r: number, c: number): boolean {
   return grid[r]?.[c] ?? false;
@@ -109,12 +120,26 @@ export function computeFormatBits(ecLevelBits: number, maskPattern: number): num
   return (((data << 10) | rem) ^ 0x5412) & 0x7fff;
 }
 
+/** 计算 18-bit BCH(18, 6) 版本信息（ISO/IEC 18004 Annex D，Version 7+ 强制）。 */
+export function computeVersionBits(version: number): number {
+  const data = version & 0x3f;
+  let rem = data << 12;
+  const gen = 0x1f25; // x^12 + x^11 + x^10 + x^9 + x^8 + x^5 + x^2 + 1
+  for (let bit = 17; bit >= 12; bit--) {
+    if (((rem >> bit) & 1) !== 0) {
+      rem ^= gen << (bit - 12);
+    }
+  }
+  return ((data << 12) | (rem & 0xfff)) & 0x3ffff;
+}
+
 export function generateQrMatrix(text: string): boolean[][] {
   const rawBytes = new TextEncoder().encode(text);
-  // Byte 模式在 V1–9 下头部占 4(mode) + 8(len) = 12 bits（1.5 字节），预留 2 字节即可容纳完整字节流
-  const maxBytes = VERSIONS_MAX.dataCap - 2;
+  // Byte 模式在 V1–9 下预留 2 字节、V10 下预留 3 字节（最长 271 UTF-8 字节）
+  const maxBytes = VERSIONS_MAX.dataCap - byteHeaderReserve(VERSIONS_MAX.version);
   const bytes = rawBytes.length > maxBytes ? rawBytes.slice(0, maxBytes) : rawBytes;
-  const cfg = VERSIONS.find((v) => bytes.length + 2 <= v.dataCap) ?? VERSIONS_MAX;
+  const cfg =
+    VERSIONS.find((v) => bytes.length + byteHeaderReserve(v.version) <= v.dataCap) ?? VERSIONS_MAX;
   const { size } = cfg;
 
   // 1. 构造数据码字
@@ -126,7 +151,7 @@ export function generateQrMatrix(text: string): boolean[][] {
   };
 
   pushBits(0b0100, 4); // Byte mode indicator
-  pushBits(bytes.length, 8); // 8-bit character count (valid for V1–V9)
+  pushBits(bytes.length, cfg.version >= 10 ? 16 : 8); // 8-bit for V1–V9, 16-bit for V10+
   for (const b of bytes) {
     pushBits(b, 8);
   }
@@ -150,20 +175,29 @@ export function generateQrMatrix(text: string): boolean[][] {
     dataCodewords[i] = b;
   }
 
-  // 2. 分块 Reed-Solomon 纠错与码字交织
-  const dataPerBlock = cfg.dataCap / cfg.blocks;
+  // 2. 分块 Reed-Solomon 纠错与码字交织（支持 Group 1 短块 + Group 2 长块不等长分组）
+  const shortBlockLen = Math.floor(cfg.dataCap / cfg.blocks);
+  const numLongBlocks = cfg.dataCap % cfg.blocks;
+  const numShortBlocks = cfg.blocks - numLongBlocks;
+  const maxDataBlockLen = numLongBlocks > 0 ? shortBlockLen + 1 : shortBlockLen;
   const dataBlocks: Uint8Array[] = [];
   const eccBlocks: Uint8Array[] = [];
+  let offset = 0;
   for (let b = 0; b < cfg.blocks; b++) {
-    const slice = dataCodewords.slice(b * dataPerBlock, (b + 1) * dataPerBlock);
+    const blockLen = b < numShortBlocks ? shortBlockLen : shortBlockLen + 1;
+    const slice = dataCodewords.slice(offset, offset + blockLen);
+    offset += blockLen;
     dataBlocks.push(slice);
     eccBlocks.push(rsCompute(slice, cfg.eccPerBlock));
   }
 
   const finalCodewords: number[] = [];
-  for (let i = 0; i < dataPerBlock; i++) {
+  for (let i = 0; i < maxDataBlockLen; i++) {
     for (let b = 0; b < cfg.blocks; b++) {
-      finalCodewords.push(dataBlocks[b]?.[i] ?? 0);
+      const blk = dataBlocks[b];
+      if (blk && i < blk.length) {
+        finalCodewords.push(blk[i] ?? 0);
+      }
     }
   }
   for (let i = 0; i < cfg.eccPerBlock; i++) {
@@ -241,6 +275,18 @@ export function generateQrMatrix(text: string): boolean[][] {
   }
   for (let i = size - 7; i < size; i++) {
     setCell(reserved, i, 8, true);
+  }
+
+  // Version 7+ 强制落位并预留 18-bit BCH(18, 6) 版本信息（右上 6×3 与左下 3×6，不参与掩模）
+  if (cfg.version >= 7) {
+    const vBits = computeVersionBits(cfg.version);
+    for (let i = 0; i < 18; i++) {
+      const bit = ((vBits >> i) & 1) === 1;
+      const a = Math.floor(i / 3);
+      const b = size - 11 + (i % 3);
+      setFunctionModule(a, b, bit); // Top-right 6×3: rows 0..5, cols size-11..size-9
+      setFunctionModule(b, a, bit); // Bottom-left 3×6: rows size-11..size-9, cols 0..5
+    }
   }
 
   // 4. 评估全部 8 种掩模图案，挑惩罚分最低的一种（避免大块同色或伪 Finder 干扰扫码）

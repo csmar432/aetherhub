@@ -556,6 +556,8 @@ pub fn run() {
             providers_commands::loomy_sms_verify,
             providers_commands::loomy_wechat_qr_start,
             providers_commands::loomy_wechat_qr_poll,
+            providers_commands::loomy_wechat_bind_send,
+            providers_commands::loomy_wechat_bind_verify,
             providers_commands::raccoon_qr_start,
             providers_commands::raccoon_qr_poll,
             // 权限预检

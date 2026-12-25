@@ -8,6 +8,20 @@
 
 ## [未发布]
 
+## [0.12.1] — 2026-12-25
+
+### 修复与安全加固（8 大内置号池全栈深度扫描）
+
+- **Amazon Quick**：收紧裸模型路由匹配（消除误劫持 `gpt-5` / `deepseek-*` / `gemini-*` / `claude-*`）；移除会撞车的租户兜底身份键、保护独立机器码指纹绑定、401 续期前校验 SQLite 最新凭据，并修复 WebSocket 自定义代理认证百分号解码。
+- **Trae IDE**：保护 OAuth/桌面端绑定私钥对应的 `(device_id, machine_id)`，切换客户端出口前持久化 `oauth_client_id` 与 `platform_code`，补齐 `reasoning_effort`、`4011`/`4017`/`3004` 并发短重试、`storage.json` 密钥对导入与 `code=1001` 签到续期处理。
+- **Loomy**：完整打通微信扫码新号 `need_phone` 内联手机验证码绑定流程（后端 HMAC-SHA1 接口 + 桌面端 IPC + 前端表单），补齐二维码魔数校验、SSE 流中错误嗅探、任务业务码检查与积分汇总。
+- **QuWork**：拒绝 HTTP 2xx HTML/错误页假保活与无身份 `.credentials.yaml` 覆盖已有 SQLite 账号；支持多行 `.credentials.yaml` 单号导入并优先保留共存 `llmToken`/`accessToken`/`refreshToken`。
+- **商汤小浣熊（Raccoon）**：强化 Loopback OAuth 非空 CSRF `state` 校验；将前端二维码渲染器升级至 **ISO/IEC 18004 V1–V10**（支持最长 271 字节长链接）；统一完整凭证刷新、`X-Org-Code` 请求头、403 / `200003` 自动续期与 5 档推理等级。
+- **华为 CodeArts**：强制刷新时优先采纳 SQLite 并发轮换凭据以消除 `STS5.1806` 双刷吊销；非鉴权 401/403 不再误触发 STS 强刷；支持 `002002009` 自动权益注册重试与 `HuaweiCloudSession.json` 导入。
+- **Kimi Code**：修复 `.ai` 域名与 `/coding/v1` 路径截断、设备码入库按渠道格式隔离、401 刷新保护与浮点额度解析，并隐藏无实际接口的签到按钮。
+- **美团 CatPaw**：凭证格式统一为 `token::uid`（消除 `----` 批量导入分隔符冲突与凭据误存），修复非增量工具调用参数拼接损坏、任意位置 `X-Passport-Token` 与 `extra_cookies` 保留以及 HTTP 200 HTML/错误页保活误判。
+- **全渠道公共基础设施**：WebView 哨兵同时合并 `localStorage` 与 `sessionStorage` 并按优先级递归检索；代理分配器额度解析忽略 `5h`/`24h`/`7d` 时间窗口前缀；仓库正式更名为 [`csmar432/aetherhub`](https://github.com/csmar432/aetherhub) 并同步全部更新与下载链接。
+
 ## [0.12.0] — 2026-12-24
 
 ### 新增
