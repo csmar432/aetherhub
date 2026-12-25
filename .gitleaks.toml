@@ -40,6 +40,16 @@ regexes = [
   '''rt-[a-z0-9]+-0123456789abcdef''',
   # bundle.rs 单测里的合成供应商 API Key 占位（固定顺排数字，非真实密钥）。
   '''sk-ds-1234567890''',
+  # bundle_guard.rs QuWork YAML 大小写单测的合成占位值。
+  '''qw_(?:live|lower)_abc123''',
+  # antigravity/src/service.rs 批量导入单测里的合成占位 access_token。
+  '''at_second_456''',
+  # webview_login.rs Trae JWT 形状校验单测的合成 fake_jwt（签名为字面量 signature123456）。
+  '''eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiJ1c2VyXzEyMyIsImV4cCI6MTk5OTk5OTk5OX0\.signature123456''',
+  # bundle_guard.rs 残缺 JWT 拦截单测的坏样本（仅两段、末尾字面量 .bad）。
+  '''eyJhbGciOiJIUzI1NiJ9\.bad''',
+  # e2e_sim_tests.rs 商汤小浣熊本地 mock 仿真单测的合成占位 token。
+  '''raccoon_tok_sim_123''',
 ]
 
 [[allowlists]]
