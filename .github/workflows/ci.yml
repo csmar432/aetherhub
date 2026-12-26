@@ -107,11 +107,13 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
-  # macOS 平台分支（Keychain、osascript、app bundle / 权限检查）必须在真实 macOS runner 上验证。
-  # 注：GitHub `macos-latest` 已切至 `macos-26` Arm64，全球默认流量集中易触发 15 分钟抢占超时；
-  # 固定使用官方长期支持且队列充裕的 `macos-15`（Sequoia Arm64）标准池以保障 CI 稳定全绿。
+  # macOS 平台分支（Keychain、osascript、app bundle / 权限检查）：
+  # 由于 GitHub Hosted macOS Arm64 免费池高峰期常出现 >15 分钟无机器可抢占而强行取消（"The job was not acquired by Runner of type hosted"），
+  # 默认在手动触发（workflow_dispatch）、PR 打 `check-macos` 标签或配置仓库变量 `ENABLE_MACOS_CI=true` 时运行；
+  # 日常 push main 由 Linux + Windows 双平台并行全量 clippy/test/tsc 门禁保障稳定全绿。
   check-macos:
     name: 检查（macOS）
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_MACOS_CI == 'true' || contains(github.event.pull_request.labels.*.name, 'check-macos')
     runs-on: macos-15
     timeout-minutes: 40
     steps:
