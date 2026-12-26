@@ -278,12 +278,54 @@
 
 /* ── 添加弹窗 ───────────────────────────────────────────────────────────── */
 
-/* 常用供应商那一排：选中的不再染品牌色，墨色描边就够了 —— 颜色留给状态。 */
+/* 常用供应商预设矩阵：收拢进内嵌槽位，按等宽栅格整齐排布 18 枚芯片，选中的浮起钛白键帽并点亮星轨细边。 */
+.prov-modal .prov-preset-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  background: var(--color-canvas);
+}
+
+.prov-modal .prov-preset-cap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--color-muted);
+}
+
+.prov-modal .prov-preset-count {
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.prov-modal .prov-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 6px;
+}
+
+.prov-modal .prov-preset-chip {
+  justify-content: center;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  min-width: 0;
+}
+
 .prov-modal .chan-chip.is-active {
-  border-color: var(--line-strong);
-  background: var(--ti-wash);
+  border-color: var(--accent-line);
+  background: var(--ti-face);
   color: var(--color-ink);
-  box-shadow: none;
+  box-shadow: var(--ti-raise);
+  font-weight: 600;
 }
 
 /* 地址、Key、回调地址这类输入框用等宽字。全局 `.input` 的 `font: inherit` 排在 `.mono` 后面，
@@ -330,13 +372,17 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  margin-bottom: 14px;
-  padding: 13px 14px;
+  margin-bottom: 16px;
+  padding: 13px 16px;
   border: 1px solid var(--color-line);
   border-radius: 12px;
   background: var(--color-surface);
   box-shadow: var(--card-highlight);
   min-width: 0;
+}
+
+:root[data-theme="light"] .prov-brand-bar {
+  box-shadow: var(--lift-1);
 }
 
 .prov-brand-bar-top {
@@ -380,6 +426,14 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.prov-acts-sep {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--color-line);
 }
 
 .prov-brand-drawer {
@@ -477,11 +531,44 @@
   color: var(--color-ink);
 }
 
-.prov-pool-empty-acts {
-  display: inline-flex;
-  flex-wrap: wrap;
+.prov-pool-empty.is-clean {
+  display: flex;
+  flex-direction: column;
   align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 44px 24px 48px;
+  border: 1px dashed var(--color-line);
+  border-radius: 12px;
+  background: transparent;
+  text-align: center;
+}
+
+.prov-pool-empty-ico {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  margin-bottom: 2px;
+  border-radius: 11px;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+}
+
+.prov-pool-empty-sub {
+  max-width: 460px;
+  margin: 0;
+  color: var(--color-faint);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.prov-pool-empty-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 6px;
+  margin-top: 4px;
 }
 
 /* ── 抽屉：今日签到与积分条 ─────────────────────────────────────────────── */

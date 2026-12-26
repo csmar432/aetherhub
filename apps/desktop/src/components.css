@@ -531,6 +531,16 @@
   border: 1px solid var(--color-line);
   border-radius: 12px;
   background: var(--color-surface);
+  box-shadow: var(--card-highlight);
+  transition: border-color var(--dur-base, 180ms) ease;
+}
+
+.gpod.is-running {
+  border-color: color-mix(in srgb, var(--ok) 26%, var(--color-line));
+}
+
+:root[data-theme="light"] .gpod {
+  box-shadow: var(--lift-1);
 }
 
 .gpod-top {

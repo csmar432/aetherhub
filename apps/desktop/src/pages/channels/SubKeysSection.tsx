@@ -168,11 +168,16 @@ export function SubKeysSection({
   }
 
   const keys = subKeys ?? [];
+  const enabledCount = keys.filter((k) => k.enabled).length;
+  const totalUsedUsd = (keys.reduce((acc, k) => acc + k.usedMicros, 0) / 1_000_000).toFixed(4);
+  const todayUsedUsd = (
+    keys.reduce((acc, k) => acc + effectiveDailyUsedMicros(k), 0) / 1_000_000
+  ).toFixed(4);
 
   return (
     <div className="sk-wrap">
       <p className="sk-lead">
-        为朋友、团队伙伴或远端开发机签发独立访问密钥，支持单独设置消费限额、计费倍率与微信对账单结清。
+        为朋友、团队伙伴或远端开发机签发独立访问密钥，支持消费限额、每日预算重置、模型白名单与对账单结清。
       </p>
 
       {loading && keys.length === 0 ? (
@@ -188,106 +193,149 @@ export function SubKeysSection({
             </button>
           }
         >
-          签发独立密钥后，对方可在任意 OpenAI / Anthropic 客户端或远端 Cursor 中直接接入，互不暴露主口令。
+          签发独立密钥后，对方可在任意 OpenAI / Anthropic / Gemini 客户端或远端 Cursor 中直接接入，互不暴露主口令。
         </Empty>
       ) : (
-        <section className="sk-card" aria-label="子密钥列表">
-          <div className="sk-table-scroll">
-            <table className="sk-table">
-              <thead>
-                <tr>
-                  <th scope="col">备注标签</th>
-                  <th scope="col">密钥掩码</th>
-                  <th scope="col">状态</th>
-                  <th scope="col" className="is-num">倍率</th>
-                  <th scope="col" className="is-num">已用 / 限额</th>
-                  <th scope="col" className="is-end">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {keys.map((k) => {
-                  const usedUsd = (k.usedMicros / 1_000_000).toFixed(4);
-                  const limitUsd = k.quotaMicros ? `$${(k.quotaMicros / 1_000_000).toFixed(2)}` : "不限额";
-                  const mult = `${(k.multiplierBps / 10000).toFixed(2)}×`;
-                  const hasDailyLimit = k.dailyQuotaMicros != null && k.dailyQuotaMicros > 0;
-                  const dailyUsedUsd = hasDailyLimit ? (effectiveDailyUsedMicros(k) / 1_000_000).toFixed(2) : null;
-                  const dailyLimitUsd = hasDailyLimit ? ((k.dailyQuotaMicros ?? 0) / 1_000_000).toFixed(2) : null;
-                  const filterTag = modelFilterTag(k.allowedModels);
-                  return (
-                    <tr key={k.id} className={k.enabled ? undefined : "is-paused"}>
-                      <td>
-                        <div className="sk-name">{k.label}</div>
-                        <div className="sk-meta-line">
-                          <span className="sk-id mono">{k.id}</span>
-                          {filterTag ? (
-                            <span className="pill tiny mono sk-rule-pill" title={filterTag.title}>
-                              {filterTag.label}
-                            </span>
-                          ) : null}
-                        </div>
-                      </td>
-                      <td className="mono sk-mask">{k.keyHint}</td>
-                      <td>
-                        <span className="sk-state">
-                          <i className={`chn-dot ${k.enabled ? "is-ok" : "is-off"}`} aria-hidden />
-                          {k.enabled ? "正常" : "已暂停"}
-                        </span>
-                      </td>
-                      <td className="is-num mono sk-mult">{mult}</td>
-                      <td className="is-num mono">
-                        <div>
-                          <span className={k.usedMicros > 0 ? "sk-used" : "sk-zero"}>${usedUsd}</span>
-                          <span className="sk-limit"> / {limitUsd}</span>
-                        </div>
-                        {hasDailyLimit && dailyUsedUsd !== null && dailyLimitUsd !== null ? (
-                          <div className="sk-daily-row">
-                            <span
-                              className="pill tiny mono sk-rule-pill"
-                              title="今日 UTC 消耗 / 每日预算上限（UTC 零点自动重置）"
-                            >
-                              今日 ${dailyUsedUsd} / ${dailyLimitUsd}
-                            </span>
-                          </div>
-                        ) : null}
-                      </td>
-                      <td className="is-end">
-                        <div className="sk-row-acts">
-                          <button type="button" className="ti-key is-sm is-quiet" onClick={() => void handleReveal(k)} title="复制完整密钥">
-                            复制
-                          </button>
-                          <button type="button" className="ti-key is-sm is-quiet" onClick={() => setCursorJwtTarget(k)} title="生成远端或本机 Cursor 直连配置">
-                            Cursor 直连
-                          </button>
-                          <button type="button" className="ti-key is-sm is-quiet" onClick={() => setStatementKeyId(k.id)}>
-                            对账单
-                          </button>
-                          <button
-                            type="button"
-                            className="ti-key is-sm is-icon is-quiet"
-                            onClick={() => setEditingKey(k)}
-                            aria-label={`编辑 ${k.label}`}
-                            data-tip="编辑"
-                          >
-                            <Icon name="pencil" size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="ti-key is-sm is-icon is-quiet is-danger tip-end"
-                            onClick={() => void handleDelete(k)}
-                            aria-label={`删除 ${k.label}`}
-                            data-tip="删除"
-                          >
-                            <Icon name="trash" size={12} />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+        <>
+          <div className="sk-overview-strip" aria-label="子密钥账本概览">
+            <div className="sk-overview-cell">
+              <span className="sk-overview-k">签发密钥</span>
+              <span className="sk-overview-v num">
+                {keys.length} <small>把</small>
+              </span>
+            </div>
+            <div className="sk-overview-cell">
+              <span className="sk-overview-k">正常启用</span>
+              <span className="sk-overview-v num">
+                {enabledCount} <small>/ {keys.length}</small>
+              </span>
+            </div>
+            <div className="sk-overview-cell">
+              <span className="sk-overview-k">今日消耗 (UTC)</span>
+              <span className="sk-overview-v mono">${todayUsedUsd}</span>
+            </div>
+            <div className="sk-overview-cell">
+              <span className="sk-overview-k">待结清累计</span>
+              <span className="sk-overview-v mono">${totalUsedUsd}</span>
+            </div>
           </div>
-        </section>
+
+          <section className="sk-card" aria-label="子密钥列表">
+            <div className="sk-table-scroll">
+              <table className="sk-table">
+                <thead>
+                  <tr>
+                    <th scope="col">备注标签</th>
+                    <th scope="col">密钥掩码</th>
+                    <th scope="col">状态</th>
+                    <th scope="col" className="is-num">倍率</th>
+                    <th scope="col" className="is-num">已用 / 限额</th>
+                    <th scope="col" className="is-end">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {keys.map((k) => {
+                    const usedUsd = (k.usedMicros / 1_000_000).toFixed(4);
+                    const hasTotalLimit = k.quotaMicros != null && k.quotaMicros > 0;
+                    const limitUsd = hasTotalLimit ? `$${((k.quotaMicros ?? 0) / 1_000_000).toFixed(2)}` : "不限额";
+                    const totalPct = hasTotalLimit
+                      ? Math.min(100, Math.round((k.usedMicros / (k.quotaMicros ?? 1)) * 100))
+                      : null;
+                    const mult = `${(k.multiplierBps / 10000).toFixed(2)}×`;
+                    const hasDailyLimit = k.dailyQuotaMicros != null && k.dailyQuotaMicros > 0;
+                    const dailyUsed = effectiveDailyUsedMicros(k);
+                    const dailyUsedUsd = hasDailyLimit ? (dailyUsed / 1_000_000).toFixed(2) : null;
+                    const dailyLimitUsd = hasDailyLimit ? ((k.dailyQuotaMicros ?? 0) / 1_000_000).toFixed(2) : null;
+                    const filterTag = modelFilterTag(k.allowedModels);
+                    return (
+                      <tr key={k.id} className={k.enabled ? undefined : "is-paused"}>
+                        <td>
+                          <div className="sk-name">{k.label}</div>
+                          <div className="sk-meta-line">
+                            <span className="sk-id mono">{k.id}</span>
+                            {k.rpmLimit ? (
+                              <span className="pill tiny mono sk-rule-pill" title={`每分钟请求上限 ${k.rpmLimit} RPM`}>
+                                {k.rpmLimit} RPM
+                              </span>
+                            ) : null}
+                            {filterTag ? (
+                              <span className="pill tiny mono sk-rule-pill" title={filterTag.title}>
+                                {filterTag.label}
+                              </span>
+                            ) : null}
+                          </div>
+                        </td>
+                        <td className="mono sk-mask">{k.keyHint}</td>
+                        <td>
+                          <span className="sk-state">
+                            <i className={`chn-dot ${k.enabled ? "is-ok" : "is-off"}`} aria-hidden />
+                            {k.enabled ? "正常" : "已暂停"}
+                          </span>
+                        </td>
+                        <td className="is-num mono sk-mult">{mult}</td>
+                        <td className="is-num mono">
+                          <div>
+                            <span className={k.usedMicros > 0 ? "sk-used" : "sk-zero"}>${usedUsd}</span>
+                            <span className="sk-limit"> / {limitUsd}</span>
+                          </div>
+                          {totalPct !== null ? (
+                            <div className="sk-meter" aria-hidden>
+                              <span
+                                className={totalPct >= 95 ? "is-bad" : totalPct >= 80 ? "is-warn" : undefined}
+                                style={{ width: `${totalPct}%` }}
+                              />
+                            </div>
+                          ) : null}
+                          {hasDailyLimit && dailyUsedUsd !== null && dailyLimitUsd !== null ? (
+                            <div className="sk-daily-row">
+                              <span
+                                className="pill tiny mono sk-rule-pill"
+                                title="今日 UTC 消耗 / 每日预算上限（UTC 零点自动重置）"
+                              >
+                                今日 ${dailyUsedUsd} / ${dailyLimitUsd}
+                              </span>
+                            </div>
+                          ) : null}
+                        </td>
+                        <td className="is-end">
+                          <div className="sk-row-acts">
+                            <button type="button" className="ti-key is-sm is-quiet" onClick={() => void handleReveal(k)} title="复制完整密钥">
+                              复制
+                            </button>
+                            <button type="button" className="ti-key is-sm is-quiet" onClick={() => setCursorJwtTarget(k)} title="生成远端或本机 Cursor 直连配置">
+                              Cursor 直连
+                            </button>
+                            <button type="button" className="ti-key is-sm is-quiet" onClick={() => setStatementKeyId(k.id)}>
+                              对账单
+                            </button>
+                            <button
+                              type="button"
+                              className="ti-key is-sm is-icon is-quiet"
+                              onClick={() => setEditingKey(k)}
+                              aria-label={`编辑 ${k.label}`}
+                              data-tip="编辑"
+                            >
+                              <Icon name="pencil" size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="ti-key is-sm is-icon is-quiet is-danger tip-end"
+                              onClick={() => void handleDelete(k)}
+                              aria-label={`删除 ${k.label}`}
+                              data-tip="删除"
+                            >
+                              <Icon name="trash" size={12} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
       )}
 
       {createOpen ? (
@@ -480,21 +528,39 @@ function CreateSubKeyModal({
           </label>
         </div>
 
-        <label className="chn-field">
-          <span className="chn-field-head">
-            <span className="chn-field-k">每日预算上限 (USD / 天，UTC 零点自动重置)</span>
-            <span className="chn-field-hint">可选</span>
-          </span>
-          <input
-            className="chn-input mono"
-            type="number"
-            step="0.5"
-            min="0"
-            placeholder="留空不限每日预算"
-            value={dailyQuota}
-            onChange={(e) => setDailyQuota(e.target.value)}
-          />
-        </label>
+        <div className="sk-form-grid">
+          <label className="chn-field">
+            <span className="chn-field-head">
+              <span className="chn-field-k">每日预算 (USD/天)</span>
+              <span className="chn-field-hint">UTC 00:00 重置</span>
+            </span>
+            <input
+              className="chn-input mono"
+              type="number"
+              step="0.5"
+              min="0"
+              placeholder="留空不限"
+              value={dailyQuota}
+              onChange={(e) => setDailyQuota(e.target.value)}
+            />
+          </label>
+
+          <label className="chn-field">
+            <span className="chn-field-head">
+              <span className="chn-field-k">请求限速 (RPM)</span>
+              <span className="chn-field-hint">每分钟上限</span>
+            </span>
+            <input
+              className="chn-input mono"
+              type="number"
+              step="5"
+              min="1"
+              placeholder="留空不限速"
+              value={rpm}
+              onChange={(e) => setRpm(e.target.value)}
+            />
+          </label>
+        </div>
 
         <label className="chn-field">
           <span className="chn-field-head">
@@ -508,22 +574,6 @@ function CreateSubKeyModal({
             spellCheck={false}
             value={allowedModelsText}
             onChange={(e) => setAllowedModelsText(e.target.value)}
-          />
-        </label>
-
-        <label className="chn-field">
-          <span className="chn-field-head">
-            <span className="chn-field-k">每分钟请求上限 (RPM)</span>
-            <span className="chn-field-hint">可选</span>
-          </span>
-          <input
-            className="chn-input mono"
-            type="number"
-            step="5"
-            min="1"
-            placeholder="留空不限速"
-            value={rpm}
-            onChange={(e) => setRpm(e.target.value)}
           />
         </label>
 
@@ -734,21 +784,39 @@ function EditSubKeyModal({
           </label>
         </div>
 
-        <label className="chn-field">
-          <span className="chn-field-head">
-            <span className="chn-field-k">每日预算上限 (USD / 天，UTC 零点自动重置)</span>
-            <span className="chn-field-hint">可选</span>
-          </span>
-          <input
-            className="chn-input mono"
-            type="number"
-            step="0.5"
-            min="0"
-            placeholder="留空不限每日预算"
-            value={dailyQuota}
-            onChange={(e) => setDailyQuota(e.target.value)}
-          />
-        </label>
+        <div className="sk-form-grid">
+          <label className="chn-field">
+            <span className="chn-field-head">
+              <span className="chn-field-k">每日预算 (USD/天)</span>
+              <span className="chn-field-hint">UTC 00:00 重置</span>
+            </span>
+            <input
+              className="chn-input mono"
+              type="number"
+              step="0.5"
+              min="0"
+              placeholder="留空不限"
+              value={dailyQuota}
+              onChange={(e) => setDailyQuota(e.target.value)}
+            />
+          </label>
+
+          <label className="chn-field">
+            <span className="chn-field-head">
+              <span className="chn-field-k">请求限速 (RPM)</span>
+              <span className="chn-field-hint">每分钟上限</span>
+            </span>
+            <input
+              className="chn-input mono"
+              type="number"
+              step="5"
+              min="1"
+              placeholder="留空不限速"
+              value={rpm}
+              onChange={(e) => setRpm(e.target.value)}
+            />
+          </label>
+        </div>
 
         <label className="chn-field">
           <span className="chn-field-head">
@@ -762,21 +830,6 @@ function EditSubKeyModal({
             spellCheck={false}
             value={allowedModelsText}
             onChange={(e) => setAllowedModelsText(e.target.value)}
-          />
-        </label>
-
-        <label className="chn-field">
-          <span className="chn-field-head">
-            <span className="chn-field-k">每分钟请求上限 (RPM)</span>
-          </span>
-          <input
-            className="chn-input mono"
-            type="number"
-            step="5"
-            min="1"
-            placeholder="留空不限速"
-            value={rpm}
-            onChange={(e) => setRpm(e.target.value)}
           />
         </label>
 

@@ -526,18 +526,25 @@ export function KeyProviderModal({
     >
       <div className="stack" style={{ gap: 14 }}>
         {!editing && !builtinCat ? (
-          <div className="connect-chans-bar" role="group" aria-label="常用供应商">
-            {MODAL_PRESETS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className={`chan-chip${preset === p.id ? " is-active" : ""}`}
-                aria-pressed={preset === p.id}
-                onClick={() => applyPreset(p)}
-              >
-                {p.label}
-              </button>
-            ))}
+          <div className="prov-preset-box" role="group" aria-label="常用供应商预设">
+            <div className="prov-preset-cap">
+              <span>快速套用预设</span>
+              <span className="prov-preset-count num">{MODAL_PRESETS.length - 1} 家内置端点</span>
+            </div>
+            <div className="prov-preset-grid">
+              {MODAL_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`chan-chip prov-preset-chip${preset === p.id ? " is-active" : ""}`}
+                  aria-pressed={preset === p.id}
+                  title={p.baseUrl || "手动填写任意兼容端点"}
+                  onClick={() => applyPreset(p)}
+                >
+                  <span className="truncate">{p.label}</span>
+                </button>
+              ))}
+            </div>
           </div>
         ) : null}
 

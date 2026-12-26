@@ -196,14 +196,14 @@ export function LocalBackups({ isServer = IS_WEB_ADMIN }: { isServer?: boolean }
 
   return (
     <section className="set-sect">
-      <header className="set-sect-head">
+      <header className="set-sect-head is-wrap">
         <Icon name="database" size={14} className="set-sect-ico" />
         <h2>本地备份</h2>
         <span className="set-sect-acts">
           {!isServer ? (
             <button
               type="button"
-              className="btn btn-sm btn-icon btn-soft tip-end"
+              className="ti-key is-sm is-icon is-quiet tip-end"
               data-tip="打开备份目录"
               aria-label="打开备份目录"
               onClick={() => void reveal()}
@@ -213,7 +213,7 @@ export function LocalBackups({ isServer = IS_WEB_ADMIN }: { isServer?: boolean }
           ) : null}
           <button
             type="button"
-            className="btn btn-sm btn-soft"
+            className="ti-key is-sm"
             disabled={busy !== null}
             onClick={() => void openImportVaultPicker()}
           >
@@ -222,14 +222,15 @@ export function LocalBackups({ isServer = IS_WEB_ADMIN }: { isServer?: boolean }
           </button>
           <button
             type="button"
-            className="btn btn-sm btn-soft"
+            className="ti-key is-sm"
             disabled={busy !== null}
+            title="导出 AES-256-GCM 加密迁移包 (.aetherhub-vault)"
             onClick={() => setVaultModal({ mode: "export", initialPath: null })}
           >
             <Icon name="lock" size={13} />
-            {busy === "vault-export" ? "导出中…" : "加密导出 (.aetherhub-vault)"}
+            {busy === "vault-export" ? "导出中…" : "加密导出"}
           </button>
-          <button type="button" className="btn btn-sm btn-primary" disabled={busy !== null} onClick={() => void create()}>
+          <button type="button" className="ti-key is-sm is-ink" disabled={busy !== null} onClick={() => void create()}>
             <Icon name="archive" size={13} />
             {busy === "create" ? "备份中…" : "立即备份"}
           </button>

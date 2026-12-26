@@ -2033,30 +2033,31 @@ export function ProviderAccounts({
   const loaded = list !== null;
   const brandLabel = brandTitleOf(category);
   const showBar = !loaded || inCategory.length > 0;
+  const anyDrawerOpen = qrOpen || deviceOpen || webviewOpen || quickOpen;
   const preferLocalSyncPrimary = category === "amazon-quick" || category === "quwork";
   const localSyncButtonLabel =
     category === "amazon-quick"
-      ? "一键同步本机客户端 / Outpost"
+      ? "同步本机客户端"
       : category === "quwork"
-        ? "一键同步本机客户端"
+        ? "同步本机客户端"
         : category === "qwen-code"
-          ? "一键同步本机 ~/.qwen"
+          ? "同步 ~/.qwen"
           : category === "iflow"
-            ? "一键同步本机 ~/.iflow"
+            ? "同步 ~/.iflow"
             : category === "opencode-zen"
-              ? "一键同步本机 OpenCode"
+              ? "同步本机 OpenCode"
               : category === "bailian-coding"
-                ? "一键同步本机百炼配置"
+                ? "同步百炼配置"
                 : "一键同步本机";
   const webviewButtonLabel =
     category === "loomy"
       ? webviewOpen
         ? "收起登录"
-        : "微信扫码 / 短信登录"
+        : "微信扫码 / 短信"
       : category === "raccoon"
         ? webviewOpen
           ? "收起登录"
-          : "授权窗口 / 微信扫码登录"
+          : "授权窗口 / 扫码"
         : webviewOpen
           ? "收起隔离登录"
           : "官方隔离窗口登录";
@@ -2208,9 +2209,10 @@ export function ProviderAccounts({
             </button>
             {isQuotaCapable ? (
               <>
+                <span className="prov-acts-sep" aria-hidden />
                 <button
                   type="button"
-                  className="ti-key is-sm"
+                  className="ti-key is-sm is-quiet"
                   disabled={syncingBrandQuota || runningBrandCheckin || enabledInCategoryCount === 0}
                   title={
                     enabledInCategoryCount === 0
@@ -2225,7 +2227,7 @@ export function ProviderAccounts({
                 {isCheckinCapable ? (
                   <button
                     type="button"
-                    className="ti-key is-sm"
+                    className="ti-key is-sm is-quiet"
                     disabled={runningBrandCheckin || syncingBrandQuota || enabledInCategoryCount === 0}
                     title={
                       enabledInCategoryCount === 0
@@ -3186,105 +3188,19 @@ export function ProviderAccounts({
       {!loaded ? (
         <SkeletonCards height={CARD_HEIGHT} count={2} />
       ) : inCategory.length === 0 ? (
-        error ? null : isBuiltinPool ? (
-          <div className="prov-pool-empty">
-            <div className="prov-pool-empty-copy">
-              <strong className="prov-pool-empty-title">还没有 {brandLabel} 账号</strong>
-              <p className="prov-quick-hint" style={{ margin: 0 }}>
-                {hasDoubaoQr
-                  ? "推荐使用官方隔离窗口完成扫码或手机验证码登录（独立代理防 2046），也可一键同步本机豆包客户端。"
-                  : isQwenCode
-                    ? "推荐使用免装 CLI 设备码扫码授权登录（支持二维码与实时额度同步），也可一键同步本机 ~/.qwen 凭证或批量粘贴。"
-                    : isDeviceOauthPool
-                      ? "推荐使用免装 CLI 设备码授权登录（兼容国内/国际站与额度同步），也可一键同步本机凭证或批量粘贴。"
-                      : category === "iflow"
-                        ? "推荐使用官方隔离窗口自动捕获 BXAuth 会话换取 API Key，也可一键同步本机 ~/.iflow 凭证或批量粘贴。"
-                        : category === "opencode-zen"
-                          ? "无需注册，直接点击「启用 Zen 免费公共池」即可激活免费编程模型；也可一键同步本机 OpenCode 凭证或批量粘贴 oc_sk_* Key。"
-                          : category === "bailian-coding"
-                            ? "支持阿里云百炼 Coding Plan 国内版与国际版（sk-sp-* Key + Coding UA），可一键同步本机配置或批量粘贴。"
-                            : category === "amazon-quick"
-                          ? `推荐优先使用「一键同步本机客户端 / Outpost」自动导入本机 ${brandLabel} 登录态，亦支持官方隔离窗口或批量粘贴凭证。`
-                          : category === "quwork"
-                            ? "推荐优先使用「一键同步本机客户端」自动导入本机微服 QuWork 桌面端会话，亦支持官方隔离窗口或批量粘贴凭证。"
-                            : category === "loomy"
-                              ? "推荐使用原生微信扫码或手机验证码登录入池，也可一键同步本机 Loomy 客户端或批量粘贴凭证。"
-                              : category === "raccoon"
-                                ? "推荐使用官方桌面回环授权窗口或原生微信扫码登录入池，也可一键同步本机客户端或批量粘贴。"
-                                : "推荐使用官方隔离窗口登录直捕凭证入池，也可一键同步本机客户端或批量粘贴多号凭证。"}
-              </p>
-            </div>
-            <div className="prov-pool-empty-acts">
-              {isOpencodeZen ? (
-                <button
-                  type="button"
-                  className="ti-key is-sm is-ink"
-                  disabled={enablingZenFree || syncingLocal}
-                  onClick={() => void enableZenFreePool()}
-                >
-                  {enablingZenFree ? <Spinner /> : <Icon name="globe" size={13} />}
-                  <span>{enablingZenFree ? "启用中…" : "启用 Zen 免费公共池"}</span>
-                </button>
-              ) : null}
-              {preferLocalSyncPrimary && canLocalHarvest ? (
-                <button
-                  type="button"
-                  className="ti-key is-sm is-ink"
-                  disabled={syncingLocal}
-                  onClick={() => void syncLocalClient()}
-                >
-                  {syncingLocal ? <Spinner /> : <Icon name="download" size={13} />}
-                  <span>{syncingLocal ? "同步中…" : localSyncButtonLabel}</span>
-                </button>
-              ) : null}
-              {hasDoubaoQr ? (
-                <button
-                  type="button"
-                  className="ti-key is-sm is-ink"
-                  onClick={() => {
-                    setQuickOpen(false);
-                    setQrOpen(true);
-                  }}
-                >
-                  <Icon name="external" size={13} />
-                  <span>隔离窗口 / 扫码登录</span>
-                </button>
-              ) : isDeviceOauthPool ? (
-                <button
-                  type="button"
-                  className="ti-key is-sm is-ink"
-                  onClick={() => {
-                    setQuickOpen(false);
-                    setDeviceOpen(true);
-                  }}
-                >
-                  <Icon name="qr" size={13} />
-                  <span>设备码登录（免装 CLI）</span>
-                </button>
-              ) : hasWebviewPool ? (
-                <button
-                  type="button"
-                  className={`ti-key is-sm${preferLocalSyncPrimary ? "" : " is-ink"}`}
-                  onClick={() => {
-                    setQuickOpen(false);
-                    setWebviewOpen(true);
-                  }}
-                >
-                  <Icon name={category === "loomy" ? "qr" : "external"} size={13} />
-                  <span>{webviewButtonLabel}</span>
-                </button>
-              ) : null}
-              {!preferLocalSyncPrimary && canLocalHarvest ? (
-                <button
-                  type="button"
-                  className="ti-key is-sm"
-                  disabled={syncingLocal || enablingZenFree || (category === "doubao" && probingDoubao)}
-                  onClick={() => void syncLocalClient()}
-                >
-                  {syncingLocal ? <Spinner /> : <Icon name="download" size={13} />}
-                  <span>{syncingLocal ? "同步中…" : localSyncButtonLabel}</span>
-                </button>
-              ) : null}
+        error || anyDrawerOpen ? null : isBuiltinPool ? (
+          <div className="prov-pool-empty is-clean">
+            <span className="prov-pool-empty-ico" aria-hidden>
+              <ChannelLogo id={category} size={20} />
+            </span>
+            <strong className="prov-pool-empty-title">暂无 {brandLabel} 账号</strong>
+            <p className="prov-pool-empty-sub">
+              使用上方引导条完成登录授权、本机客户端同步或批量粘贴后，账号将自动加入网关接力池。
+            </p>
+            <div className="prov-pool-empty-pills" aria-hidden>
+              <span className="pill pill-quiet">独立代理线路隔离</span>
+              <span className="pill pill-quiet">64 位固定机器码</span>
+              {isQuotaCapable ? <span className="pill pill-quiet">额度同步与保活</span> : null}
             </div>
           </div>
         ) : (
@@ -3293,17 +3209,17 @@ export function ProviderAccounts({
             title="还没有 API 渠道"
             action={
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
-                <button type="button" className="btn btn-primary" onClick={() => setQuickOpen(true)}>
-                  <Icon name="plus" size={14} />
-                  {`预设批量导入（${BATCH_API_PRESETS.length} 个预设）`}
+                <button type="button" className="ti-key is-sm is-ink" onClick={() => setQuickOpen(true)}>
+                  <Icon name="plus" size={13} />
+                  {`预设批量导入（${BATCH_API_PRESETS.length} 家）`}
                 </button>
-                <button type="button" className="btn btn-soft" onClick={() => setModal(null)}>
-                  手动添加单个 API 渠道
+                <button type="button" className="ti-key is-sm" onClick={() => setModal(null)}>
+                  手动单个添加
                 </button>
               </div>
             }
           >
-            {`支持 DeepSeek / Google AI Studio / 火山方舟 Coding Plan / 硅基流动 / OpenRouter / NVIDIA NIM / Groq / 魔搭 / 本地 Ollama 等 ${BATCH_API_PRESETS.length} 个高性价比预设。`}
+            {`支持 DeepSeek / 硅基流动 / OpenRouter / Together / Fireworks / Perplexity / 百炼 / 火山方舟 / 本地 Ollama 等 ${BATCH_API_PRESETS.length} 个预设一键接入。`}
           </Empty>
         )
       ) : shown.length === 0 ? (

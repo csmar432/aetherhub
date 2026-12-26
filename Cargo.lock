@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-accounts"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "aetherhub-store",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-antigravity"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "aetherhub-store",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-chatgpt"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "aetherhub-store",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-claude"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "aetherhub-store",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-connect"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "saphyr-parser",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-core"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "rand 0.10.2",
  "serde",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-crsr"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-accounts",
  "aetherhub-core",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-cursor"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "rusqlite",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-desktop"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-accounts",
  "aetherhub-antigravity",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-gateway"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-accounts",
  "aetherhub-antigravity",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-gemini-web"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "aetherhub-store",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-grokbot"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-kiro"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "aetherhub-store",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-mesh"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-playground"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "aetherhub-gateway",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-qoder"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aes 0.8.4",
  "aetherhub-core",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-sand"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "aetherhub-cursor",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-server"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-accounts",
  "aetherhub-antigravity",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-store"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "ring",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-switcher"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "aetherhub-cursor",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "aetherhub-zcode"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "aetherhub-core",
  "aetherhub-store",

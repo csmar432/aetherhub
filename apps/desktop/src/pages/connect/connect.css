@@ -8,26 +8,40 @@
    颜色只留给状态点。
    ============================================================ */
 
-/* ── 客户端选择条 ──────────────────────────────────────────────────────────
-   一项 = 图标 + 名字 + 一颗状态点。选中的浮起一枚钛白键帽，其余透明、悬停一层雾。
-   窄窗口自动换行，不出横向滚动条。 */
+/* ── 客户端选择矩阵槽 ──────────────────────────────────────────────────────
+   13 项客户端收拢进一枚轻盈的曜石/素瓷内嵌槽（.cstrip-dock），采用自适应均分网格排布：
+   每一项 = 图标 + 名字 + 状态点，选中的浮起钛金键帽并点亮星轨细边，告别散乱折行与末尾悬空按钮。 */
 
-.connect .cstrip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px;
-  margin: 0 0 24px;
+.connect .cstrip-dock {
+  margin: 0 0 22px;
+  padding: 6px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  box-shadow: var(--card-highlight);
 }
 
-/* 尺寸压到默认窗宽（1240）下八项排得进一行；再窄就换行。 */
-.connect .cstrip-tab {
-  display: inline-flex;
-  flex: none;
+:root[data-theme="light"] .connect .cstrip-dock {
+  background: var(--color-canvas);
+  box-shadow: none;
+}
+
+.connect .cstrip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(144px, 1fr));
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  margin: 0;
+}
+
+.connect .cstrip-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
   height: 32px;
-  padding: 0 10px 0 8px;
+  padding: 0 10px 0 9px;
   border: 0;
   border-radius: 8px;
   background: transparent;
@@ -37,10 +51,19 @@
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
+  min-width: 0;
   transition:
     background 0.14s ease,
     box-shadow 0.14s ease,
     color 0.14s ease;
+}
+
+.connect .cstrip-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
 }
 
 .connect .cstrip-tab:hover:not(.is-active) {
@@ -478,11 +501,19 @@
 }
 
 .connect-gw-id {
-  display: flex;
-  flex-wrap: wrap;
+  display: inline-flex;
   align-items: center;
-  gap: 8px 10px;
+  gap: 7px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--color-line);
+  border-radius: 999px;
+  background: var(--color-surface);
   min-width: 0;
+}
+
+.connect-gw-id.is-live {
+  border-color: color-mix(in srgb, var(--ok) 30%, var(--color-line));
 }
 
 .connect-gw-title {
@@ -493,14 +524,15 @@
 
 .connect-gw-addr {
   font-size: 11.5px;
-  color: var(--color-faint);
+  color: var(--color-ink-2);
 }
 
 .connect-gw-acts {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
 }
 
 .connect-hub-top {
@@ -509,5 +541,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line-soft);
   min-width: 0;
 }

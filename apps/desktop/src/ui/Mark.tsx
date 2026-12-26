@@ -50,8 +50,8 @@ export function Mark({
       <path d="M12 3.2L14.5 8.0L8.5 19.8H4.6L12 3.2Z" fill={`url(#${mainId})`} />
       {/* 右折翼（与主翼留出锐利斜切负空间） */}
       <path d="M15.5 9.9L19.4 19.8H15.5L13.4 14.2L15.5 9.9Z" fill={`url(#${sideId})`} />
-      {/* 灵枢菱形核点 */}
-      <path d="M12 14.3L13.75 16.05L12 17.8L10.25 16.05Z" fill="#2dd4bf" />
+      {/* 灵枢菱形核点（随亮/暗主题 --accent 自适应高对比度） */}
+      <path d="M12 14.3L13.75 16.05L12 17.8L10.25 16.05Z" fill="var(--accent, #2dd4bf)" />
     </svg>
   );
 }

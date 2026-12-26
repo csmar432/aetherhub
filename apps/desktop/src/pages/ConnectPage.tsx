@@ -321,6 +321,23 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
     ? gw?.running?.addr ?? `127.0.0.1:${gw?.settings?.port ?? 8787}`
     : `${gw?.settings?.bindHost ?? "127.0.0.1"}:${gw?.settings?.port ?? 8787}`;
 
+  const visibleClientIds = useMemo(
+    () => (IS_WEB_ADMIN ? CLIENT_IDS.filter((id) => id !== "cursor") : CLIENT_IDS),
+    [],
+  );
+  const connectedClientCount = useMemo(() => {
+    let n = 0;
+    for (const id of visibleClientIds) {
+      const saved = relay.gateway?.routes?.[id] ?? null;
+      const look =
+        id === "cursor"
+          ? cursorLook(cursorStatus, directStatus, saved)
+          : clientLook(byTool.get(id), saved);
+      if (look.tone === "ok") n += 1;
+    }
+    return n;
+  }, [visibleClientIds, relay.gateway?.routes, cursorStatus, directStatus, byTool]);
+
   return (
     <div className="connect">
       {/* 顶部轻量兼容网关状态条 + 一级子模块页签（启停统一归口至左侧栏网关底座） */}
@@ -330,7 +347,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
           value={activeTab}
           onChange={switchConnectTab}
           items={[
-            { value: "clients", label: "本地客户端", count: null },
+            { value: "clients", label: "本地客户端", count: loading ? null : connectedClientCount > 0 ? connectedClientCount : null },
             { value: "routing", label: "模型分配", count: null },
             { value: "pool", label: "网关选号", count: null },
             { value: "channels", label: "通道与分发", count: null },
@@ -338,12 +355,23 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
         />
         <div className="connect-gw-acts">
           <span
-            className="connect-gw-id"
+            className={`connect-gw-id${running ? " is-live" : ""}`}
             title={gw ? `${running ? T.gatewayRunning : T.gatewayStopped} · ${gwAddr}` : "读取网关状态中…"}
           >
             <span className={`upool-dot${running ? " is-on" : ""}`} aria-hidden />
             <span className="connect-gw-addr mono">{gw ? gwAddr : "读取中…"}</span>
           </span>
+          {activeTab === "clients" ? (
+            <button
+              type="button"
+              className="ti-key is-sm is-quiet"
+              onClick={() => setQrOpen(true)}
+              title="手机或平板扫码接入"
+            >
+              <Icon name="device" size={13} />
+              <span>扫码接入</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="ti-key is-sm is-quiet"
@@ -353,18 +381,23 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
             <Icon name="settings" size={13} />
             <span>网关设置</span>
           </button>
-          {activeTab === "routing" || activeTab === "pool" ? (
+          {activeTab !== "channels" ? (
             <button
               type="button"
-              className="ti-key is-icon tip-end"
+              className="ti-key is-sm is-icon tip-end"
               onClick={() => {
-                setSubReloadSignal((n) => n + 1);
-                void relay.reload();
+                if (activeTab === "clients") {
+                  void reloadAll();
+                } else {
+                  setSubReloadSignal((n) => n + 1);
+                  void relay.reload();
+                }
               }}
+              disabled={relay.loading}
               aria-label="刷新"
               data-tip="刷新"
             >
-              <Icon name="refresh" size={14} />
+              <Icon name="refresh" size={13} className={relay.loading ? "is-spinning" : undefined} />
             </button>
           ) : null}
         </div>
@@ -380,51 +413,33 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
         <>
           {stateError ? <Banner tone="bad" title="读不出客户端配置" hint={stateError} /> : null}
 
-          {/* 客户端选择条：一项一颗状态点，右侧带刷新按钮；← → 切换（全局给 role=tablist 装了方向键）。 */}
-          <div className="cstrip" role="tablist" aria-label="客户端">
-            {(IS_WEB_ADMIN ? CLIENT_IDS.filter((id) => id !== "cursor") : CLIENT_IDS).map((id) => {
-              const meta = CLIENTS[id];
-              const saved = relay.gateway?.routes?.[id] ?? null;
-              const look = id === "cursor" ? cursorLook(cursorStatus, directStatus, saved) : clientLook(byTool.get(id), saved);
-              return (
-                <ClientTab
-                  key={id}
-                  label={meta.label}
-                  glyph={meta.vendor ? <VendorLogo vendor={meta.vendor} size={14} mono={pane !== id} /> : <span className="mono">{meta.glyph}</span>}
-                  look={look}
-                  loading={loading}
-                  active={pane === id}
-                  onPick={() => choose(id)}
-                />
-              );
-            })}
-            <ClientTab
-              label="其他客户端 / SDK"
-              glyph={<span className="mono">{"{}"}</span>}
-              hint="Cline、Continue、cURL、OpenAI / Anthropic / Gemini v1beta SDK"
-              active={pane === "other"}
-              onPick={() => choose("other")}
-            />
-            <span className="grow" />
-            <button
-              type="button"
-              className="ti-key is-quiet"
-              onClick={() => setQrOpen(true)}
-              title="手机或平板扫码接入"
-            >
-              <Icon name="device" size={13} />
-              <span>扫码接入</span>
-            </button>
-            <button
-              type="button"
-              className="ti-key is-icon tip-end"
-              onClick={() => void reloadAll()}
-              disabled={relay.loading}
-              aria-label="刷新"
-              data-tip="刷新"
-            >
-              <Icon name="refresh" size={14} className={relay.loading ? "is-spinning" : undefined} />
-            </button>
+          {/* 客户端选择矩阵槽：12 款本地工具 + 其他客户端 / SDK 规整排布，← → 方向键切换。 */}
+          <div className="cstrip-dock">
+            <div className="cstrip" role="tablist" aria-label="客户端">
+              {visibleClientIds.map((id) => {
+                const meta = CLIENTS[id];
+                const saved = relay.gateway?.routes?.[id] ?? null;
+                const look = id === "cursor" ? cursorLook(cursorStatus, directStatus, saved) : clientLook(byTool.get(id), saved);
+                return (
+                  <ClientTab
+                    key={id}
+                    label={meta.label}
+                    glyph={meta.vendor ? <VendorLogo vendor={meta.vendor} size={14} mono={pane !== id} /> : <span className="mono">{meta.glyph}</span>}
+                    look={look}
+                    loading={loading}
+                    active={pane === id}
+                    onPick={() => choose(id)}
+                  />
+                );
+              })}
+              <ClientTab
+                label="其他客户端 / SDK"
+                glyph={<span className="mono">{"{}"}</span>}
+                hint="Cline、Continue、cURL、OpenAI / Anthropic / Gemini v1beta SDK"
+                active={pane === "other"}
+                onPick={() => choose("other")}
+              />
+            </div>
           </div>
 
           {pane === "other" ? (
